@@ -21,6 +21,7 @@ export const SignalCard: React.FC<Props> = ({
   const statusColor = {
     Active: 'text-amber-400 bg-amber-400/10 border-amber-400/20',
     Target1Hit: 'text-emerald-400 bg-emerald-400/10 border-emerald-400/20',
+    Target1Closed: 'text-emerald-400 bg-emerald-400/15 border-emerald-400/30',
     Target2Hit: 'text-emerald-400 bg-emerald-400/20 border-emerald-400/40',
     StopLossHit: 'text-rose-400 bg-rose-400/10 border-rose-400/20',
     Cancelled: 'text-neutral-500 bg-neutral-800 border-neutral-700',
@@ -47,6 +48,16 @@ export const SignalCard: React.FC<Props> = ({
           </span>
           <span className="text-sm font-semibold text-white font-mono">{signal.symbol}</span>
           <span className="text-xs text-neutral-400 font-mono">· {signal.timeframe}</span>
+          {signal.dedup_key?.startsWith('RSI50SWING_') && (
+            <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+              RSI50-SWING
+            </span>
+          )}
+          {signal.dedup_key?.startsWith('SWINGLIVE_') && (
+            <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-rose-500/15 text-rose-300 border border-rose-500/30">
+              SWING-LIVE
+            </span>
+          )}
           {signal.entry_type && (
             <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-sky-500/15 text-sky-300 border border-sky-500/30">
               {signal.entry_type}

@@ -55,8 +55,28 @@ fn format_points(value: Option<f64>) -> String {
         .unwrap_or_else(|| "n/a".to_string())
 }
 
+fn format_pct(value: Option<f64>) -> String {
+    value
+        .filter(|value| value.is_finite())
+        .map(|value| format!("{value:+.2}%"))
+        .unwrap_or_else(|| "n/a".to_string())
+}
+
 /// Build the user brief. Pure and testable.
 pub(crate) fn build_news_analyst_prompt(record: &NewsImpactRecord) -> String {
+    let usd_line = record
+        .usd
+        .as_ref()
+        .map(|usd| {
+            format!(
+                "USD/DXY reaction: +15m {} · +60m {} · +240m {} · reaction {}",
+                format_pct(usd.return_15m_pct),
+                format_pct(usd.return_60m_pct),
+                format_pct(usd.return_240m_pct),
+                usd.reaction.as_str()
+            )
+        })
+        .unwrap_or_else(|| "USD/DXY reaction: n/a".to_string());
     format!(
         "Event: {}\n\
          Impact: {:?} · Currency: {}\n\
@@ -64,6 +84,7 @@ pub(crate) fn build_news_analyst_prompt(record: &NewsImpactRecord) -> String {
          Forecast: {} · Previous: {} · Actual: {}\n\
          Deterministic class: {} · Gold relevance: {}\n\
          Gold reaction so far: +15m {} pts · +60m {} pts · +240m {} pts · reaction {}\n\
+         {}\n\
          Volume ratio: {}\n\
          Price source: {} · Volume source: {}\n\
          \n\
@@ -82,6 +103,7 @@ pub(crate) fn build_news_analyst_prompt(record: &NewsImpactRecord) -> String {
         format_points(record.return_60m),
         format_points(record.return_240m),
         record.reaction.as_str(),
+        usd_line,
         record
             .volume_ratio
             .filter(|value| value.is_finite())

@@ -96,6 +96,8 @@ impl Default for NewsFilterConfig {
 pub struct NewsFilterService {
     pub config: NewsFilterConfig,
     pub calendar_events: Vec<EconomicEvent>,
+    /// Last successful calendar merge/sync time (dashboard display only).
+    pub calendar_updated_at: Option<DateTime<Utc>>,
 }
 
 /// Kiểm tra tính an toàn của thị trường trước tin tức (Standalone evaluator).
@@ -150,14 +152,21 @@ impl NewsFilterService {
         Self {
             config,
             calendar_events: Vec::new(),
+            calendar_updated_at: None,
         }
     }
 
-    /// Đồng bộ lịch tin tức mới (ForexFactory JSON hoặc fallback).
+    /// Đồng bộ lịch tin tức mới từ ForexFactory. An empty payload means the
+    /// fetch failed; keep the last known real calendar instead of replacing it
+    /// with synthetic events.
     pub fn update_events(&mut self, events: Vec<EconomicEvent>) {
+        if events.is_empty() {
+            return;
+        }
         self.calendar_events = events;
         self.calendar_events
             .sort_by_key(|event| event.scheduled_time);
+        self.calendar_updated_at = Some(Utc::now());
     }
 
     /// Merge `forecast`/`previous`/`actual` from a fresh ForexFactory payload
@@ -200,6 +209,9 @@ impl NewsFilterService {
 
         self.calendar_events
             .sort_by_key(|event| event.scheduled_time);
+        if touched > 0 {
+            self.calendar_updated_at = Some(Utc::now());
+        }
         touched
     }
 
@@ -267,55 +279,6 @@ impl NewsFilterService {
             (MacroBias::Bearish, SignalType::Buy) => (false, "Lọc bỏ tín hiệu MUA do đi ngược định hướng vĩ mô dài hạn BEARISH (Tránh bắt đáy khi trend giảm)".to_string()),
         }
     }
-
-    /// Tạo dữ liệu lịch kinh tế mẫu chân thực xung quanh thời điểm hiện tại
-    /// (dùng cho fallback khi không có mạng hoặc môi trường test).
-    pub fn generate_mock_economic_calendar() -> Vec<EconomicEvent> {
-        let now = Utc::now();
-        vec![
-            EconomicEvent {
-                id: "EVT-CPI-01".to_string(),
-                title: "US Core CPI m/m (Chỉ số giá tiêu dùng cốt lõi)".to_string(),
-                currency: "USD".to_string(),
-                impact: ImpactLevel::High,
-                scheduled_time: now + Duration::hours(2),
-                forecast: Some("0.3%".to_string()),
-                previous: Some("0.3%".to_string()),
-                actual: None,
-            },
-            EconomicEvent {
-                id: "EVT-NFP-02".to_string(),
-                title: "US Non-Farm Payrolls (Bảng lương phi nông nghiệp)".to_string(),
-                currency: "USD".to_string(),
-                impact: ImpactLevel::High,
-                scheduled_time: now + Duration::days(1) + Duration::hours(12),
-                forecast: Some("175K".to_string()),
-                previous: Some("216K".to_string()),
-                actual: None,
-            },
-            EconomicEvent {
-                id: "EVT-FOMC-03".to_string(),
-                title: "FOMC Rate Decision & Press Conference (Quyết định lãi suất FED)"
-                    .to_string(),
-                currency: "USD".to_string(),
-                impact: ImpactLevel::High,
-                scheduled_time: now + Duration::days(3),
-                forecast: Some("5.25%".to_string()),
-                previous: Some("5.50%".to_string()),
-                actual: None,
-            },
-            EconomicEvent {
-                id: "EVT-PMI-04".to_string(),
-                title: "US ISM Manufacturing PMI".to_string(),
-                currency: "USD".to_string(),
-                impact: ImpactLevel::Medium,
-                scheduled_time: now - Duration::hours(4),
-                forecast: Some("49.2".to_string()),
-                previous: Some("48.5".to_string()),
-                actual: Some("49.8".to_string()),
-            },
-        ]
-    }
 }
 
 #[cfg(test)]
@@ -343,6 +306,22 @@ mod tests {
             post_news_buffer_minutes: 30,
             ..BotConfig::default()
         }
+    }
+
+    #[test]
+    fn test_empty_update_keeps_last_known_calendar() {
+        let event_time = Utc
+            .with_ymd_and_hms(2026, 11, 9, 13, 30, 0)
+            .single()
+            .expect("valid UTC timestamp");
+        let mut service = NewsFilterService::new(NewsFilterConfig::default());
+        service.update_events(vec![high_impact_event(event_time)]);
+        let updated_at = service.calendar_updated_at;
+        assert_eq!(service.calendar_events.len(), 1);
+
+        service.update_events(Vec::new());
+        assert_eq!(service.calendar_events.len(), 1);
+        assert_eq!(service.calendar_updated_at, updated_at);
     }
 
     #[test]

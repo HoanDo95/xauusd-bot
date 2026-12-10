@@ -64,6 +64,8 @@ function planStatusTone(status: string): string {
       return 'border-sky-500/40 bg-sky-500/10 text-sky-200';
     case 'INVALIDATED':
       return 'border-rose-500/40 bg-rose-500/10 text-rose-200';
+    case 'STALE_PREVIEW':
+      return 'border-amber-500/40 bg-amber-500/10 text-amber-200';
     case 'NO_TRADE':
       return 'border-neutral-700 bg-neutral-900 text-neutral-400';
     default:
@@ -255,7 +257,11 @@ export const MarketViewCard: React.FC<Props> = ({ data, onRefreshStrategist }) =
             {data.plan_status ?? 'ACTIVE'}
           </span>
           <span className="text-[10px] text-neutral-500 font-mono">
-            {timeLabel(data.generated_at)} → {timeLabel(data.valid_until)}
+            Slot {timeLabel(data.generated_at)} → {timeLabel(data.valid_until)}
+            {data.data_as_of ? ` · Dữ liệu ${timeLabel(data.data_as_of)}` : ''}
+            {data.daily_view_sent_at
+              ? ` · Đã gửi ${timeLabel(data.daily_view_sent_at)}`
+              : ''}
           </span>
           <button
             type="button"
@@ -267,6 +273,16 @@ export const MarketViewCard: React.FC<Props> = ({ data, onRefreshStrategist }) =
           </button>
         </div>
       </div>
+
+      {data.plan_stale ? (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-100">
+          ⚠️ <strong>PLAN CARRY CŨ:</strong> từ{' '}
+          <code>{data.plan_carried_from ?? 'slot trước'}</code> — quá 180 phút.
+          {data.plan_preview
+            ? ' Đang hiển thị preview dữ liệu mới (read-only); không phải Daily View signal.'
+            : ' Levels có thể đã cũ; chờ plan mới.'}
+        </div>
+      ) : null}
 
       {data.no_trade_reason ? (
         <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">

@@ -28,9 +28,11 @@ use tracing::warn;
 mod action;
 mod ai;
 mod config;
+mod daily_signal_preview;
 mod divergence;
 mod entry_check;
 mod health;
+mod ict_shadow;
 mod journal;
 mod live;
 mod macro_flow;
@@ -38,34 +40,47 @@ mod market;
 mod market_view;
 mod news;
 mod news_impact;
+mod rsi50_shadow;
+mod rsi50_swing;
 mod scanner;
 mod scenarios;
 mod setup_inbox;
 mod signals;
 mod simulation;
+mod stream;
+mod swing_shadow;
 mod telegram;
 mod webhooks;
+mod workflow;
 
 use action::get_action_view;
 use ai::ai_review_signal;
 use config::{calculate_lot, get_config, update_config};
+use daily_signal_preview::get_daily_signal_preview;
 use divergence::get_divergence_alerts;
 use entry_check::entry_check;
 use health::health_check;
+use ict_shadow::get_ict_shadow;
 use live::get_live_view;
 use macro_flow::get_macro_flow;
 use market::{get_htf_candles, get_market_context, get_recent_candles};
 use news::{
-    get_latest_macro_bias, get_news_calendar, send_daily_plan_telegram, trigger_daily_macro_cron,
+    get_latest_macro_bias, get_news_calendar, refresh_news_calendar, send_daily_plan_telegram,
+    trigger_daily_macro_cron,
 };
-use news_impact::{get_news_impact, get_news_impact_summary};
+use news_impact::{get_news_impact, get_news_impact_preview, get_news_impact_summary};
+use rsi50_shadow::get_rsi50_shadow;
+use rsi50_swing::get_rsi50_swing;
 use scanner::{send_scenario_telegram, start_scanner, stop_scanner};
 use scenarios::get_scenarios;
 use setup_inbox::get_setup_inbox;
-use signals::{close_all_signals, get_all_signals, get_stats};
+use signals::{archive_signal, close_all_signals, get_all_signals, get_stats};
 use simulation::simulate_setup;
+use stream::stream_signals;
+use swing_shadow::get_swing_shadow;
 use telegram::{send_signal_telegram, trigger_test_telegram};
 use webhooks::{receive_candle_webhook, receive_tradingview_webhook};
+use workflow::get_workflow_events;
 
 // Shared by the Telegram command worker (`/start`, `/stop`, `/view`, `/start-entry`).
 pub(crate) use entry_check::run_entry_check;
@@ -75,7 +90,7 @@ pub(crate) use market_view::compute_market_outlook;
 pub(crate) use market_view::refresh_market_strategist;
 pub(crate) use market_view::spread_proxy_atr;
 pub(crate) use scanner::{start_scanner_inner, stop_scanner_inner};
-pub(crate) use scenarios::current_scenarios;
+pub(crate) use scenarios::{current_scenarios, preview_scenarios_from_latest};
 
 /// Trạng thái ứng dụng chia sẻ an toàn giữa các luồng (Thread-safe Shared State)
 #[derive(Clone)]
@@ -104,6 +119,12 @@ pub struct AppState {
     pub spot_basis: Arc<RwLock<Option<f64>>>,
     /// Dedup key các briefing trước phiên đã gửi (mới nhất ở cuối).
     pub sent_session_alerts: Arc<RwLock<Vec<String>>>,
+    /// Dedup keys cho Telegram News Impact alerts (advisory, high-USD only).
+    pub news_impact_alerts_sent: Arc<RwLock<Vec<String>>>,
+    /// Daily View signal engine state (PRIMARY+ALTERNATE, one active direction).
+    pub daily_signal_state: Arc<RwLock<crate::daily_signal::DailySignalState>>,
+    /// Serializes the first scenario build/freeze of a daily slot.
+    pub daily_plan_lock: Arc<Mutex<()>>,
     /// Bối cảnh D1/H4/H1 read-only (None khi chưa fetch được HTF).
     pub market_context: Arc<RwLock<Option<MarketContext>>>,
     /// Nến H4 đã đóng (đã căn spot basis) cho chart "view toàn cảnh".
@@ -171,6 +192,8 @@ pub async fn persist_state(state: &AppState) -> Result<(), String> {
         signals: state.signals.read().await.clone(),
         daily_report: state.daily_report.read().await.clone(),
         sent_session_alerts: state.sent_session_alerts.read().await.clone(),
+        news_impact_alerts_sent: state.news_impact_alerts_sent.read().await.clone(),
+        daily_signal_state: state.daily_signal_state.read().await.clone(),
         active_watch_setup: state.active_watch_setup.read().await.clone(),
         action_watch_last_sent: state.action_trigger_last_sent.read().await.clone(),
         setup_alerts: state.setup_alerts.read().await.clone(),
@@ -191,6 +214,8 @@ pub fn create_router(state: AppState) -> Router {
         .route("/health", get(health_check))
         .route("/api/health", get(health_check))
         .route("/api/signals", get(get_all_signals))
+        .route("/api/signals/archive", post(archive_signal))
+        .route("/api/stream/signals", get(stream_signals))
         .route("/api/signals/close-all", post(close_all_signals))
         .route("/api/stats", get(get_stats))
         .route("/api/candles", get(get_recent_candles))
@@ -224,6 +249,13 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/news-calendar", get(get_news_calendar))
         .route("/api/news-impact", get(get_news_impact))
         .route("/api/news-impact/summary", get(get_news_impact_summary))
+        .route("/api/news-impact/preview", get(get_news_impact_preview))
+        .route("/api/daily-signal/preview", get(get_daily_signal_preview))
+        .route("/api/ict-shadow", get(get_ict_shadow))
+        .route("/api/rsi50-shadow", get(get_rsi50_shadow))
+        .route("/api/rsi50-swing", get(get_rsi50_swing))
+        .route("/api/workflow-events", get(get_workflow_events))
+        .route("/api/swing-shadow", get(get_swing_shadow))
         .route("/api/telegram/test", post(trigger_test_telegram))
         .route("/api/test-telegram", post(trigger_test_telegram))
         .route("/api/telegram/send-signal", post(send_signal_telegram))
@@ -233,6 +265,7 @@ pub fn create_router(state: AppState) -> Router {
             "/api/cron/trigger-daily-macro",
             post(trigger_daily_macro_cron),
         )
+        .route("/api/news/refresh", post(refresh_news_calendar))
         // Gửi lại kế hoạch ngày 07:00 theo yêu cầu (read-only, không quota)
         .route("/api/daily-plan/telegram", post(send_daily_plan_telegram))
         // Endpoint giả lập setup (is_simulated = true, không tiêu hao quota thật)
@@ -311,6 +344,37 @@ pub(crate) async fn htf_block_reason(
     } else {
         Some(reason)
     }
+}
+
+/// Final deterministic gate for live view-only streams that bypass the legacy
+/// scanner. Checks the operator's HTF/counter-macro settings and portfolio
+/// guardrails (concurrent, daily loss, same-direction cooldown) before send.
+pub(crate) async fn live_signal_block_reason(
+    state: &AppState,
+    config: &BotConfig,
+    signal: &Signal,
+    check_htf: bool,
+) -> Option<String> {
+    if check_htf {
+        if let Some(reason) = htf_block_reason(state, config, signal.signal_type.as_str()).await {
+            return Some(reason);
+        }
+    }
+    if let Some(reason) = crate::risk_guardrails::counter_macro_block_reason(config, signal) {
+        return Some(reason);
+    }
+    let signals = state.signals.read().await.clone();
+    let decision = crate::risk_guardrails::evaluate_risk_guardrails(
+        config,
+        &signals,
+        Utc::now(),
+        Some(signal.signal_type),
+        None,
+    );
+    if !decision.allowed {
+        return decision.reason;
+    }
+    None
 }
 
 /// Áp bộ lọc Volume Delta/CVD cho tín hiệu thật. Trả lý do nếu bị chặn;

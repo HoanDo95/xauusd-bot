@@ -134,6 +134,15 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 
 ## 8. Server operations
 
+SSH access from the operator laptop (this key is already trusted by the server):
+
+```bash
+ssh -i ~/.ssh/edgepool-server jason@xauusd-bot
+```
+
+`xauusd-bot` resolves to the tailnet address of the host. The self-hosted runner
+(§5) deploys without SSH; this key is only for interactive operations.
+
 ```bash
 cd /home/jason/xauusd-bot
 
@@ -195,6 +204,48 @@ Verify from outside:
 curl -I https://xauusd-bot.tailec308e.ts.net/                    # 401
 curl -u operator:<password> -I https://xauusd-bot.tailec308e.ts.net/  # 200
 ```
+
+### Restoring the dashboard URL after a serve reset
+
+`tailscale serve reset` (or `tailscale serve --https=443 off`) removes **all**
+serve/funnel mappings for the host, not just the target one. Other services on
+this box (`ticket-web-stadium` on `:8443` and `:10000`) share the same
+tailscaled, so a reset silently kills the dashboard while both containers stay
+healthy.
+
+Symptom:
+
+- `https://xauusd-bot.tailec308e.ts.net/` → `Connection refused` (also `:80`/`:443`).
+- `curl -I http://127.0.0.1:3000/healthz` on the server → still `200`.
+- `docker compose ps` → `xauusd-api` and `xauusd-web` `Up (healthy)`.
+- `journalctl -u tailscaled | grep 443` → `handleIngress: got ingress conn for
+  unconfigured "xauusd-bot.tailec308e.ts.net:443"; rejecting`.
+
+Fix — production runs **Funnel** on 443 so the dashboard also works outside the
+tailnet (Basic auth stays on):
+
+```bash
+tailscale funnel --bg --https=443 http://127.0.0.1:3000
+tailscale funnel status
+curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3000/healthz   # 200
+```
+
+For a tailnet-only deployment replace `funnel` with `serve`:
+
+```bash
+tailscale serve --bg --https=443 http://127.0.0.1:3000
+```
+
+`serve` on 443 is **not** a substitute for `funnel` for public clients: browser
+requests from outside the tailnet are rejected and tailscaled logs the same
+`unconfigured "...:443"` line, so a missing Funnel looks identical to a missing
+config. Check `tailscale funnel status`, not just `tailscale serve status`.
+Clients on the tailnet send `X-Forwarded-For: 100.x`; public Funnel clients send
+their real ISP address (visible in `docker logs xauusd-web`).
+
+Serve config lives in the tailscaled state file, so it survives a tailscaled
+restart; it only disappears on an explicit reset/off. Verify the dashboard URL
+again after any change to `tailscale serve`/`funnel` for another service.
 
 ## 11. CI on the self-hosted runner (current mode)
 

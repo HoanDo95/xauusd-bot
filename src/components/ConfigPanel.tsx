@@ -683,7 +683,7 @@ export const ConfigPanel: React.FC<Props> = ({
                   className="accent-emerald-500 w-4 h-4 rounded cursor-pointer mt-0.5"
                 />
                 <span className="text-[11px] text-neutral-300 leading-snug">
-                  Ưu tiên split session <span className="font-mono text-emerald-400">07:00–20:00 + 22:00–05:00 VN</span>; bỏ 20:00–22:00 và 05:00–07:00
+                  Ưu tiên split session <span className="font-mono text-emerald-400">07:00–05:00 VN</span>; chỉ bỏ 05:00–07:00 (bao gồm overlap 20:00–00:00)
                 </span>
               </label>
               <span className="text-[11px] text-neutral-500">Tắt nếu muốn quét cả ngày (không khuyến nghị)</span>
@@ -706,7 +706,7 @@ export const ConfigPanel: React.FC<Props> = ({
                   className="accent-emerald-500 w-4 h-4 rounded cursor-pointer mt-0.5"
                 />
                 <span className="text-[11px] text-neutral-300 leading-snug">
-                  Gửi briefing Telegram trước giờ mở phiên London / New York (T2–T6, tự động theo DST)
+                  Gửi briefing Telegram sau Daily View cho Sáng / London / New York (T2–T6, tự động theo DST)
                 </span>
               </label>
               <span className="text-[11px] text-neutral-500">
@@ -716,7 +716,7 @@ export const ConfigPanel: React.FC<Props> = ({
 
             <div className="flex flex-col gap-1.5">
               <label className="text-xs font-semibold text-neutral-300">
-                Số phút báo trước phiên
+                Daily View trước phiên
               </label>
               <div className="relative">
                 <input
@@ -739,7 +739,10 @@ export const ConfigPanel: React.FC<Props> = ({
                 <span className="absolute right-3 top-2 text-xs text-neutral-500 font-mono">phút</span>
               </div>
               <span className="text-[11px] text-neutral-500">
-                Mặc định 60 phút (1 giờ) — cho phép 15–120 phút
+                Mặc định 60 phút (1 giờ) — cho phép 15–120 phút. Daily View chờ nến M15
+                đóng đầu tiên sau mốc phiên: Sáng 07:15; brief sau Daily 10 phút
+                (07:25 / 14:25 / 20:55 VN, mùa hè 13:25 / 19:55). NY brief neo NYSE:
+                FX NY mở 20:00, tin Mỹ 20:30, NYSE 21:30 (mùa hè 19:00 / 19:30 / 20:30).
               </span>
             </div>
           </div>
@@ -891,11 +894,11 @@ export const ConfigPanel: React.FC<Props> = ({
           <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-4 flex flex-col gap-3">
             <div>
               <div className="text-xs font-bold text-amber-300 uppercase tracking-wider">
-                📰 NEWS IMPACT — đo phản ứng vàng sau tin (advisory)
+                📰 NEWS IMPACT — đo phản ứng Vàng &amp; USD sau tin (advisory)
               </div>
               <p className="text-[11px] text-neutral-400 leading-relaxed max-w-2xl">
-                Phân loại tin, tính surprise actual/forecast, đo +15m/+60m/+240m và volume. Không
-                ảnh hưởng tín hiệu, kill switch, score hay lệnh thật.
+                Phân loại tin, tính surprise actual/forecast, đo +15m/+60m/+240m cho Vàng và
+                USD/DXY. Không ảnh hưởng tín hiệu, kill switch, score hay lệnh thật.
               </p>
             </div>
             <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
@@ -909,6 +912,37 @@ export const ConfigPanel: React.FC<Props> = ({
               />
               <span className="font-semibold text-white">
                 Bật News Impact &amp; Reaction journal
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
+              <input
+                type="checkbox"
+                checked={formData.news_impact_alert_enabled ?? true}
+                disabled={!(formData.news_reaction_enabled ?? true)}
+                onChange={(e) =>
+                  setFormData({ ...formData, news_impact_alert_enabled: e.target.checked })
+                }
+                className="accent-amber-500 w-4 h-4 rounded cursor-pointer disabled:opacity-40"
+              />
+              <span className="font-semibold text-white">
+                Bật Telegram News Impact alert sau tin đỏ (High USD)
+              </span>
+            </label>
+            <p className="text-[11px] text-neutral-500 -mt-1">
+              Gửi alert advisory sau +15m và cập nhật +60m nếu hướng Vàng/USD đổi. Không phải
+              Entry/SL/TP, không ảnh hưởng tín hiệu.
+            </p>
+            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
+              <input
+                type="checkbox"
+                checked={formData.news_impact_alert_to_scalp ?? true}
+                onChange={(e) =>
+                  setFormData({ ...formData, news_impact_alert_to_scalp: e.target.checked })
+                }
+                className="accent-amber-500 w-4 h-4 rounded cursor-pointer"
+              />
+              <span className="font-semibold text-white">
+                Gửi News Impact về scalp channel (thay vì primary)
               </span>
             </label>
             <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
@@ -988,13 +1022,200 @@ export const ConfigPanel: React.FC<Props> = ({
               className="accent-sky-500 w-4 h-4 rounded cursor-pointer"
             />
             <span className="font-semibold text-white">
-              Bật kế hoạch ngày 07:00 qua Telegram
+              Bật Daily View qua Telegram
             </span>
           </label>
           <p className="text-[11px] text-neutral-500 leading-relaxed -mt-2">
-            Gửi macro/news + PRIMARY/ALTERNATE/WATCHLIST mỗi ngày lúc 07:00 (giờ server). Chỉ đọc:
-            không ảnh hưởng lệnh thật, không chèn tín hiệu và không tự vào lệnh.
+            3 Daily View mỗi ngày, gửi sau nến M15 đóng đầu tiên: 07:15 / 14:15 / 20:45 VN
+            (mùa hè 07:15 / 13:15 / 19:45; DST-aware). Chỉ đọc: không tự vào lệnh. Signal chỉ
+            được tạo bởi Daily View signal engine bên dưới.
           </p>
+
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4 flex flex-col gap-3">
+            <div>
+              <div className="text-xs font-bold text-emerald-300 uppercase tracking-wider">
+                🎯 DAILY VIEW SIGNAL — nguồn signal duy nhất (giai đoạn test)
+              </div>
+              <p className="text-[11px] text-neutral-400 leading-relaxed max-w-2xl">
+                PRIMARY + ALTERNATE của Daily View được arm theo slot. M15 close xác nhận trigger
+                mới tạo signal; chỉ một hướng active tại một thời điểm. Signal gửi scalp kèm citation.
+              </p>
+            </div>
+            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
+              <input
+                type="checkbox"
+                checked={formData.daily_plan_signal_enabled ?? true}
+                onChange={(e) =>
+                  setFormData({ ...formData, daily_plan_signal_enabled: e.target.checked })
+                }
+                className="accent-emerald-500 w-4 h-4 rounded cursor-pointer"
+              />
+              <span className="font-semibold text-white">
+                Bật signal từ Daily View trigger
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
+              <input
+                type="checkbox"
+                checked={formData.scenario_auto_signal_enabled ?? false}
+                onChange={(e) =>
+                  setFormData({ ...formData, scenario_auto_signal_enabled: e.target.checked })
+                }
+                className="accent-amber-500 w-4 h-4 rounded cursor-pointer"
+              />
+              <span className="font-semibold text-amber-200">
+                Bật lại scenario tự confirm thành signal cũ (SETUP ENGINE + SCANNER SCENARIO)
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
+              <input
+                type="checkbox"
+                checked={formData.scenario_alert_telegram_enabled ?? false}
+                onChange={(e) =>
+                  setFormData({ ...formData, scenario_alert_telegram_enabled: e.target.checked })
+                }
+                className="accent-amber-500 w-4 h-4 rounded cursor-pointer"
+              />
+              <span className="font-semibold text-amber-200">
+                Bật Telegram PRE_ALERT/TRIGGERED/INVALIDATED của setup engine cũ
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
+              <input
+                type="checkbox"
+                checked={formData.legacy_scanner_signal_enabled ?? false}
+                onChange={(e) =>
+                  setFormData({ ...formData, legacy_scanner_signal_enabled: e.target.checked })
+                }
+                className="accent-amber-500 w-4 h-4 rounded cursor-pointer"
+              />
+              <span className="font-semibold text-amber-200">
+                Bật lại scanner pinbar/volume signal live
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
+              <input
+                type="checkbox"
+                checked={formData.legacy_swing_shadow_enabled ?? true}
+                onChange={(e) =>
+                  setFormData({ ...formData, legacy_swing_shadow_enabled: e.target.checked })
+                }
+                className="accent-sky-500 w-4 h-4 rounded cursor-pointer"
+              />
+              <span className="font-semibold text-sky-200">
+                Bật Legacy Gold Signal swing shadow (structural, simulated only)
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
+              <input
+                type="checkbox"
+                checked={formData.legacy_swing_shadow_deterministic ?? true}
+                onChange={(e) =>
+                  setFormData({
+                    ...formData,
+                    legacy_swing_shadow_deterministic: e.target.checked,
+                  })
+                }
+                className="accent-sky-500 w-4 h-4 rounded cursor-pointer"
+              />
+              <span className="font-semibold text-sky-200">
+                Deterministic HTF H4/D1 (tắt AI Decision cho shadow)
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
+              <input
+                type="checkbox"
+                checked={formData.legacy_swing_shadow_rsi_regime_50 ?? false}
+                onChange={(e) =>
+                  setFormData({
+                    ...formData,
+                    legacy_swing_shadow_rsi_regime_50: e.target.checked,
+                  })
+                }
+                className="accent-amber-500 w-4 h-4 rounded cursor-pointer"
+              />
+              <span className="font-semibold text-amber-200">
+                Thêm RSI regime 50 (chỉ deterministic; ít lệnh hơn)
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
+              <input
+                type="checkbox"
+                checked={formData.legacy_swing_live_enabled ?? false}
+                onChange={(e) =>
+                  setFormData({
+                    ...formData,
+                    legacy_swing_live_enabled: e.target.checked,
+                  })
+                }
+                className="accent-rose-500 w-4 h-4 rounded cursor-pointer"
+              />
+              <span className="font-semibold text-rose-200">
+                GOLD SIGNAL — SWING VIEW live (scalp, view-only)
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
+              <input
+                type="checkbox"
+                checked={formData.rsi50_swing_enabled ?? true}
+                onChange={(e) =>
+                  setFormData({ ...formData, rsi50_swing_enabled: e.target.checked })
+                }
+                className="accent-cyan-500 w-4 h-4 rounded cursor-pointer"
+              />
+              <span className="font-semibold text-cyan-200">
+                Bật RSI50 Swing live view-only (structural exits, scalp)
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
+              <input
+                type="checkbox"
+                checked={formData.rsi50_swing_telegram_enabled ?? true}
+                onChange={(e) =>
+                  setFormData({ ...formData, rsi50_swing_telegram_enabled: e.target.checked })
+                }
+                className="accent-cyan-500 w-4 h-4 rounded cursor-pointer"
+              />
+              <span className="font-semibold text-cyan-200">
+                Gửi Telegram scalp cho RSI50 Swing
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
+              <input
+                type="checkbox"
+                checked={formData.rsi50_swing_direction_lock ?? true}
+                onChange={(e) =>
+                  setFormData({ ...formData, rsi50_swing_direction_lock: e.target.checked })
+                }
+                className="accent-cyan-500 w-4 h-4 rounded cursor-pointer"
+              />
+              <span className="font-semibold text-cyan-200">
+                Chặn RSI50 Swing ngược chiều Daily View
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
+              <input
+                type="checkbox"
+                checked={formData.rsi50_swing_require_htf_alignment ?? true}
+                onChange={(e) =>
+                  setFormData({
+                    ...formData,
+                    rsi50_swing_require_htf_alignment: e.target.checked,
+                  })
+                }
+                className="accent-cyan-500 w-4 h-4 rounded cursor-pointer"
+              />
+              <span className="font-semibold text-cyan-200">
+                RSI50 Swing: yêu cầu H4 xác nhận hoặc H1 không ngược hướng
+              </span>
+            </label>
+
+            <p className="text-[11px] text-neutral-500 leading-relaxed">
+              Mặc định: Daily View + Swing Live ON. Các luồng research yếu (ICT shadow,
+              RSI50 shadow, session shadow, retest shadow) đã được gỡ khỏi dashboard để hệ thống
+              gọn hơn; backend flag vẫn có thể bật lại qua API khi cần.
+            </p>
+          </div>
 
           <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
             <input
@@ -1480,22 +1701,10 @@ export const ConfigPanel: React.FC<Props> = ({
                   className="accent-sky-500 w-4 h-4 rounded cursor-pointer"
                 />
                 <span className="font-semibold text-sky-200">
-                  Quiet mode — chỉ gửi CONFIRMED SIGNAL + Daily/Scenario
+                  Quiet mode — setup alerts dashboard-only; Daily View signal/News Impact scalp
                 </span>
               </label>
-              <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
-                <input
-                  type="checkbox"
-                  checked={formData.retest_shadow_enabled ?? true}
-                  onChange={(e) =>
-                    setFormData({ ...formData, retest_shadow_enabled: e.target.checked })
-                  }
-                  className="accent-amber-500 w-4 h-4 rounded cursor-pointer"
-                />
-                <span className="font-semibold text-amber-200">
-                  Bật RETEST SHADOW research (journal/Telegram, không signal)
-                </span>
-              </label>
+
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1631,50 +1840,6 @@ export const ConfigPanel: React.FC<Props> = ({
             </span>
           </div>
 
-          {/* SESSION SHADOW — journal only */}
-          <div className="rounded-xl border border-teal-500/30 bg-teal-500/5 p-4 flex flex-col gap-3">
-            <div>
-              <div className="text-xs font-bold text-teal-300 uppercase tracking-wider">
-                🧭 SESSION SHADOW — confirmed scenario, mọi session
-              </div>
-              <p className="text-[11px] text-neutral-400 leading-relaxed max-w-2xl">
-                Ghi journal confirmed PRIMARY/ALTERNATE scenario ở mọi session, dùng cùng
-                Entry/SL/TP như live. Chỉ research, không Telegram, không signal, không ảnh hưởng lệnh thật,
-                không AI, không auto-trade. Dùng để so sánh current 13–23 VN vs split vs full 24h.
-              </p>
-            </div>
-            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
-              <input
-                type="checkbox"
-                checked={formData.session_shadow_enabled ?? false}
-                onChange={(e) =>
-                  setFormData({ ...formData, session_shadow_enabled: e.target.checked })
-                }
-                className="accent-teal-500 w-4 h-4 rounded cursor-pointer"
-              />
-              <span className="font-semibold text-teal-200">
-                Bật SESSION SHADOW (mặc định tắt)
-              </span>
-            </label>
-            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
-              <input
-                type="checkbox"
-                checked={formData.session_shadow_telegram_enabled ?? false}
-                disabled={!(formData.session_shadow_enabled ?? false)}
-                onChange={(e) =>
-                  setFormData({
-                    ...formData,
-                    session_shadow_telegram_enabled: e.target.checked,
-                  })
-                }
-                className="accent-teal-500 w-4 h-4 rounded cursor-pointer disabled:opacity-40"
-              />
-              <span className="text-teal-200">
-                Gửi Telegram research alert (không phải signal)
-              </span>
-            </label>
-          </div>
-
           {/* MARKET VIEW — always-on outlook */}
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4 flex flex-col gap-4">
             <div>
@@ -1684,8 +1849,9 @@ export const ConfigPanel: React.FC<Props> = ({
               <p className="text-[11px] text-neutral-400 leading-relaxed max-w-2xl">
                 Gửi Market Outlook dạng trade plan: cấu trúc, Primary/Alternative zones,
                 trigger, SL/TP, invalidation và risk notes. Bot gửi đúng 3 slot
-                <strong className="text-neutral-200"> 07:00 / 13:00 / 19:00 VN</strong> (T2–T6),
-                mỗi lần đều qua AI Strategist; chỉ gửi plan khi PRIMARY confidence ≥ 60%.
+                <strong className="text-neutral-200"> 07:00 + 60 phút trước London/NY open</strong>{' '}
+                (DST-aware, T2–T6), mỗi lần đều qua AI Strategist; chỉ gửi plan khi PRIMARY
+                confidence ≥ 60%. Daily View/Brief chỉ gửi kênh chính.
               </p>
             </div>
             <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
@@ -2107,8 +2273,8 @@ export const ConfigPanel: React.FC<Props> = ({
                 className="w-full bg-neutral-950 border border-neutral-800 focus:border-sky-500 rounded-lg px-3 py-2 text-xs font-mono text-white outline-none"
               />
               <span className="text-[11px] text-neutral-500">
-                Nhận Daily View / Scenario View / CONFIRMED SIGNAL khi có setup actionable.
-                PRE_ALERT và INVALIDATED chỉ gửi kênh chính. Dùng cùng bot token; bot phải là admin
+                Nhận Daily View signal + News Impact alert (advisory). Daily View/Brief và
+                PRE_ALERT/INVALIDATED không gửi kênh này. Dùng cùng bot token; bot phải là admin
                 của kênh và có quyền Post Messages.
               </span>
             </div>

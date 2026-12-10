@@ -16,6 +16,9 @@ import type {
   MarketOutlook,
   NewsCalendarData,
   NewsImpactResponse,
+  Rsi50SwingResponse,
+  SwingShadowResponse,
+  WorkflowEventsResponse,
   ScenarioResponse,
   Signal,
   StrategistView,
@@ -513,9 +516,41 @@ export function fetchNewsCalendar(): Promise<NewsCalendarData> {
   return request<NewsCalendarData>('/api/news-calendar');
 }
 
+export interface NewsRefreshResponse {
+  status: string;
+  currentEvents: number;
+  nextWeekEvents: number;
+  touched: number;
+  updatedAt?: string | null;
+  message?: string;
+}
+
+/** POST /api/news/refresh — sync this week + next week ForexFactory calendar. */
+export function refreshNewsCalendar(): Promise<NewsRefreshResponse> {
+  return request<NewsRefreshResponse>('/api/news/refresh', { method: 'POST' });
+}
+
 /** GET /api/news-impact — advisory news classification + post-event gold reaction. */
 export function fetchNewsImpact(limit = 50): Promise<NewsImpactResponse> {
   return request<NewsImpactResponse>(`/api/news-impact?limit=${limit}`);
+}
+
+
+/** GET /api/rsi50-swing — live view-only RSI50 Swing status/journal. */
+export function fetchRsi50Swing(): Promise<Rsi50SwingResponse> {
+  return request<Rsi50SwingResponse>('/api/rsi50-swing');
+}
+
+/** GET /api/swing-shadow — structural/swing shadow of the legacy strict scanner. */
+export function fetchSwingShadow(): Promise<SwingShadowResponse> {
+  return request<SwingShadowResponse>('/api/swing-shadow');
+}
+
+/** GET /api/workflow-events — exact workflow timestamps for one signal. */
+export function fetchWorkflowEvents(signalId: string): Promise<WorkflowEventsResponse> {
+  return request<WorkflowEventsResponse>(
+    `/api/workflow-events?signal_id=${encodeURIComponent(signalId)}`
+  );
 }
 
 /** GET /api/health — engine, feed, quota and trend status. */

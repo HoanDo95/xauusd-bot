@@ -13,6 +13,8 @@ import {
   MarketOutlook,
   NewsCalendarData,
   NewsImpactResponse,
+  Rsi50SwingResponse,
+  SwingShadowResponse,
   Scenario,
   ScenarioResponse,
   Signal,
@@ -31,6 +33,8 @@ import {
   fetchMarketView,
   fetchNewsCalendar,
   fetchNewsImpact,
+  fetchRsi50Swing,
+  fetchSwingShadow,
   fetchScenarios,
   fetchSignals,
   refreshMarketStrategist,
@@ -59,9 +63,12 @@ import { SimulateToolbar } from '../components/SimulateToolbar';
 import { SignalCard } from '../components/SignalCard';
 import { SetupInboxPanel } from '../components/SetupInboxPanel';
 import { SignalModal } from '../components/SignalModal';
+import { WorkflowPanel } from '../components/WorkflowPanel';
 import { ConfigPanel } from '../components/ConfigPanel';
 import { NewsKillSwitchBanner } from '../components/NewsKillSwitchBanner';
 import { NewsImpactCard } from '../components/NewsImpactCard';
+import { Rsi50SwingCard } from '../components/Rsi50SwingCard';
+import { SwingShadowCard } from '../components/SwingShadowCard';
 import { PositionSizeWidget } from '../components/PositionSizeWidget';
 import { WebhookAndMacroHub } from '../components/WebhookAndMacroHub';
 
@@ -157,9 +164,24 @@ const DEFAULT_CONFIG: BotConfig = {
   max_spread_proxy_atr: 1.0,
   macro_flow_enabled: true,
   daily_plan_enabled: true,
+  daily_plan_signal_enabled: true,
+  scenario_auto_signal_enabled: false,
+  scenario_alert_telegram_enabled: false,
+  legacy_scanner_signal_enabled: false,
+  legacy_swing_shadow_enabled: true,
+  legacy_swing_shadow_deterministic: true,
+  legacy_swing_shadow_rsi_regime_50: false,
+  legacy_swing_live_enabled: false,
+  rsi50_shadow_enabled: true,
+  rsi50_shadow_h4_only: true,
+  rsi50_swing_enabled: true,
+  rsi50_swing_telegram_enabled: true,
+  rsi50_swing_direction_lock: true,
+  ict_shadow_enabled: false,
   weekend_brief_enabled: true,
   news_reaction_enabled: true,
   news_ai_analyst_enabled: true,
+  news_impact_alert_enabled: true,
   news_ai_daily_cap: 6,
   news_reaction_horizon_minutes: 240,
 };
@@ -204,6 +226,8 @@ function scenarioLevelsLabel(scenario: Scenario): string {
 
 export default function DashboardPage() {
   const [currentTab, setCurrentTab] = useState<DashboardTab>('monitor');
+  const [workflowSignalId, setWorkflowSignalId] = useState<string | null>(null);
+  const [sseConnected, setSseConnected] = useState(false);
 
   const [candles, setCandles] = useState<Candle[]>([]);
   const [supports, setSupports] = useState<SupportResistanceZone[]>([]);
@@ -224,6 +248,8 @@ export default function DashboardPage() {
   const [inspectingSignal, setInspectingSignal] = useState<Signal | null>(null);
   const [newsData, setNewsData] = useState<NewsCalendarData | null>(null);
   const [newsImpact, setNewsImpact] = useState<NewsImpactResponse | null>(null);
+  const [rsi50Swing, setRsi50Swing] = useState<Rsi50SwingResponse | null>(null);
+  const [swingShadow, setSwingShadow] = useState<SwingShadowResponse | null>(null);
   const [marketContext, setMarketContext] = useState<MarketContext | null>(null);
   const [volumeDelta, setVolumeDelta] = useState<VolumeDeltaSnapshot | null>(null);
   const [divergenceAlerts, setDivergenceAlerts] = useState<DivergenceAlertsResponse>({
@@ -318,6 +344,24 @@ export default function DashboardPage() {
     }
   }, []);
 
+  const loadRsi50Swing = useCallback(async () => {
+    try {
+      const data = await fetchRsi50Swing();
+      setRsi50Swing(data);
+    } catch (err) {
+      console.error('Lỗi tải RSI50 Swing:', err);
+    }
+  }, []);
+
+  const loadSwingShadow = useCallback(async () => {
+    try {
+      const data = await fetchSwingShadow();
+      setSwingShadow(data);
+    } catch (err) {
+      console.error('Lỗi tải Swing shadow:', err);
+    }
+  }, []);
+
   // Fetch read-only D1/H4/H1 context for the "view toàn cảnh" panel.
   const loadMarketContext = useCallback(async () => {    try {
       const data = await fetchMarketContext();
@@ -392,20 +436,50 @@ export default function DashboardPage() {
     }
   }, []);
 
+  // Signal updates arrive via SSE as soon as the backend state changes.
+  // The 60s interval below still refreshes market/news data; signals are no
+  // longer polled. EventSource reconnects automatically after API restarts.
+  useEffect(() => {
+    const source = new EventSource('/api/stream/signals');
+    source.addEventListener('signals', (event) => {
+      try {
+        const data = JSON.parse((event as MessageEvent).data) as {
+          signals?: Signal[];
+          signalsToday?: number;
+        };
+        if (Array.isArray(data.signals)) {
+          setSignals(data.signals);
+          setSignalsToday(data.signalsToday ?? 0);
+          setActiveSignal((prev) => prev ?? data.signals?.[0] ?? null);
+          // Keep the shadow cards in lockstep with signal status changes.
+          void loadSwingShadow();
+          void loadRsi50Swing();
+        }
+      } catch (err) {
+        console.error('Lỗi parse SSE signals:', err);
+      }
+    });
+    source.onopen = () => setSseConnected(true);
+    source.onerror = () => setSseConnected(false);
+    return () => source.close();
+  }, []);
+
   useEffect(() => {
     void loadCandles();
     void loadSignals();
     void loadConfig();
     void loadNewsCalendar();
     void loadNewsImpact();
+    void loadRsi50Swing();
+    void loadSwingShadow();
     void loadMarketContext();
 
     // Keep the desk in sync with the 60-second backend scanner.
     const timer = setInterval(() => {
       void loadCandles();
-      void loadSignals();
       void loadNewsCalendar();
       void loadNewsImpact();
+        void loadSwingShadow();
       void loadMarketContext();
     }, 60_000);
 
@@ -416,6 +490,8 @@ export default function DashboardPage() {
     loadConfig,
     loadNewsCalendar,
     loadNewsImpact,
+    loadRsi50Swing,
+    loadSwingShadow,
     loadMarketContext,
   ]);
 
@@ -638,6 +714,7 @@ export default function DashboardPage() {
         {/* News Kill Switch & Macro Bias Banner */}
         <NewsKillSwitchBanner
           newsData={newsData}
+          newsImpact={newsImpact}
           onToggleKillSwitch={() =>
             handleSaveConfig({ ...config, kill_switch_enabled: !config.kill_switch_enabled })
           }
@@ -665,7 +742,16 @@ export default function DashboardPage() {
             {/* Compact discretionary plan + verdict + scanner preview */}
             <TradePlanCard data={marketView} />
 
-            <ActionCard data={actionView} aiDecision={actionView?.aiDecision ?? aiDecision} />
+            <ActionCard
+              data={actionView}
+              aiDecision={actionView?.aiDecision ?? aiDecision}
+              planStale={marketView?.plan_stale}
+              planCarriedFrom={marketView?.plan_carried_from}
+              planPreview={marketView?.plan_preview}
+              signalStale={marketView?.signal_stale}
+              signalCarriedFrom={marketView?.signal_carried_from}
+              previewView={marketView}
+            />
 
             <LiveSetupCard
               config={config}
@@ -710,6 +796,9 @@ export default function DashboardPage() {
                 <HtfChartCard />
 
                 <NewsImpactCard data={newsImpact} />
+
+
+                <SwingShadowCard data={swingShadow} />
 
                 <SimulateToolbar
                   onSimulate={handleSimulate}
@@ -839,7 +928,18 @@ export default function DashboardPage() {
         {currentTab === 'inbox' && <SetupInboxPanel />}
 
         {currentTab === 'signals' && (
-          <div className="bg-neutral-900 border border-neutral-800 rounded-xl p-5 flex flex-col gap-4">
+          <div className="flex flex-col gap-5">
+            <WorkflowPanel
+              signals={signals}
+              liveConnected={sseConnected}
+              selectedSignalId={workflowSignalId}
+              onSelectSignal={setWorkflowSignalId}
+              onRefresh={() => {
+                void loadSignals();
+              }}
+            />
+            <Rsi50SwingCard data={rsi50Swing} />
+            <div className="bg-neutral-900 border border-neutral-800 rounded-xl p-5 flex flex-col gap-4">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div>
                 <h3 className="text-base font-bold text-white tracking-tight">
@@ -910,6 +1010,21 @@ export default function DashboardPage() {
                             SIM
                           </span>
                         )}
+                        {sig.dedup_key?.startsWith('SWING_') && (
+                          <span className="ml-1.5 px-1.5 py-0.5 rounded text-[9px] bg-sky-500/20 text-sky-300 border border-sky-500/30">
+                            SWING
+                          </span>
+                        )}
+                        {sig.dedup_key?.startsWith('RSI50SWING_') && (
+                          <span className="ml-1.5 px-1.5 py-0.5 rounded text-[9px] bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">
+                            RSI50-SWING
+                          </span>
+                        )}
+                        {sig.dedup_key?.startsWith('SWINGLIVE_') && (
+                          <span className="ml-1.5 px-1.5 py-0.5 rounded text-[9px] bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                            SWING-LIVE
+                          </span>
+                        )}
                       </td>
                       <td className="py-3 px-3 text-neutral-300">{sig.timeframe}</td>
                       <td className="py-3 px-3 text-right text-white font-bold tabular-nums">
@@ -936,20 +1051,36 @@ export default function DashboardPage() {
                         </span>
                       </td>
                       <td className="py-3 px-3 text-right">
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setInspectingSignal(sig);
-                          }}
-                          className="text-amber-400 hover:text-amber-300 font-medium cursor-pointer"
-                        >
-                          Xem Alert
-                        </button>
+                        <div className="inline-flex items-center gap-2">
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setWorkflowSignalId(sig.id);
+                              document
+                                .getElementById('signal-workflow')
+                                ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                            }}
+                            className="text-cyan-400 hover:text-cyan-300 font-medium cursor-pointer"
+                          >
+                            Workflow
+                          </button>
+                          <span className="text-neutral-700">·</span>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setInspectingSignal(sig);
+                            }}
+                            className="text-amber-400 hover:text-amber-300 font-medium cursor-pointer"
+                          >
+                            Xem Alert
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
+            </div>
             </div>
           </div>
         )}

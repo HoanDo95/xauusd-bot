@@ -34,6 +34,8 @@ function planStatusTone(status: string): string {
       return 'border-sky-500/40 bg-sky-500/10 text-sky-200';
     case 'INVALIDATED':
       return 'border-rose-500/40 bg-rose-500/10 text-rose-200';
+    case 'STALE_PREVIEW':
+      return 'border-amber-500/40 bg-amber-500/10 text-amber-200';
     case 'NO_TRADE':
       return 'border-neutral-700 bg-neutral-900 text-neutral-400';
     default:
@@ -217,6 +219,16 @@ export const TradePlanCard: React.FC<Props> = ({ data }) => {
           {copied ? 'Đã copy' : 'Copy plan'}
         </button>
       </div>
+
+      {data.plan_stale ? (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-100">
+          ⚠️ <strong>PLAN CARRY CŨ:</strong> từ{' '}
+          <code>{data.plan_carried_from ?? 'slot trước'}</code> — quá 180 phút.
+          {data.plan_preview
+            ? ' Levels bên dưới là preview dữ liệu mới, không phải Daily View signal.'
+            : ' Levels có thể đã cũ; chờ plan mới.'}
+        </div>
+      ) : null}
 
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] font-mono text-neutral-400">
         <span>{data.structure}</span>

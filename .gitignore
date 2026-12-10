@@ -12,3 +12,7 @@ backups/
 !.env.example
 target/
 .next/
+
+# Python research caches
+__pycache__/
+*.pyc

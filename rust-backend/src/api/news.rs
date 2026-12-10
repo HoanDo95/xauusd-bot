@@ -1,5 +1,6 @@
 use super::{current_live_view, current_scenarios, persist_state, AppState};
-use crate::news_filter::{EconomicEvent, ImpactLevel};
+use crate::analyzer::GoldMarketAnalyzer;
+use crate::news_filter::{EconomicEvent, ImpactLevel, MacroBias};
 use crate::scheduler::DailyScheduler;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use chrono::{Duration, Utc};
@@ -42,10 +43,29 @@ pub(super) async fn get_news_calendar(State(state): State<AppState>) -> impl Int
     let config = state.config.read().await.clone();
     let now = Utc::now();
 
-    let (events, active, active_event, reason) = {
+    let (events, active, active_event, reason, updated_at) = {
         let nf = state.news_filter.read().await;
         let (active, active_event, reason) = nf.evaluate_news_status(now, &config);
-        (nf.calendar_events.clone(), active, active_event, reason)
+        (
+            nf.calendar_events.clone(),
+            active,
+            active_event,
+            reason,
+            nf.calendar_updated_at,
+        )
+    };
+
+    // Resolve AUTO to the same EMA50 rule used by the signal engine so the
+    // dashboard banner shows BULLISH/BEARISH instead of a permanent NEUTRAL.
+    let (effective_bias, ema50) = {
+        let candles = state.candles.read().await;
+        let ema50 = GoldMarketAnalyzer::calculate_ema(&candles, 50);
+        let bias = if config.macro_bias.eq_ignore_ascii_case("AUTO") {
+            GoldMarketAnalyzer::detect_ema_trend_bias(&candles)
+        } else {
+            MacroBias::from_str_ci(&config.macro_bias)
+        };
+        (bias.as_str().to_string(), ema50)
     };
 
     let pre = config.pre_news_buffer_minutes;
@@ -73,8 +93,12 @@ pub(super) async fn get_news_calendar(State(state): State<AppState>) -> impl Int
         "killSwitchReason": reason,
         "killSwitchEnabled": config.kill_switch_enabled,
         "macroBias": config.macro_bias,
+        "effectiveBias": effective_bias,
+        "trendBias": effective_bias,
+        "ema50": ema50,
         "nextHighImpactEvent": next_high_view,
         "nextHighImpactInMinutes": next_high.map(|event| (event.scheduled_time - now).num_minutes()),
+        "updatedAt": updated_at,
     }))
 }
 
@@ -89,9 +113,22 @@ pub(super) async fn get_latest_macro_bias(State(state): State<AppState>) -> impl
         let (active, event, _) = nf.evaluate_news_status(now, &config);
         (active, event)
     };
+    let (effective_bias, ema50) = {
+        let candles = state.candles.read().await;
+        let ema50 = GoldMarketAnalyzer::calculate_ema(&candles, 50);
+        let bias = if config.macro_bias.eq_ignore_ascii_case("AUTO") {
+            GoldMarketAnalyzer::detect_ema_trend_bias(&candles)
+        } else {
+            MacroBias::from_str_ci(&config.macro_bias)
+        };
+        (bias.as_str().to_string(), ema50)
+    };
 
     Json(json!({
         "macro_bias": config.macro_bias,
+        "effective_bias": effective_bias,
+        "trend_bias": effective_bias,
+        "ema50": ema50,
         "daily_report": report,
         "is_kill_switch_active": is_kill_switch_active,
         "active_blocking_event": active_event,
@@ -100,17 +137,70 @@ pub(super) async fn get_latest_macro_bias(State(state): State<AppState>) -> impl
 }
 
 /// Kích hoạt phiên chạy Daily Cron thủ công (07:00 AM Scan).
+/// POST /api/news/refresh
+///
+/// Refresh this week + next week's ForexFactory calendar without running the
+/// macro/AI report. Used by the News tab refresh button.
+pub(super) async fn refresh_news_calendar(State(state): State<AppState>) -> impl IntoResponse {
+    let scheduler = DailyScheduler::from_env();
+    let current = scheduler.fetch_economic_events_strict().await;
+    let next_week = scheduler.fetch_next_week_economic_events().await;
+    if current.is_none() && next_week.is_empty() {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "status": "error",
+                "message": "Không refresh được lịch ForexFactory (current + next week).",
+            })),
+        );
+    }
+    let current_count = current.as_ref().map(|events| events.len()).unwrap_or(0);
+    let (touched, updated_at) = {
+        let mut nf = state.news_filter.write().await;
+        let mut touched = 0;
+        if let Some(events) = current {
+            nf.update_events(events);
+            touched += current_count;
+        }
+        if !next_week.is_empty() {
+            touched += nf.merge_event_details(&next_week);
+        }
+        (touched, nf.calendar_updated_at)
+    };
+    info!(
+        "📅 [News Calendar] Manual refresh: current={}, nextWeek={}, touched={}.",
+        current_count,
+        next_week.len(),
+        touched
+    );
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "currentEvents": current_count,
+            "nextWeekEvents": next_week.len(),
+            "touched": touched,
+            "updatedAt": updated_at,
+        })),
+    )
+}
+
 pub(super) async fn trigger_daily_macro_cron(State(state): State<AppState>) -> impl IntoResponse {
     info!("⚡ [Manual Trigger] Kích hoạt phiên quét Daily Cron 07:00 AM...");
 
     // AI là tùy chọn; from_env tự chọn OpenCode Go/Gemini/OpenRouter hoặc EMA fallback.
     let scheduler = DailyScheduler::from_env();
 
-    // 1. Quét lịch tin ForexFactory thật
+    // 1. Quét lịch tin ForexFactory thật + tuần tới để dashboard có sự kiện
+    // sắp tới (nhất là cuối tuần).
     let events = scheduler.fetch_daily_economic_events().await;
+    let next_week = scheduler.fetch_next_week_economic_events().await;
     {
         let mut nf = state.news_filter.write().await;
         nf.update_events(events.clone());
+        if !next_week.is_empty() {
+            nf.merge_event_details(&next_week);
+        }
     }
 
     // 2. Báo cáo vĩ mô D1 + Macro/Flow (hoặc AI nếu có key). Không dùng M15
@@ -123,21 +213,18 @@ pub(super) async fn trigger_daily_macro_cron(State(state): State<AppState>) -> i
     };
     let live_price = *state.live_price.read().await;
     let macro_flow = state.macro_flow.read().await.clone();
+    let market_context = state.market_context.read().await.clone();
     let mut report = scheduler
-        .fetch_daily_macro_bias_from_context(&report_candles, live_price, macro_flow.as_ref())
+        .fetch_daily_macro_bias_from_context(
+            &report_candles,
+            live_price,
+            macro_flow.as_ref(),
+            market_context.as_ref(),
+        )
         .await;
-    report.high_impact_events_today = events
-        .iter()
-        .filter(|event| event.impact == ImpactLevel::High)
-        .take(6)
-        .map(|event| {
-            format!(
-                "{} ({})",
-                event.title,
-                event.scheduled_time.format("%d/%m %H:%M UTC")
-            )
-        })
-        .collect();
+    let calendar = state.news_filter.read().await.calendar_events.clone();
+    report.high_impact_events_today =
+        DailyScheduler::upcoming_high_impact_labels(&calendar, Utc::now(), 6);
 
     // 3. Chỉ cập nhật daily_report để hiển thị. KHÔNG ghi đè config.macro_bias:
     // bias báo cáo là tham khảo; AUTO phải giữ nguyên để EMA50/200 chạy động.
@@ -185,17 +272,9 @@ pub(super) async fn send_daily_plan_telegram(State(state): State<AppState>) -> i
     let scenarios = current_scenarios(&state).await;
     let events = state.news_filter.read().await.calendar_events.clone();
     let telegram = state.telegram.read().await.clone();
-    let config = state.config.read().await.clone();
-    let extra_chat_ids = crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
 
     match telegram
-        .send_daily_plan_with_actionable_extra(
-            &live_view,
-            &scenarios,
-            &events,
-            &report,
-            &extra_chat_ids,
-        )
+        .send_daily_plan(&live_view, &scenarios, &events, &report)
         .await
     {
         Ok(message_id) => (

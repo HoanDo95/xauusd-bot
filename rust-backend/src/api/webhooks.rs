@@ -706,6 +706,8 @@ pub(super) async fn receive_tradingview_webhook(
         is_simulated: false,
         confluence_score: 90,
         outcome_at: None,
+        invalidation_price: None,
+        exit_price: None,
         entry_type: EntryType::Market,
         candle_close_price: entry_price,
         live_market_price: Some(entry_price),

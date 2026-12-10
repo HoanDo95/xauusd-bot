@@ -9,17 +9,18 @@
 //! This worker is advisory only. It never touches signals, quota, Telegram,
 //! kill switch, score or the Risk Officer prompt.
 
-use crate::api::AppState;
-use crate::models::BotConfig;
+use crate::api::{persist_state, AppState};
+use crate::models::{BotConfig, Candle, Timeframe};
 use crate::news_analyst::analyze_news_impact;
 use crate::news_filter::{EconomicEvent, ImpactLevel};
 use crate::news_impact::{
-    build_record, summarize, upsert_record, GoldRelevance, NewsImpactRecord, RecordContext,
-    DEFAULT_REACTION_HORIZON_MINUTES, MAX_NEWS_IMPACT_RECORDS,
+    build_record, measure_usd_reaction, summarize, upsert_record, GoldRelevance, NewsImpactRecord,
+    Reaction, RecordContext, DEFAULT_REACTION_HORIZON_MINUTES, MAX_NEWS_IMPACT_RECORDS,
 };
 use crate::scheduler::DailyScheduler;
 use chrono::{DateTime, Duration, Utc};
 use std::collections::HashMap;
+use std::time::Instant;
 use tokio::time::{interval, Duration as TokioDuration};
 use tracing::{info, warn};
 
@@ -29,6 +30,241 @@ const ACTUAL_REFRESH_MAX_ATTEMPTS: u8 = 12;
 const RECORD_LOOKBACK_HOURS: i64 = 72;
 const AI_RETRY_AFTER_MINUTES: i64 = 30;
 const AI_MAX_ATTEMPTS_PER_EVENT: u8 = 2;
+const NEWS_IMPACT_ALERT_15M_MINUTES: i64 = 20;
+const NEWS_IMPACT_ALERT_60M_MINUTES: i64 = 65;
+const NEWS_IMPACT_ALERT_MAX_AGE_HOURS: i64 = 6;
+const MAX_NEWS_IMPACT_ALERT_KEYS: usize = 500;
+const USD_CACHE_SECS: u64 = 600;
+const YAHOO_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+     (KHTML, like Gecko) Chrome/122.0 Safari/537.36";
+
+struct UsdSeries {
+    symbol: String,
+    source: String,
+    candles: Vec<Candle>,
+    fetched_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewsImpactAlertStage {
+    Initial15m,
+    Update60m,
+}
+
+impl NewsImpactAlertStage {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Initial15m => "15m",
+            Self::Update60m => "60m",
+        }
+    }
+}
+
+fn reaction_code(reaction: Reaction) -> &'static str {
+    match reaction {
+        Reaction::Up => "BULLISH",
+        Reaction::Down => "BEARISH",
+        Reaction::Flat => "NEUTRAL",
+        Reaction::Unknown => "UNKNOWN",
+    }
+}
+
+fn alert_signature(record: &NewsImpactRecord) -> String {
+    let gold = reaction_code(record.reaction);
+    let usd = record
+        .usd
+        .as_ref()
+        .map(|usd| reaction_code(usd.reaction))
+        .unwrap_or("NA");
+    format!("{gold}|{usd}")
+}
+
+fn signature_has_measurement(signature: &str) -> bool {
+    signature != "UNKNOWN|NA" && signature != "UNKNOWN|UNKNOWN"
+}
+
+/// Initial alert after +15m; update at +65m when +60m is available.
+/// The event must still be recent so a restart does not replay old red news.
+fn news_impact_alert_stage(
+    record: &NewsImpactRecord,
+    now: DateTime<Utc>,
+) -> Option<NewsImpactAlertStage> {
+    if record.impact != ImpactLevel::High || !record.currency.eq_ignore_ascii_case("USD") {
+        return None;
+    }
+    let age = now - record.scheduled_time;
+    if age < Duration::minutes(NEWS_IMPACT_ALERT_15M_MINUTES)
+        || age > Duration::hours(NEWS_IMPACT_ALERT_MAX_AGE_HOURS)
+    {
+        return None;
+    }
+    if age >= Duration::minutes(NEWS_IMPACT_ALERT_60M_MINUTES) && record.return_60m.is_some() {
+        return Some(NewsImpactAlertStage::Update60m);
+    }
+    record
+        .return_15m
+        .is_some()
+        .then_some(NewsImpactAlertStage::Initial15m)
+}
+
+fn alert_key(event_id: &str, stage: NewsImpactAlertStage, signature: &str) -> String {
+    format!("{event_id}:{}:{signature}", stage.code())
+}
+
+fn sent_signature(keys: &[String], event_id: &str, stage: NewsImpactAlertStage) -> Option<String> {
+    let prefix = format!("{event_id}:{}:", stage.code());
+    keys.iter()
+        .find_map(|key| key.strip_prefix(&prefix).map(str::to_string))
+}
+
+async fn send_due_news_impact_alerts(
+    state: &AppState,
+    records: &[NewsImpactRecord],
+    config: &BotConfig,
+    now: DateTime<Utc>,
+) {
+    if !config.news_impact_alert_enabled || !config.news_reaction_enabled {
+        return;
+    }
+    if config.telegram_bot_token.trim().is_empty() {
+        return;
+    }
+    let extra_chat_ids = crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
+    if config.news_impact_alert_to_scalp {
+        if extra_chat_ids.is_empty() {
+            warn!(
+                "⚠️ [News Impact] news_impact_alert_to_scalp=true nhưng telegram_alert_chat_ids rỗng."
+            );
+            return;
+        }
+    } else if config.telegram_chat_id.trim().is_empty() {
+        return;
+    }
+
+    let telegram = state.telegram.read().await.clone();
+    let sent_keys = state.news_impact_alerts_sent.read().await.clone();
+    let mut new_keys = Vec::new();
+
+    for record in records {
+        let Some(stage) = news_impact_alert_stage(record, now) else {
+            continue;
+        };
+        let signature = alert_signature(record);
+        if !signature_has_measurement(&signature) {
+            continue;
+        }
+        if let Some(previous) = sent_signature(&sent_keys, &record.event_id, stage) {
+            // Initial alerts are sent once. A +60m update only goes out when
+            // the measured direction actually changed.
+            if stage == NewsImpactAlertStage::Initial15m || previous == signature {
+                continue;
+            }
+        }
+
+        match telegram.send_news_impact_alert(record, stage.code()).await {
+            Ok(message_id) => {
+                info!(
+                    "📰 [News Impact] Telegram {} alert {} → {} (message_id={}).",
+                    stage.code(),
+                    record.event_id,
+                    signature,
+                    message_id
+                );
+                new_keys.push(alert_key(&record.event_id, stage, &signature));
+            }
+            Err(err) => warn!(
+                "⚠️ [News Impact] Không gửi được Telegram {} alert {}: {}",
+                stage.code(),
+                record.event_id,
+                err
+            ),
+        }
+    }
+
+    if new_keys.is_empty() {
+        return;
+    }
+
+    {
+        let mut keys = state.news_impact_alerts_sent.write().await;
+        for key in new_keys {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        if keys.len() > MAX_NEWS_IMPACT_ALERT_KEYS {
+            let excess = keys.len() - MAX_NEWS_IMPACT_ALERT_KEYS;
+            keys.drain(0..excess);
+        }
+    }
+    if let Err(err) = persist_state(state).await {
+        warn!("⚠️ [News Impact] Không lưu được dedup alert key: {}", err);
+    }
+}
+
+/// Fetch DXY M15 closes from Yahoo. This is a context-only series; it never
+/// gates a signal. The worker refreshes it at most every 10 minutes.
+async fn fetch_usd_series(client: &reqwest::Client) -> Option<UsdSeries> {
+    for symbol in ["DX-Y.NYB", "DX=F"] {
+        let encoded = symbol.replace('=', "%3D");
+        let url = format!(
+            "https://query1.finance.yahoo.com/v8/finance/chart/{}?range=5d&interval=15m&includePrePost=false",
+            encoded
+        );
+        let Ok(response) = client
+            .get(&url)
+            .header(reqwest::header::USER_AGENT, YAHOO_USER_AGENT)
+            .header(reqwest::header::ACCEPT, "application/json,text/plain,*/*")
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !response.status().is_success() {
+            continue;
+        }
+        let Ok(payload) = response.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let Some((timestamps, closes, _)) = crate::macro_flow::parse_yahoo_chart(&payload) else {
+            continue;
+        };
+        let now_ms = Utc::now().timestamp_millis();
+        let step = Timeframe::M15.duration_millis();
+        let mut candles: Vec<Candle> = timestamps
+            .iter()
+            .zip(closes.iter())
+            .filter_map(|(timestamp, close)| {
+                if !close.is_finite() || *close <= 0.0 {
+                    return None;
+                }
+                let timestamp = timestamp.saturating_mul(1000);
+                (timestamp + step <= now_ms).then_some(Candle {
+                    timestamp,
+                    open: *close,
+                    high: *close,
+                    low: *close,
+                    close: *close,
+                    volume: 0.0,
+                    taker_buy_volume: 0.0,
+                    timeframe: Timeframe::M15,
+                })
+            })
+            .collect();
+        if candles.len() < 4 {
+            continue;
+        }
+        candles.sort_by_key(|candle| candle.timestamp);
+        candles.dedup_by_key(|candle| candle.timestamp);
+        return Some(UsdSeries {
+            symbol: symbol.to_string(),
+            source: format!("YAHOO:{symbol}"),
+            candles,
+            fetched_at: Instant::now(),
+        });
+    }
+    None
+}
 
 /// A High/Medium-Impact USD event that just passed and still has no `actual`.
 pub(crate) fn needs_actual_refresh(event: &EconomicEvent, now: DateTime<Utc>) -> bool {
@@ -117,6 +353,8 @@ pub fn spawn_news_impact_worker(state: AppState) {
         let scheduler = DailyScheduler::from_env();
         let mut ticker = interval(TokioDuration::from_secs(WORKER_INTERVAL_SECS));
         let mut actual_attempts: HashMap<String, u8> = HashMap::new();
+        let http = reqwest::Client::new();
+        let mut usd_cache: Option<UsdSeries> = None;
 
         loop {
             ticker.tick().await;
@@ -138,6 +376,27 @@ pub fn spawn_news_impact_worker(state: AppState) {
                 .map(|context| context.h4.atr14);
             let price_source = state.active_data_source.read().await.clone();
             let volume_source = state.active_volume_source.read().await.clone();
+            let refresh_usd = usd_cache
+                .as_ref()
+                .map(|series| series.fetched_at.elapsed().as_secs() >= USD_CACHE_SECS)
+                .unwrap_or(true);
+            if refresh_usd {
+                if let Some(series) = fetch_usd_series(&http).await {
+                    usd_cache = Some(series);
+                }
+            }
+            let usd_candles = usd_cache
+                .as_ref()
+                .map(|series| series.candles.as_slice())
+                .unwrap_or(&[]);
+            let usd_symbol = usd_cache
+                .as_ref()
+                .map(|series| series.symbol.as_str())
+                .unwrap_or("DX-Y.NYB");
+            let usd_source = usd_cache
+                .as_ref()
+                .map(|series| series.source.as_str())
+                .unwrap_or("YAHOO:DX-Y.NYB");
             let horizon = if config.news_reaction_horizon_minutes > 0 {
                 config.news_reaction_horizon_minutes
             } else {
@@ -159,11 +418,31 @@ pub fn spawn_news_impact_worker(state: AppState) {
                 // Freeze completed records: once the 240-minute window is over,
                 // a changing H4 ATR must not relabel a historical reaction.
                 // AI may still attach later through the separate AI loop below.
+                // Exception: backfill DXY once when the record predates the USD
+                // reaction field; gold fields stay frozen.
                 if existing
                     .as_ref()
                     .map(|record| record.status == "COMPLETE")
                     .unwrap_or(false)
                 {
+                    if let Some(existing) = existing.as_ref() {
+                        if existing.usd.is_none() {
+                            if let Some(usd) = measure_usd_reaction(
+                                event.scheduled_time,
+                                usd_candles,
+                                usd_symbol,
+                                usd_source,
+                            ) {
+                                if usd.reaction != Reaction::Unknown {
+                                    let mut updated = existing.clone();
+                                    updated.usd = Some(usd);
+                                    updated.updated_at = now;
+                                    upsert_record(&mut records, updated);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
                 let mut record = build_record(
@@ -172,6 +451,9 @@ pub fn spawn_news_impact_worker(state: AppState) {
                     &RecordContext {
                         candles: &candles,
                         h4_atr,
+                        usd_candles,
+                        usd_symbol,
+                        usd_source,
                         price_source: &price_source,
                         volume_source: &volume_source,
                         horizon_minutes: horizon,
@@ -190,6 +472,28 @@ pub fn spawn_news_impact_worker(state: AppState) {
                 }
                 upsert_record(&mut records, record);
                 changed = true;
+            }
+
+            // Backfill DXY for records that predate the USD field (or whose
+            // calendar event has already rolled out of the current week).
+            if !usd_candles.is_empty() {
+                for record in records.iter_mut() {
+                    if record.usd.is_some() {
+                        continue;
+                    }
+                    if let Some(usd) = measure_usd_reaction(
+                        record.scheduled_time,
+                        usd_candles,
+                        usd_symbol,
+                        usd_source,
+                    ) {
+                        if usd.reaction != Reaction::Unknown {
+                            record.usd = Some(usd);
+                            record.updated_at = now;
+                            changed = true;
+                        }
+                    }
+                }
             }
 
             if config.news_ai_analyst_enabled && config.news_ai_daily_cap > 0 {
@@ -239,37 +543,39 @@ pub fn spawn_news_impact_worker(state: AppState) {
                 }
             }
 
-            if !changed {
-                continue;
+            if changed {
+                records.sort_by_key(|record| record.scheduled_time);
+                if records.len() > MAX_NEWS_IMPACT_RECORDS {
+                    let excess = records.len() - MAX_NEWS_IMPACT_RECORDS;
+                    records.drain(0..excess);
+                }
+                *state.news_impact.write().await = records.clone();
+
+                let store = state.news_impact_store.clone();
+                let to_save = records.clone();
+                match tokio::task::spawn_blocking(move || store.save(&to_save)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => warn!("⚠️ [News Impact] Không lưu được record: {}", err),
+                    Err(err) => warn!("⚠️ [News Impact] Join error khi lưu record: {}", err),
+                }
+
+                let summary = summarize(&records);
+                info!(
+                    "📰 [News Impact] records={} measured={} up={} down={} flat={} unknown={} · AI {}/{}",
+                    summary.total_events,
+                    summary.measured_events,
+                    summary.up,
+                    summary.down,
+                    summary.flat,
+                    summary.unknown,
+                    summary.ai_correct,
+                    summary.ai_total
+                );
             }
 
-            records.sort_by_key(|record| record.scheduled_time);
-            if records.len() > MAX_NEWS_IMPACT_RECORDS {
-                let excess = records.len() - MAX_NEWS_IMPACT_RECORDS;
-                records.drain(0..excess);
-            }
-            *state.news_impact.write().await = records.clone();
-
-            let store = state.news_impact_store.clone();
-            let to_save = records.clone();
-            match tokio::task::spawn_blocking(move || store.save(&to_save)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => warn!("⚠️ [News Impact] Không lưu được record: {}", err),
-                Err(err) => warn!("⚠️ [News Impact] Join error khi lưu record: {}", err),
-            }
-
-            let summary = summarize(&records);
-            info!(
-                "📰 [News Impact] records={} measured={} up={} down={} flat={} unknown={} · AI {}/{}",
-                summary.total_events,
-                summary.measured_events,
-                summary.up,
-                summary.down,
-                summary.flat,
-                summary.unknown,
-                summary.ai_correct,
-                summary.ai_total
-            );
+            // Telegram advisory alert is independent from record changes so a
+            // failed send can retry on the next 5-minute tick.
+            send_due_news_impact_alerts(&state, &records, &config, now).await;
         }
     });
 }
@@ -277,7 +583,7 @@ pub fn spawn_news_impact_worker(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::news_impact::{EventClass, Lean, NewsAiView, Reaction};
+    use crate::news_impact::{EventClass, Lean, NewsAiView, Reaction, UsdReaction};
     use chrono::TimeZone;
 
     fn at(hour: u32, minute: u32) -> DateTime<Utc> {
@@ -401,5 +707,81 @@ mod tests {
             ..NewsImpactRecord::default()
         };
         assert!(eligible_for_ai(&record, &config, now));
+    }
+
+    fn alert_record(scheduled_time: DateTime<Utc>) -> NewsImpactRecord {
+        NewsImpactRecord {
+            event_id: "FF-ALERT-1".to_string(),
+            title: "Core CPI m/m".to_string(),
+            impact: ImpactLevel::High,
+            currency: "USD".to_string(),
+            scheduled_time,
+            return_15m: Some(-32.0),
+            return_15m_pct: Some(-0.9),
+            return_60m: Some(-38.0),
+            return_60m_pct: Some(-1.1),
+            reaction: Reaction::Down,
+            usd: Some(UsdReaction {
+                reaction: Reaction::Up,
+                return_15m_pct: Some(0.12),
+                return_60m_pct: Some(0.31),
+                ..UsdReaction::default()
+            }),
+            ..NewsImpactRecord::default()
+        }
+    }
+
+    #[test]
+    fn alert_stage_starts_at_15m_and_updates_at_60m() {
+        let record = alert_record(at(13, 30));
+        assert_eq!(news_impact_alert_stage(&record, at(13, 45)), None);
+        assert_eq!(
+            news_impact_alert_stage(&record, at(13, 55)),
+            Some(NewsImpactAlertStage::Initial15m)
+        );
+        assert_eq!(
+            news_impact_alert_stage(&record, at(14, 40)),
+            Some(NewsImpactAlertStage::Update60m)
+        );
+        // A restart hours later must not replay an old red-news alert.
+        assert_eq!(news_impact_alert_stage(&record, at(20, 0)), None);
+    }
+
+    #[test]
+    fn alert_stage_ignores_medium_and_unmeasured_events() {
+        let mut record = alert_record(at(13, 30));
+        record.return_15m = None;
+        record.return_60m = None;
+        record.usd = None;
+        assert_eq!(news_impact_alert_stage(&record, at(14, 0)), None);
+
+        record.return_15m = Some(-32.0);
+        record.impact = ImpactLevel::Medium;
+        assert_eq!(news_impact_alert_stage(&record, at(14, 0)), None);
+    }
+
+    #[test]
+    fn alert_signature_and_dedup_keys_cover_both_assets() {
+        let record = alert_record(at(13, 30));
+        let signature = alert_signature(&record);
+        assert_eq!(signature, "BEARISH|BULLISH");
+        assert!(signature_has_measurement(&signature));
+        assert!(!signature_has_measurement("UNKNOWN|NA"));
+        assert!(!signature_has_measurement("UNKNOWN|UNKNOWN"));
+
+        let key = alert_key("FF-ALERT-1", NewsImpactAlertStage::Initial15m, &signature);
+        let keys = vec![key.clone()];
+        assert_eq!(
+            sent_signature(&keys, "FF-ALERT-1", NewsImpactAlertStage::Initial15m),
+            Some(signature.clone())
+        );
+        assert_eq!(
+            sent_signature(&keys, "FF-ALERT-1", NewsImpactAlertStage::Update60m),
+            None
+        );
+        assert_eq!(
+            sent_signature(&keys, "FF-OTHER", NewsImpactAlertStage::Initial15m),
+            None
+        );
     }
 }

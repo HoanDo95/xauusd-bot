@@ -18,6 +18,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { BotConfig, DailyMacroReport, NewsCalendarData } from '../types';
+import { refreshNewsCalendar } from '../lib/api';
 
 interface WebhookAndMacroHubProps {
   config: BotConfig;
@@ -37,6 +38,39 @@ export const WebhookAndMacroHub: React.FC<WebhookAndMacroHubProps> = ({
   const [isLoadingReport, setIsLoadingReport] = useState<boolean>(false);
   const [isTriggeringCron, setIsTriggeringCron] = useState<boolean>(false);
   const [cronSuccessMsg, setCronSuccessMsg] = useState<string | null>(null);
+  const [isRefreshingNews, setIsRefreshingNews] = useState<boolean>(false);
+  const [newsRefreshMsg, setNewsRefreshMsg] = useState<string | null>(null);
+  const [newsListMode, setNewsListMode] = useState<'upcoming' | 'past'>('upcoming');
+
+  const upcomingNews = (newsData?.events ?? [])
+    .filter((event) => event.status !== 'PAST')
+    .sort((a, b) => new Date(a.scheduled_time).getTime() - new Date(b.scheduled_time).getTime())
+    .slice(0, 8);
+  const pastNews = (newsData?.events ?? [])
+    .filter((event) => event.status === 'PAST')
+    .sort((a, b) => new Date(b.scheduled_time).getTime() - new Date(a.scheduled_time).getTime())
+    .slice(0, 8);
+  const pastNewsCount = (newsData?.events ?? []).filter((event) => event.status === 'PAST').length;
+  const activeNewsList = newsListMode === 'upcoming' ? upcomingNews : pastNews;
+  const nextHigh = newsData?.nextHighImpactEvent ?? null;
+  const nextHighMinutes = newsData?.nextHighImpactInMinutes ?? null;
+  const highImpactUpcoming = (newsData?.events ?? [])
+    .filter(
+      (event) =>
+        event.currency === 'USD' &&
+        String(event.impact).toUpperCase() === 'HIGH' &&
+        event.status !== 'PAST'
+    )
+    .sort((a, b) => new Date(a.scheduled_time).getTime() - new Date(b.scheduled_time).getTime())
+    .slice(0, 5);
+  const newsUpdatedLabel = newsData?.updatedAt
+    ? new Date(newsData.updatedAt).toLocaleString('vi-VN', {
+        day: '2-digit',
+        month: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    : 'chưa có';
 
   // Webhook Simulator state
   const [webhookAction, setWebhookAction] = useState<'BUY' | 'SELL' | 'CANDLE'>('BUY');
@@ -72,6 +106,22 @@ export const WebhookAndMacroHub: React.FC<WebhookAndMacroHubProps> = ({
   useEffect(() => {
     loadMacroReport();
   }, []);
+
+  const handleRefreshNews = async () => {
+    setIsRefreshingNews(true);
+    setNewsRefreshMsg(null);
+    try {
+      const result = await refreshNewsCalendar();
+      await onRefreshCalendar();
+      setNewsRefreshMsg(
+        `Đã cập nhật: ${result.currentEvents} tin tuần này · ${result.nextWeekEvents} tin tuần tới`
+      );
+    } catch (err) {
+      setNewsRefreshMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsRefreshingNews(false);
+    }
+  };
 
   // Trigger manual 07:00 AM Cron run
   const handleTriggerDailyCron = async () => {
@@ -154,7 +204,7 @@ if (sellCondition)
               </span>
             </div>
             <p className="text-xs text-zinc-400">
-              Đồng bộ lịch tin ForexFactory & tính xu hướng EMA50/200 miễn phí mỗi ngày, đồng thời tiếp nhận tín hiệu từ TradingView Webhook.
+              Đồng bộ lịch tin ForexFactory lúc 07:00 / 13:00 / 20:00 (giờ VN), tính xu hướng EMA50/200 miễn phí, đồng thời tiếp nhận tín hiệu từ TradingView Webhook.
             </p>
           </div>
         </div>
@@ -170,7 +220,7 @@ if (sellCondition)
             }`}
           >
             <Clock className="w-3.5 h-3.5" />
-            <span>Daily Cron 07:00 AM</span>
+            <span>News Cron 07 / 13 / 20</span>
           </button>
           <button
             onClick={() => setActiveTab('webhook')}
@@ -194,10 +244,12 @@ if (sellCondition)
             <div className="flex items-center gap-2 text-xs">
               <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
               <span className="text-zinc-300 font-medium">Lịch trình tự động:</span>
-              <span className="font-mono text-amber-400 font-semibold">07:00:00 Sáng mỗi ngày</span>
+              <span className="font-mono text-amber-400 font-semibold">
+                07:00 · 13:00 · 20:00 (giờ VN)
+              </span>
               <span className="text-zinc-500 hidden md:inline">|</span>
               <span className="text-zinc-400 hidden md:inline">
-                Quét ForexFactory + EMA50/200 miễn phí, không tốn chi phí API/AI
+                07:00 gửi daily plan; 13:00/20:00 refresh lịch tin — không tốn phí API/AI
               </span>
             </div>
 
@@ -217,6 +269,160 @@ if (sellCondition)
               <span>{cronSuccessMsg}</span>
             </div>
           )}
+
+          {/* ForexFactory news calendar */}
+          <div className="grid grid-cols-1 xl:grid-cols-[330px_minmax(0,1fr)] gap-4">
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/80 p-4 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-amber-400" />
+                  <span className="text-xs font-semibold text-zinc-200 uppercase tracking-wider">
+                    High-Impact sắp tới
+                  </span>
+                </div>
+                <button
+                  onClick={() => void handleRefreshNews()}
+                  disabled={isRefreshingNews}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-[10px] font-mono text-zinc-300 hover:text-white hover:border-zinc-600 disabled:opacity-50 transition cursor-pointer"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isRefreshingNews ? 'animate-spin' : ''}`} />
+                  Refresh
+                </button>
+              </div>
+
+              {nextHigh ? (
+                <div className="rounded-lg border border-rose-500/25 bg-rose-500/5 p-3">
+                  <div className="flex items-center gap-2">
+                    <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 text-[9px] font-mono font-bold">
+                      {nextHigh.impact.toUpperCase()}
+                    </span>
+                    <span className="text-[10px] font-mono text-zinc-400">
+                      {new Date(nextHigh.scheduled_time).toLocaleString('vi-VN', {
+                        day: '2-digit',
+                        month: '2-digit',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                      {typeof nextHighMinutes === 'number' ? ` · sau ${nextHighMinutes} phút` : ''}
+                    </span>
+                  </div>
+                  <div className="mt-1.5 text-sm font-bold text-white">{nextHigh.title}</div>
+                  <div className="mt-1 text-[10px] font-mono text-zinc-500">
+                    Forecast {nextHigh.forecast ?? '—'} · Previous {nextHigh.previous ?? '—'}
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-lg border border-zinc-800 bg-zinc-950/70 p-3 text-[11px] text-zinc-400">
+                  Không có tin High-Impact USD sắp tới trong lịch hiện tại.
+                </div>
+              )}
+
+              <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-2.5 text-[10px] font-mono text-zinc-500 flex items-center justify-between gap-2">
+                <span>Cập nhật: {newsUpdatedLabel}</span>
+                <span>{pastNewsCount} tin đã qua</span>
+              </div>
+              {newsRefreshMsg && (
+                <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-2.5 text-[10px] text-zinc-400">
+                  {newsRefreshMsg}
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/80 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-amber-400" />
+                  <span className="text-xs font-semibold text-zinc-200 uppercase tracking-wider">
+                    Lịch tin USD sắp tới
+                  </span>
+                </div>
+                <div className="flex items-center gap-1">
+                  <button
+                    onClick={() => setNewsListMode('upcoming')}
+                    className={`rounded px-2 py-1 text-[9px] font-mono border transition-colors ${
+                      newsListMode === 'upcoming'
+                        ? 'border-amber-500/30 bg-amber-500/10 text-amber-300'
+                        : 'border-zinc-800 text-zinc-500 hover:text-zinc-300'
+                    }`}
+                  >
+                    Sắp tới {upcomingNews.length}
+                  </button>
+                  <button
+                    onClick={() => setNewsListMode('past')}
+                    className={`rounded px-2 py-1 text-[9px] font-mono border transition-colors ${
+                      newsListMode === 'past'
+                        ? 'border-zinc-600 bg-zinc-800 text-zinc-200'
+                        : 'border-zinc-800 text-zinc-500 hover:text-zinc-300'
+                    }`}
+                  >
+                    Đã qua {pastNewsCount}
+                  </button>
+                </div>
+              </div>
+
+              {activeNewsList.length > 0 ? (
+                <div className="mt-3 overflow-x-auto">
+                  <table className="w-full text-left text-[11px] font-mono">
+                    <thead>
+                      <tr className="border-b border-zinc-800 text-zinc-500">
+                        <th className="py-1.5 pr-2 font-medium">Thời gian (VN)</th>
+                        <th className="py-1.5 pr-2 font-medium">Impact</th>
+                        <th className="py-1.5 pr-2 font-medium">Sự kiện</th>
+                        <th className="py-1.5 pr-2 text-right font-medium">Forecast</th>
+                        <th className="py-1.5 pr-2 text-right font-medium">Previous</th>
+                        <th className="py-1.5 pr-2 text-right font-medium">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-900">
+                      {activeNewsList.map((event) => (
+                        <tr key={event.id} className="text-zinc-300">
+                          <td className="py-2 pr-2 whitespace-nowrap text-zinc-400">
+                            {new Date(event.scheduled_time).toLocaleString('vi-VN', {
+                              day: '2-digit',
+                              month: '2-digit',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })}
+                          </td>
+                          <td className="py-2 pr-2">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
+                                event.impact === 'High'
+                                  ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                                  : event.impact === 'Medium'
+                                    ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                                    : 'bg-zinc-800 text-zinc-400 border border-zinc-700'
+                              }`}
+                            >
+                              {event.impact.toUpperCase()}
+                            </span>
+                          </td>
+                          <td className="py-2 pr-2 text-zinc-200">{event.title}</td>
+                          <td className="py-2 pr-2 text-right text-zinc-400">{event.forecast ?? '—'}</td>
+                          <td className="py-2 pr-2 text-right text-zinc-400">{event.previous ?? '—'}</td>
+                          <td className="py-2 pr-2 text-right text-[9px] text-zinc-500">{event.status ?? '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="mt-3 rounded-lg border border-dashed border-zinc-800 p-4 text-[11px] text-zinc-400">
+                  {newsListMode === 'upcoming'
+                    ? 'Không có sự kiện sắp tới trong lịch hiện tại. Lịch tự refresh lúc 07:00 / 13:00 / 20:00 VN; từ tối thứ Sáu sẽ nạp thêm tuần tới.'
+                    : 'Chưa có sự kiện đã qua trong lịch hiện tại.'}
+                  {newsListMode === 'upcoming' && pastNews.length > 0 && (
+                    <button
+                      onClick={() => setNewsListMode('past')}
+                      className="ml-2 text-amber-300 hover:text-amber-200 underline underline-offset-2"
+                    >
+                      Xem {pastNews.length} tin đã qua
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
 
           {/* Daily Macro Report Card */}
           {dailyReport && (
@@ -304,13 +510,74 @@ if (sellCondition)
                     {dailyReport.recommended_action}
                   </div>
 
+                  {dailyReport.suggestion ? (
+                    <div className="p-3 rounded-lg bg-zinc-950/70 border border-zinc-800 text-[11px] font-mono text-zinc-300 space-y-1">
+                      <div className="text-zinc-500 uppercase tracking-wider text-[9px]">
+                        Đề xuất tại thời điểm báo cáo
+                      </div>
+                      <div>
+                        Giá snapshot:{' '}
+                        <strong className="text-white">
+                          {typeof dailyReport.suggestion.snapshot_price === 'number'
+                            ? `$${dailyReport.suggestion.snapshot_price.toFixed(2)}`
+                            : '—'}
+                        </strong>{' '}
+                        · {new Date(dailyReport.updated_at).toLocaleString('vi-VN')}
+                      </div>
+                      <div>
+                        Vùng canh:{' '}
+                        <strong className="text-sky-300">
+                          {typeof dailyReport.suggestion.entry_low === 'number' &&
+                          typeof dailyReport.suggestion.entry_high === 'number'
+                            ? `$${dailyReport.suggestion.entry_low.toFixed(2)} – $${dailyReport.suggestion.entry_high.toFixed(2)}`
+                            : 'chưa đủ levels'}
+                        </strong>
+                      </div>
+                      <div>
+                        SL:{' '}
+                        <strong className="text-rose-300">
+                          {typeof dailyReport.suggestion.stop_loss === 'number'
+                            ? `$${dailyReport.suggestion.stop_loss.toFixed(2)}`
+                            : '—'}
+                        </strong>{' '}
+                        · Target:{' '}
+                        <strong className="text-emerald-300">
+                          {typeof dailyReport.suggestion.target === 'number'
+                            ? `$${dailyReport.suggestion.target.toFixed(2)}`
+                            : '—'}
+                        </strong>
+                      </div>
+                      <div className="text-zinc-400">{dailyReport.suggestion.condition}</div>
+                    </div>
+                  ) : (
+                    <div className="p-3 rounded-lg bg-zinc-950/70 border border-zinc-800 text-[11px] text-zinc-500">
+                      Chưa đủ S/R H4 để tạo đề xuất theo điểm; chỉ hiển thị bias/range.
+                    </div>
+                  )}
+
                   <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-400">
-                    <span className="text-zinc-500">Tin tức đỏ cần né hôm nay:</span>
-                    {dailyReport.high_impact_events_today.map((ev, i) => (
-                      <span key={i} className="px-2 py-0.5 rounded bg-zinc-800 text-rose-300 border border-rose-500/20 font-mono">
-                        {ev}
+                    <span className="text-zinc-500">Tin đỏ USD sắp tới:</span>
+                    {highImpactUpcoming.length > 0 ? (
+                      highImpactUpcoming.map((ev) => (
+                        <span
+                          key={ev.id}
+                          className="px-2 py-0.5 rounded bg-zinc-800 text-rose-300 border border-rose-500/20 font-mono"
+                        >
+                          {ev.title} (
+                          {new Date(ev.scheduled_time).toLocaleString('vi-VN', {
+                            day: '2-digit',
+                            month: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                          )
+                        </span>
+                      ))
+                    ) : (
+                      <span className="text-zinc-500 font-mono">
+                        Không có tin đỏ USD sắp tới trong lịch thật.
                       </span>
-                    ))}
+                    )}
                   </div>
                 </div>
               </div>

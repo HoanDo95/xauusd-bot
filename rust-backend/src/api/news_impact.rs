@@ -1,5 +1,7 @@
 use super::AppState;
+use crate::news_filter::ImpactLevel;
 use crate::news_impact::summarize;
+use crate::telegram::TelegramNotifier;
 use axum::{
     extract::{Query, State},
     response::IntoResponse,
@@ -10,6 +12,12 @@ use serde_json::json;
 
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct NewsImpactQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct NewsPreviewQuery {
     #[serde(default)]
     limit: Option<usize>,
 }
@@ -56,5 +64,52 @@ pub(super) async fn get_news_impact_summary(State(state): State<AppState>) -> im
         "aiDailyCap": config.news_ai_daily_cap,
         "horizonMinutes": config.news_reaction_horizon_minutes,
         "advisoryOnly": true,
+    }))
+}
+
+/// GET /api/news-impact/preview?limit=5
+///
+/// Read-only preview of the Telegram News Impact messages for the latest
+/// High-Impact USD events. Never sends Telegram or changes dedup state.
+pub(super) async fn get_news_impact_preview(
+    State(state): State<AppState>,
+    Query(query): Query<NewsPreviewQuery>,
+) -> impl IntoResponse {
+    let config = state.config.read().await.clone();
+    let mut records = state.news_impact.read().await.clone();
+    records.retain(|record| {
+        record.impact == ImpactLevel::High && record.currency.eq_ignore_ascii_case("USD")
+    });
+    records.sort_by_key(|record| std::cmp::Reverse(record.scheduled_time));
+    let limit = query.limit.unwrap_or(5).clamp(1, 20);
+    records.truncate(limit);
+
+    let previews: Vec<serde_json::Value> = records
+        .iter()
+        .map(|record| {
+            json!({
+                "event_id": record.event_id,
+                "title": record.title,
+                "scheduled_time": record.scheduled_time,
+                "actual": record.actual,
+                "forecast": record.forecast,
+                "gold_reaction": record.reaction.as_str(),
+                "usd_reaction": record.usd.as_ref().map(|usd| usd.reaction.as_str()),
+                "message_15m": TelegramNotifier::format_news_impact_message(record, "15m"),
+                "message_60m": TelegramNotifier::format_news_impact_message(record, "60m"),
+            })
+        })
+        .collect();
+
+    Json(json!({
+        "status": "ok",
+        "previewOnly": true,
+        "enabled": config.news_reaction_enabled && config.news_impact_alert_enabled,
+        "toScalp": config.news_impact_alert_to_scalp,
+        "scalpConfigured": !config
+            .telegram_alert_chat_ids
+            .trim()
+            .is_empty(),
+        "records": previews,
     }))
 }

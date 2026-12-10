@@ -1,15 +1,19 @@
 'use client';
 
 import React, { useState } from 'react';
-import { NewsCalendarData } from '../types';
+import { NewsCalendarData, NewsImpactResponse } from '../types';
+import { directionTone, reactionDirection } from '../lib/newsImpact';
 
 interface Props {
   newsData: NewsCalendarData | null;
+  /** Optional measured reactions, joined to calendar events by event id. */
+  newsImpact?: NewsImpactResponse | null;
   onToggleKillSwitch: () => void;
 }
 
 export const NewsKillSwitchBanner: React.FC<Props> = ({
   newsData,
+  newsImpact,
   onToggleKillSwitch,
 }) => {
   const [showCalendar, setShowCalendar] = useState(false);
@@ -18,7 +22,10 @@ export const NewsKillSwitchBanner: React.FC<Props> = ({
 
   const isBlocked = newsData.isKillSwitchActive;
   const effectiveBias =
-    newsData.effectiveBias ?? (newsData.macroBias === 'AUTO' ? 'NEUTRAL' : newsData.macroBias);
+    newsData.effectiveBias ?? newsData.trendBias ?? (newsData.macroBias === 'AUTO' ? 'NEUTRAL' : newsData.macroBias);
+  const impactByEvent = new Map(
+    (newsImpact?.records ?? []).map((record) => [record.event_id, record])
+  );
   const macroBiasColor = {
     BULLISH: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/30',
     BEARISH: 'text-rose-400 bg-rose-500/10 border-rose-500/30',
@@ -86,9 +93,9 @@ export const NewsKillSwitchBanner: React.FC<Props> = ({
       {showCalendar && (
         <div className="bg-neutral-950 border border-neutral-800 rounded-xl p-4 flex flex-col gap-3 text-xs font-mono">
           <div className="flex items-center justify-between border-b border-neutral-850 pb-2">
-            <span className="text-white font-bold">LỊCH SỰ KIỆN KINH TẾ QUAN TRỌNG (USD IMPACT)</span>
+            <span className="text-white font-bold">LỊCH SỰ KIỆN KINH TẾ QUAN TRỌNG (VÀNG/USD)</span>
             <span className="text-neutral-500 text-[11px]">
-              Tự động tạm dừng tín hiệu 30 phút trước và sau tin đỏ
+              BULLISH/BEARISH = phản ứng đo được sau tin · tạm dừng 30 phút trước/sau tin đỏ
             </span>
           </div>
 
@@ -115,6 +122,8 @@ export const NewsKillSwitchBanner: React.FC<Props> = ({
                   <th className="py-1">Sự kiện</th>
                   <th className="py-1">Thời gian</th>
                   <th className="py-1">Tác động</th>
+                  <th className="py-1">Vàng</th>
+                  <th className="py-1">USD</th>
                   <th className="py-1 text-right">Dự báo</th>
                   <th className="py-1 text-right">Trước đó</th>
                 </tr>
@@ -125,6 +134,9 @@ export const NewsKillSwitchBanner: React.FC<Props> = ({
                   const isHigh = ev.impact === 'High';
                   const isPast = ev.status === 'PAST';
                   const isActive = ev.status === 'ACTIVE';
+                  const impact = impactByEvent.get(ev.id);
+                  const goldDirection = reactionDirection(impact?.reaction);
+                  const usdDirection = reactionDirection(impact?.usd?.reaction);
                   return (
                     <tr
                       key={ev.id}
@@ -147,6 +159,24 @@ export const NewsKillSwitchBanner: React.FC<Props> = ({
                           }`}
                         >
                           {ev.impact}
+                        </span>
+                      </td>
+                      <td className="py-2">
+                        <span
+                          className={`px-1.5 py-0.5 rounded border text-[9px] font-bold ${directionTone(
+                            goldDirection
+                          )}`}
+                        >
+                          {goldDirection}
+                        </span>
+                      </td>
+                      <td className="py-2">
+                        <span
+                          className={`px-1.5 py-0.5 rounded border text-[9px] font-bold ${directionTone(
+                            usdDirection
+                          )}`}
+                        >
+                          {usdDirection}
                         </span>
                       </td>
                       <td className="py-2 text-right text-neutral-400">{ev.forecast || '—'}</td>

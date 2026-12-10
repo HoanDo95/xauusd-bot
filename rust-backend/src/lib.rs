@@ -1,4 +1,4 @@
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 pub mod action_alerts;
 pub mod ai_decision;
@@ -6,10 +6,12 @@ pub mod analyzer;
 pub mod api;
 pub mod config_guard;
 pub mod daily_plan;
+pub mod daily_signal;
 pub mod decision_gates;
 pub mod decision_trace;
 pub mod divergence_alerts;
 pub mod exness_feed;
+pub mod ict_shadow;
 pub mod macro_flow;
 pub mod macro_history;
 pub mod market_context;
@@ -23,10 +25,13 @@ pub mod news_analyst;
 pub mod news_filter;
 pub mod news_impact;
 pub mod news_impact_worker;
+pub mod news_refresh_worker;
 pub mod retest_shadow;
 pub mod risk_guardrails;
 pub mod risk_manager;
 pub mod rsi;
+pub mod rsi50_shadow;
+pub mod rsi50_swing;
 pub mod scenario_signal;
 pub mod scenarios;
 pub mod scheduler;
@@ -43,4 +48,5 @@ pub mod trigger_journal;
 pub mod trigger_journal_worker;
 pub mod volume_delta;
 pub mod worker;
+pub mod workflow_events;
 pub mod zone_plan;

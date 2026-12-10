@@ -1,0 +1,742 @@
+//! RSI50 Swing — live view-only signal stream.
+//!
+//! This is a separate strategy from the RSI50 journal shadow:
+//! - Entry: H4 RSI divergence -> M15 RSI 45-55 pullback -> EMA/S/R rejection.
+//! - Exit: legacy swing structural SL/TP, no time cap.
+//! - One open trade at a time; view-only (no lot/risk/auto-trade).
+//! - Telegram scalp only, title `RSI50 SWING SIGNAL`.
+//! - Blocked when an active Daily View signal is opposite, unless the
+//!   direction lock is disabled.
+
+use crate::api::{persist_state, AppState};
+use crate::macro_flow::align_signal_with_macro_flow;
+use crate::models::{BotConfig, Candle, EntryType, Signal, SignalStatus, SignalType, Timeframe};
+use crate::rsi50_shadow::{
+    arm_setup, evaluate_armed, m15_candles, LevelsMode, Rsi50Setup, Rsi50ShadowState,
+    Rsi50ShadowStore,
+};
+use crate::storage::PersistentStore;
+use chrono::{DateTime, FixedOffset, Utc};
+use std::time::Duration as StdDuration;
+use tracing::{info, warn};
+
+const INTERVAL_SECS: u64 = 30;
+const STALE_MINUTES: i64 = 20;
+const STREAM_LABEL: &str = "RSI50 Swing";
+
+fn store_from_env() -> Rsi50ShadowStore {
+    Rsi50ShadowStore::from_paths(
+        std::env::var("RSI50_SWING_STATE_PATH")
+            .unwrap_or_else(|_| "data/rsi50_swing_state.json".to_string()),
+        std::env::var("RSI50_SWING_JOURNAL_PATH")
+            .unwrap_or_else(|_| "data/rsi50_swing.jsonl".to_string()),
+    )
+}
+
+pub fn spawn_rsi50_swing_worker(state: AppState) {
+    tokio::spawn(async move {
+        let store = store_from_env();
+        info!(
+            "⚡ [RSI50 Swing] Worker khởi động (30s; H4 divergence + RSI 45-55 + structural swing exits; view-only live)."
+        );
+        let mut ticker = tokio::time::interval(StdDuration::from_secs(INTERVAL_SECS));
+        loop {
+            ticker.tick().await;
+            evaluate(&state, &store).await;
+        }
+    });
+}
+
+async fn evaluate(state: &AppState, store: &Rsi50ShadowStore) {
+    let config = state.config.read().await.clone();
+    if !config.rsi50_swing_enabled {
+        return;
+    }
+    let now = Utc::now();
+    if PersistentStore::is_market_closed_weekend(now) {
+        return;
+    }
+    let candles = state.candles.read().await.clone();
+    if !crate::daily_plan::candles_include_last_closed_m15(&candles, now) {
+        return;
+    }
+    let bars = m15_candles(&candles);
+    let Some(last) = bars.last().cloned() else {
+        return;
+    };
+    let close_at = last.timestamp + Timeframe::M15.duration_millis();
+    if (now.timestamp_millis() - close_at).max(0) > STALE_MINUTES * 60 * 1000 {
+        return;
+    }
+
+    let mut swing_state = store.load_state();
+
+    // 1. One live signal at a time. This worker owns the RSI50 Swing outcome
+    // semantics: after TP1, a later runner stop books TP1 (+2R), not -1R.
+    if swing_state.live_signal_id.is_some() {
+        if manage_live_signal(state, store, &mut swing_state, &bars, &config, now).await {
+            return;
+        }
+    } else if let Some(signal) = state.signals.read().await.iter().find(|signal| {
+        !signal.is_simulated
+            && signal.dedup_key.starts_with("RSI50SWING_")
+            && matches!(
+                signal.status,
+                SignalStatus::Active | SignalStatus::Target1Hit
+            )
+    }) {
+        // Crash recovery: the signal exists but the state file missed it.
+        swing_state.live_signal_id = Some(signal.id.clone());
+        swing_state.live_tp1_hit = signal.status == SignalStatus::Target1Hit;
+        swing_state.live_last_candle = Some(signal.candle_timestamp);
+        let _ = store.save_state(&swing_state);
+        return;
+    }
+
+    let Some(context) = state.market_context.read().await.clone() else {
+        return;
+    };
+    let macro_flow = state.macro_flow.read().await.clone();
+
+    // 2. Advance the shared RSI50 setup state machine using structural levels.
+    match swing_state.active.clone() {
+        None => arm_setup(
+            store,
+            &mut swing_state,
+            &context,
+            &bars,
+            &config,
+            macro_flow.as_ref(),
+            now,
+            STREAM_LABEL,
+        ),
+        Some(setup) if setup.status == "ARMED" => {
+            let news_safe = state
+                .news_filter
+                .read()
+                .await
+                .check_kill_switch(now, &config);
+            let in_session =
+                PersistentStore::is_within_split_session(now, config.session_filter_enabled)
+                    && news_safe;
+            evaluate_armed(
+                store,
+                &mut swing_state,
+                &context,
+                &bars,
+                &config,
+                now,
+                in_session,
+                LevelsMode::SwingSr,
+                STREAM_LABEL,
+            );
+        }
+        Some(setup) if setup.status == "TRIGGERED" => {
+            // The trigger may have been persisted before a restart; create the
+            // live signal below if it is still missing.
+            let _ = setup;
+        }
+        Some(_) => {
+            swing_state.active = None;
+        }
+    }
+
+    // 3. Turn a structural trigger into a live view-only Signal.
+    let Some(setup) = swing_state.active.clone() else {
+        let _ = store.save_state(&swing_state);
+        return;
+    };
+    if setup.status != "TRIGGERED" || swing_state.live_signal_id.is_some() {
+        swing_state.updated_at = Some(now);
+        let _ = store.save_state(&swing_state);
+        return;
+    }
+
+    let Some(side) = setup.side() else {
+        swing_state.active = None;
+        let _ = store.save_state(&swing_state);
+        return;
+    };
+
+    if config.rsi50_swing_require_htf_alignment && !swing_htf_allows(&context, side) {
+        warn!(
+            "⚡ [RSI50 Swing] Blocked {} {} — H4 {} / H1 {} chưa xác nhận hướng.",
+            setup.direction, setup.id, context.h4.bias, context.h1.bias
+        );
+        swing_state.active = None;
+        swing_state.last_skip_reason = Some("HTF_STRICT".to_string());
+        swing_state.last_skip_at = Some(now);
+        let _ = store.save_state(&swing_state);
+        return;
+    }
+
+    if config.rsi50_swing_direction_lock {
+        let opposite = state.signals.read().await.iter().any(|signal| {
+            !signal.is_simulated
+                && signal.dedup_key.starts_with("DAILY_")
+                && matches!(
+                    signal.status,
+                    SignalStatus::Active | SignalStatus::Target1Hit
+                )
+                && signal.signal_type != side
+        });
+        if opposite {
+            warn!(
+                "⚡ [RSI50 Swing] Blocked {} {} — Daily View đang active ngược chiều.",
+                setup.direction, setup.id
+            );
+            swing_state.active = None;
+            swing_state.last_skip_reason = Some("DAILY_OPPOSITE_ACTIVE".to_string());
+            swing_state.last_skip_at = Some(now);
+            let _ = store.save_state(&swing_state);
+            return;
+        }
+    }
+
+    let data_source = state.active_data_source.read().await.clone();
+    let Some(signal) = build_live_signal(
+        &config,
+        &setup,
+        &last,
+        &data_source,
+        &context,
+        macro_flow.as_ref(),
+        now,
+    ) else {
+        swing_state.active = None;
+        let _ = store.save_state(&swing_state);
+        return;
+    };
+
+    let citation = signal.price_action_notes.clone();
+    let message_id = send_and_insert(state, &config, signal.clone(), &citation).await;
+    if message_id.is_none() {
+        // Duplicate (already inserted) or failed before insert; keep the setup
+        // clear so it can re-arm instead of freezing forever.
+        swing_state.active = None;
+        let _ = store.save_state(&swing_state);
+        return;
+    }
+    crate::workflow_events::record_at(
+        &signal.id,
+        "ARMED",
+        setup.detected_at,
+        "done",
+        format!(
+            "H4 divergence {} · {}",
+            setup.divergence_tf, setup.divergence_direction
+        ),
+    );
+    if let Some(pullback_at) = setup.pullback_at {
+        crate::workflow_events::record_at(
+            &signal.id,
+            "PULLBACK",
+            pullback_at,
+            "done",
+            format!("M15 RSI {:.1} vào vùng 45–55", setup.rsi_at_detect),
+        );
+    }
+    if let Some(trigger_at) = setup.trigger_at {
+        crate::workflow_events::record_at(
+            &signal.id,
+            "TRIGGER",
+            trigger_at,
+            "done",
+            format!(
+                "Rejection tại {} · entry {:.2}",
+                setup.zone_kind.as_deref().unwrap_or("EMA/S-R"),
+                setup.entry.unwrap_or(signal.entry_price)
+            ),
+        );
+    }
+    crate::workflow_events::record(
+        &signal.id,
+        "LEVELS",
+        "done",
+        format!(
+            "Structural SL {:.2} · TP1 {:.2} · TP2 {:.2}",
+            signal.stop_loss, signal.take_profit_1, signal.take_profit_2
+        ),
+    );
+    crate::workflow_events::record(
+        &signal.id,
+        "TELEGRAM",
+        if message_id.is_some() {
+            "done"
+        } else {
+            "skipped"
+        },
+        format!("scalp message {:?}", message_id),
+    );
+    let signal_id = signal.id.clone();
+    swing_state.live_signal_id = Some(signal_id);
+    swing_state.live_tp1_hit = false;
+    swing_state.live_last_candle = Some(last.timestamp);
+    swing_state.updated_at = Some(now);
+    let _ = store.save_state(&swing_state);
+    info!(
+        "⚡ [RSI50 Swing] LIVE SIGNAL {} {} @ {:.2} · structural SL {:.2}",
+        signal.id, setup.direction, signal.entry_price, signal.stop_loss
+    );
+}
+
+async fn manage_live_signal(
+    state: &AppState,
+    store: &Rsi50ShadowStore,
+    swing_state: &mut Rsi50ShadowState,
+    bars: &[Candle],
+    config: &BotConfig,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(signal_id) = swing_state.live_signal_id.clone() else {
+        return false;
+    };
+    let Some(mut signal) = state
+        .signals
+        .read()
+        .await
+        .iter()
+        .find(|signal| signal.id == signal_id)
+        .cloned()
+    else {
+        clear_live_state(store, swing_state);
+        return false;
+    };
+    if matches!(
+        signal.status,
+        SignalStatus::Target2Hit | SignalStatus::StopLossHit | SignalStatus::Cancelled
+    ) {
+        clear_live_state(store, swing_state);
+        return false;
+    }
+    let cutoff = swing_state
+        .live_last_candle
+        .unwrap_or(signal.candle_timestamp);
+    let pending: Vec<Candle> = bars
+        .iter()
+        .filter(|candle| candle.timestamp > cutoff)
+        .cloned()
+        .collect();
+    if pending.is_empty() {
+        return true;
+    }
+
+    let side = signal.signal_type;
+    for candle in pending {
+        if candle.timestamp <= signal.candle_timestamp {
+            continue;
+        }
+        let outcome_time = DateTime::<Utc>::from_timestamp_millis(
+            candle.timestamp + Timeframe::M15.duration_millis(),
+        )
+        .unwrap_or(now);
+        let hit_sl = match side {
+            SignalType::Buy => candle.low <= signal.stop_loss,
+            SignalType::Sell => candle.high >= signal.stop_loss,
+        };
+        let hit_tp1 = match side {
+            SignalType::Buy => candle.high >= signal.take_profit_1,
+            SignalType::Sell => candle.low <= signal.take_profit_1,
+        };
+        let hit_tp2 = match side {
+            SignalType::Buy => candle.high >= signal.take_profit_2,
+            SignalType::Sell => candle.low <= signal.take_profit_2,
+        };
+
+        if signal.status == SignalStatus::Active && hit_sl {
+            signal.status = SignalStatus::StopLossHit;
+            signal.outcome_at = Some(outcome_time);
+            signal.management_note = Some(
+                "RSI50 Swing — structural stop hit before TP1; view-only, no lot/risk.".to_string(),
+            );
+            send_outcome(state, config, &signal).await;
+            set_signal(state, &signal).await;
+            crate::workflow_events::record_at(
+                &signal.id,
+                "SL",
+                outcome_time,
+                "done",
+                "Structural SL hit before TP1 · -1R",
+            );
+            clear_live_state(store, swing_state);
+            return false;
+        }
+        if signal.status == SignalStatus::Target1Hit && hit_sl {
+            // Runner stopped after TP1: book TP1 (+2R), do not turn it into -1R.
+            signal.management_note = Some(
+                "RSI50 Swing — runner stopped after TP1; TP1 +2R booked, no new Telegram."
+                    .to_string(),
+            );
+            set_signal(state, &signal).await;
+            crate::workflow_events::record_at(
+                &signal.id,
+                "RUNNER_STOP",
+                outcome_time,
+                "done",
+                "Runner stopped after TP1 · TP1 +2R kept",
+            );
+            clear_live_state(store, swing_state);
+            return false;
+        }
+        if hit_tp2 {
+            signal.status = SignalStatus::Target2Hit;
+            signal.outcome_at = Some(outcome_time);
+            signal.management_note =
+                Some("RSI50 Swing — structural TP2 hit; view-only, no lot/risk.".to_string());
+            send_outcome(state, config, &signal).await;
+            set_signal(state, &signal).await;
+            crate::workflow_events::record_at(
+                &signal.id,
+                "TP2",
+                outcome_time,
+                "done",
+                format!("Structural TP2 {:.2} hit", signal.take_profit_2),
+            );
+            clear_live_state(store, swing_state);
+            return false;
+        }
+        if signal.status == SignalStatus::Active && hit_tp1 {
+            signal.status = SignalStatus::Target1Hit;
+            signal.outcome_at = Some(outcome_time);
+            signal.management_note = Some(
+                "RSI50 Swing — TP1 +2R booked; runner to structural TP2 remains open.".to_string(),
+            );
+            send_outcome(state, config, &signal).await;
+            set_signal(state, &signal).await;
+            crate::workflow_events::record_at(
+                &signal.id,
+                "TP1",
+                outcome_time,
+                "done",
+                format!("TP1 {:.2} hit · +2R booked", signal.take_profit_1),
+            );
+            swing_state.live_tp1_hit = true;
+        }
+
+        swing_state.live_last_candle = Some(candle.timestamp);
+        swing_state.updated_at = Some(outcome_time);
+        let _ = store.save_state(swing_state);
+    }
+    true
+}
+
+async fn send_outcome(state: &AppState, config: &BotConfig, signal: &Signal) {
+    if !config.rsi50_swing_telegram_enabled {
+        return;
+    }
+    let chat_ids = crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
+    if chat_ids.is_empty() {
+        return;
+    }
+    let telegram = state.telegram.read().await.clone();
+    if let Err(err) = telegram
+        .send_outcome_alert_to_chats(signal, &chat_ids)
+        .await
+    {
+        warn!("⚠️ [RSI50 Swing] Không gửi được outcome Telegram: {}", err);
+    }
+}
+
+async fn set_signal(state: &AppState, signal: &Signal) {
+    {
+        let mut signals = state.signals.write().await;
+        if let Some(existing) = signals.iter_mut().find(|item| item.id == signal.id) {
+            *existing = signal.clone();
+        }
+    }
+    if let Err(err) = persist_state(state).await {
+        warn!("⚠️ [RSI50 Swing] Không lưu được outcome: {}", err);
+    }
+}
+
+fn clear_live_state(store: &Rsi50ShadowStore, swing_state: &mut Rsi50ShadowState) {
+    swing_state.active = None;
+    swing_state.live_signal_id = None;
+    swing_state.live_tp1_hit = false;
+    swing_state.live_last_candle = None;
+    swing_state.last_skip_reason = None;
+    swing_state.updated_at = Some(Utc::now());
+    let _ = store.save_state(swing_state);
+}
+
+/// Strict HTF alignment for the live RSI50 Swing stream.
+///
+/// The legacy `htf_allows` only blocks when D1 and H4 are both opposite. That
+/// is too loose for entries: a SELL with H4 NEUTRAL and H1 BULLISH is a
+/// counter-trend entry in the active H1 leg. Require H4 confirmation, or at
+/// minimum H1 not opposing the trade.
+fn swing_htf_allows(context: &crate::market_context::MarketContext, side: SignalType) -> bool {
+    match side {
+        SignalType::Sell => {
+            context.h4.bias.eq_ignore_ascii_case("BEARISH")
+                || !context.h1.bias.eq_ignore_ascii_case("BULLISH")
+        }
+        SignalType::Buy => {
+            context.h4.bias.eq_ignore_ascii_case("BULLISH")
+                || !context.h1.bias.eq_ignore_ascii_case("BEARISH")
+        }
+    }
+}
+
+fn build_live_signal(
+    config: &BotConfig,
+    setup: &Rsi50Setup,
+    last: &Candle,
+    data_source: &str,
+    context: &crate::market_context::MarketContext,
+    macro_flow: Option<&crate::macro_flow::MacroFlowSnapshot>,
+    now: DateTime<Utc>,
+) -> Option<Signal> {
+    let side = setup.side()?;
+    let entry = setup.entry?;
+    let stop_loss = setup.stop_loss?;
+    let take_profit_1 = setup.take_profit_1?;
+    let take_profit_2 = setup.take_profit_2?;
+    let risk = (entry - stop_loss).abs();
+    if !(3.0..=45.0).contains(&risk) {
+        return None;
+    }
+    let reward_tp1 = (take_profit_1 - entry).abs();
+    let reward_tp2 = (take_profit_2 - entry).abs();
+    let rr = reward_tp2 / risk.max(1e-9);
+    let citation = format!(
+        "Nguồn: RSI50 Swing · {} divergence · {} · M15 close {}\nZone: {} {:.2} · trigger {}",
+        setup.divergence_tf,
+        setup.divergence_direction,
+        vn_time(last.timestamp + Timeframe::M15.duration_millis()),
+        setup.zone_kind.as_deref().unwrap_or("EMA/S-R"),
+        setup.zone_price.unwrap_or(entry),
+        setup
+            .trigger_at
+            .map(vn_datetime)
+            .unwrap_or_else(|| vn_datetime(now))
+    );
+    if crate::signal_validation::validate_signal_levels(
+        side,
+        entry,
+        stop_loss,
+        take_profit_1,
+        take_profit_2,
+        config.min_risk_reward,
+    )
+    .is_err()
+    {
+        return None;
+    }
+    let rsi_state = if setup.rsi_at_detect.is_finite() {
+        Some(
+            if setup.rsi_at_detect >= 70.0 {
+                "Overbought"
+            } else if setup.rsi_at_detect <= 30.0 {
+                "Oversold"
+            } else {
+                "Neutral"
+            }
+            .to_string(),
+        )
+    } else {
+        None
+    };
+    let macro_alignment =
+        macro_flow.map(|flow| align_signal_with_macro_flow(side.as_str(), Some(flow)).alignment);
+    let dedup_key = format!("RSI50SWING_{}_{}", last.timestamp, side.as_str());
+    let id = format!(
+        "SIG-RSI50SWING-{}-{}",
+        now.timestamp_millis(),
+        side.as_str()
+    );
+    Some(Signal {
+        id,
+        symbol: config.symbol.clone(),
+        signal_type: side,
+        timeframe: Timeframe::M15,
+        entry_price: round2(entry),
+        stop_loss: round2(stop_loss),
+        take_profit_1: round2(take_profit_1),
+        take_profit_2: round2(take_profit_2),
+        risk_points: round2(risk),
+        reward_points_tp1: round2(reward_tp1),
+        reward_points_tp2: round2(reward_tp2),
+        risk_reward_ratio: (rr * 100.0).round() / 100.0,
+        volume_surge_ratio: 0.0,
+        recommended_lot_size: 0.0,
+        risk_amount_usd: 0.0,
+        potential_profit_tp1_usd: 0.0,
+        potential_profit_tp2_usd: 0.0,
+        price_action_notes: citation,
+        volume_analysis_notes:
+            "RSI50 H4 divergence pullback + EMA/S-R rejection; structural swing SL/TP; no time cap."
+                .to_string(),
+        full_rationale: format!(
+            "RSI50 Swing: H4 RSI divergence, M15 RSI 45-55 pullback, rejection at {}. Structural SL/TP from swing model. H1 bias {} · H4 bias {}.",
+            setup.zone_kind.as_deref().unwrap_or("EMA/S-R"),
+            context.h1.bias,
+            context.h4.bias
+        ),
+        status: SignalStatus::Active,
+        created_at: now,
+        telegram_message_id: None,
+        dedup_key,
+        candle_timestamp: last.timestamp,
+        is_simulated: false,
+        confluence_score: 70,
+        outcome_at: None,
+        invalidation_price: None,
+        exit_price: None,
+        entry_type: EntryType::Market,
+        candle_close_price: last.close,
+        live_market_price: Some(last.close),
+        retest_limit_price: None,
+        data_source: data_source.to_string(),
+        is_entry_filled: true,
+        ai_verdict: None,
+        ai_confidence: None,
+        ai_reason: None,
+        delta_ratio: None,
+        cvd: None,
+        delta: None,
+        rsi_value: Some(round2(setup.rsi_at_detect)),
+        rsi_state,
+        rsi_divergence: Some(setup.divergence_direction.clone()),
+        macro_flow_alignment: macro_alignment,
+        macro_flow_note: Some("RSI50 Swing · view-only live stream".to_string()),
+        cancel_reason: None,
+        management_note: Some(
+            "RSI50 Swing — structural swing SL/TP, no time cap; view-only, no lot/risk/auto-trade."
+                .to_string(),
+        ),
+    })
+}
+
+async fn send_and_insert(
+    state: &AppState,
+    config: &BotConfig,
+    mut signal: Signal,
+    citation: &str,
+) -> Option<i64> {
+    let chat_ids = crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
+    let _gate = state.signal_gate.lock().await;
+    let duplicate = state
+        .signals
+        .read()
+        .await
+        .iter()
+        .any(|existing| !existing.is_simulated && existing.dedup_key == signal.dedup_key);
+    if duplicate {
+        info!(
+            "⚡ [RSI50 Swing] Duplicate dedup_key {}, bỏ qua.",
+            signal.dedup_key
+        );
+        return None;
+    }
+
+    if let Some(reason) = crate::api::live_signal_block_reason(state, config, &signal, false).await
+    {
+        warn!(
+            "⚡ [RSI50 Swing] Blocked {} {} bởi guardrail: {}",
+            signal.signal_type.as_str(),
+            signal.id,
+            reason
+        );
+        return None;
+    }
+
+    if config.rsi50_swing_telegram_enabled && !chat_ids.is_empty() {
+        let telegram = state.telegram.read().await.clone();
+        match telegram
+            .send_rsi50_swing_signal_alert(&signal, citation, &chat_ids)
+            .await
+        {
+            Ok(sent) => {
+                signal.telegram_message_id = sent.first().map(|(_, id)| *id);
+            }
+            Err(err) => warn!("⚠️ [RSI50 Swing] Không gửi được Telegram: {}", err),
+        }
+    } else if chat_ids.is_empty() {
+        warn!("⚠️ [RSI50 Swing] telegram_alert_chat_ids rỗng — signal chỉ lên dashboard.");
+    } else {
+        info!("⚡ [RSI50 Swing] Telegram đang tắt — signal chỉ lên dashboard.");
+    }
+
+    let message_id = signal.telegram_message_id;
+    state.signals.write().await.insert(0, signal);
+    if let Err(err) = persist_state(state).await {
+        warn!("⚠️ [RSI50 Swing] Không lưu được signal: {}", err);
+    }
+    Some(message_id.unwrap_or(0))
+}
+
+fn round2(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+fn vn_time(timestamp_ms: i64) -> String {
+    let offset = FixedOffset::east_opt(7 * 3600).expect("valid offset");
+    DateTime::<Utc>::from_timestamp_millis(timestamp_ms)
+        .map(|at| {
+            at.with_timezone(&offset)
+                .format("%H:%M %d/%m/%Y")
+                .to_string()
+        })
+        .unwrap_or_else(|| "--".to_string())
+}
+
+fn vn_datetime(at: DateTime<Utc>) -> String {
+    let offset = FixedOffset::east_opt(7 * 3600).expect("valid offset");
+    at.with_timezone(&offset)
+        .format("%H:%M %d/%m/%Y")
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::market_context::build_market_context;
+
+    fn context(h1: &str, h4: &str) -> crate::market_context::MarketContext {
+        let mut context = build_market_context(&[], &[], &[], "TEST", None);
+        context.h1.bias = h1.to_string();
+        context.h4.bias = h4.to_string();
+        context
+    }
+
+    #[test]
+    fn strict_htf_blocks_sell_when_h1_bullish_and_h4_not_bearish() {
+        assert!(!swing_htf_allows(
+            &context("BULLISH", "NEUTRAL"),
+            SignalType::Sell
+        ));
+        assert!(!swing_htf_allows(
+            &context("BULLISH", "MIXED"),
+            SignalType::Sell
+        ));
+    }
+
+    #[test]
+    fn strict_htf_allows_sell_when_h1_not_bullish_or_h4_bearish() {
+        assert!(swing_htf_allows(
+            &context("BEARISH", "NEUTRAL"),
+            SignalType::Sell
+        ));
+        assert!(swing_htf_allows(
+            &context("BULLISH", "BEARISH"),
+            SignalType::Sell
+        ));
+    }
+
+    #[test]
+    fn strict_htf_mirrors_for_buy() {
+        assert!(!swing_htf_allows(
+            &context("BEARISH", "NEUTRAL"),
+            SignalType::Buy
+        ));
+        assert!(swing_htf_allows(
+            &context("BULLISH", "NEUTRAL"),
+            SignalType::Buy
+        ));
+        assert!(swing_htf_allows(
+            &context("BEARISH", "BULLISH"),
+            SignalType::Buy
+        ));
+    }
+}

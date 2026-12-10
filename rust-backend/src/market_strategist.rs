@@ -141,7 +141,7 @@ pub fn build_strategist_prompt(
          RSI M15: {rsi_m15} · RSI H1: {rsi_h1}\n\
          Volume M15: {volume_text} · source={volume_source}\n\
          Deterministic 60/30/10 score: {score_text}\n\
-         Session 13:00-23:00 VN: {}\n\
+         Session {}: {}\n\
          NO_TRADE hard reason: {}\n\
          Upcoming red news: {news}\n\
          \n\
@@ -149,6 +149,7 @@ pub fn build_strategist_prompt(
          \n\
          Hãy viết Market View ngắn gọn và chọn PRIMARY/ALTERNATIVE scenario id phù hợp. \
          Không bịa Entry/SL/TP; levels sẽ lấy từ scenario đã chọn.",
+        crate::storage::PersistentStore::LIVE_SESSION_LABEL,
         if session_in { "IN" } else { "OUT" },
         no_trade_reason.unwrap_or("none"),
     )
@@ -475,7 +476,7 @@ mod tests {
         assert!(prompt.contains("source=TEST_PROXY"));
         assert!(prompt.contains("Tin đỏ USD 21:30"));
         assert!(prompt.contains("Current price: 2700.00"));
-        assert!(prompt.contains("Session 13:00-23:00 VN: IN"));
+        assert!(prompt.contains("Session 07:00–05:00 VN: IN"));
     }
 
     #[test]

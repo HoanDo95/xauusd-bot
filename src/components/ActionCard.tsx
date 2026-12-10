@@ -1,13 +1,28 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { ActionVerdict, ActionViewResponse, AiDecision, EntryCheckResult } from '../types';
+import {
+  ActionVerdict,
+  ActionViewResponse,
+  AiDecision,
+  EntryCheckResult,
+  MarketOutlook,
+} from '../types';
 import { runAiEntryCheck } from '../lib/api';
 
 interface Props {
   data: ActionViewResponse | null;
   /** Latest AI Decision (DECISION mode). Display-only; deterministic verdict stays primary. */
   aiDecision?: AiDecision | null;
+  /** Current Daily View plan is a stale carry; active signal may use old levels. */
+  planStale?: boolean;
+  planCarriedFrom?: string | null;
+  planPreview?: boolean;
+  /** Active Daily signal is running on a carried setup older than 180 min. */
+  signalStale?: boolean;
+  signalCarriedFrom?: string | null;
+  /** Latest-data preview from Market View; read-only, never a signal. */
+  previewView?: MarketOutlook | null;
 }
 
 function price(value: number | null | undefined): string {
@@ -134,7 +149,16 @@ const Metric: React.FC<{
  * It is a display-only summary of `/api/action-view`: the backend never sends
  * Telegram, inserts a signal, consumes quota or auto-trades for this endpoint.
  */
-export const ActionCard: React.FC<Props> = ({ data, aiDecision }) => {
+export const ActionCard: React.FC<Props> = ({
+  data,
+  aiDecision,
+  planStale,
+  planCarriedFrom,
+  planPreview,
+  signalStale,
+  signalCarriedFrom,
+  previewView,
+}) => {
   const [entryCheck, setEntryCheck] = useState<EntryCheckResult | null>(null);
   const [entryCheckError, setEntryCheckError] = useState<string | null>(null);
   const [entryCheckLoading, setEntryCheckLoading] = useState(false);
@@ -204,6 +228,47 @@ export const ActionCard: React.FC<Props> = ({ data, aiDecision }) => {
 
   return (
     <div className="bg-neutral-900 border border-neutral-800 rounded-xl p-4 flex flex-col gap-4">
+      {signalStale || planStale ? (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-100">
+          {signalStale ? (
+            <>
+              ⚠️ <strong>ACTIVE SIGNAL ĐANG CHẠY TRÊN SETUP CARRY &gt;180 PHÚT:</strong>{' '}
+              từ <code>{signalCarriedFrom ?? 'slot trước'}</code>. Signal vẫn giữ levels cũ để
+              track outcome; dữ liệu bên dưới là plan hiện tại, không phải signal mới.
+            </>
+          ) : (
+            <>
+              ⚠️ <strong>ACTIVE VIEW DÙNG PLAN CARRY CŨ:</strong> từ{' '}
+              <code>{planCarriedFrom ?? 'slot trước'}</code> — quá 180 phút.
+              {planPreview
+                ? ' Market View bên dưới đang hiển thị preview dữ liệu mới.'
+                : ' Signal active có thể dùng levels cũ; chờ plan mới.'}
+            </>
+          )}
+        </div>
+      ) : null}
+      {(signalStale || planStale) && previewView?.primary ? (
+        <div className="rounded-lg border border-sky-500/30 bg-sky-500/5 px-3 py-2 text-[10px] font-mono text-sky-100">
+          <div className="font-bold uppercase tracking-wide text-sky-300">
+            🔎 Preview dữ liệu mới — read-only
+          </div>
+          <div className="mt-1">
+            PRIMARY {previewView.primary.scenario_id} · Zone {price(previewView.primary.zone_low)}–
+            {price(previewView.primary.zone_high)} · SL20 {price(previewView.primary.stop_loss)} ·
+            Conf {previewView.primary.confidence}%
+          </div>
+          {previewView.alternative ? (
+            <div className="text-sky-200/80">
+              ALTERNATIVE {previewView.alternative.scenario_id} · Zone{' '}
+              {price(previewView.alternative.zone_low)}–{price(previewView.alternative.zone_high)} ·
+              Conf {previewView.alternative.confidence}%
+            </div>
+          ) : null}
+          <div className="mt-1 text-[9px] text-neutral-400">
+            Đây là plan hiện tại / preview read-only; active signal giữ levels cũ để track outcome.
+          </div>
+        </div>
+      ) : null}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex flex-col gap-1">
           <div className="flex flex-wrap items-center gap-2">
@@ -340,6 +405,18 @@ export const ActionCard: React.FC<Props> = ({ data, aiDecision }) => {
           <p className="text-[11px] text-neutral-300 leading-relaxed">
             <span className="text-neutral-500">Reason:</span> {entryCheck.decision.reason}
           </p>
+          {entryCheck.conflicts && entryCheck.conflicts.length > 0 && (
+            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-[10px] text-amber-100">
+              <div className="font-bold uppercase tracking-wide text-amber-300">
+                ⚠️ Conflicts / Advisories
+              </div>
+              <ul className="mt-1 list-disc space-y-1 pl-4 leading-relaxed">
+                {entryCheck.conflicts.map((line, index) => (
+                  <li key={`${index}-${line}`}>{line}</li>
+                ))}
+              </ul>
+            </div>
+          )}
           {entryPlan ? (
             <>
               <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 font-mono">

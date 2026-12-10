@@ -48,9 +48,18 @@ fn realized_r(signal: &Signal) -> f64 {
     }
     match signal.status {
         SignalStatus::StopLossHit => -1.0,
-        SignalStatus::Target1Hit => (signal.take_profit_1 - signal.entry_price).abs() / risk,
+        SignalStatus::Target1Hit | SignalStatus::Target1Closed => {
+            (signal.take_profit_1 - signal.entry_price).abs() / risk
+        }
         SignalStatus::Target2Hit => (signal.take_profit_2 - signal.entry_price).abs() / risk,
-        SignalStatus::Cancelled | SignalStatus::Active => 0.0,
+        SignalStatus::Cancelled => signal
+            .exit_price
+            .map(|exit| match signal.signal_type {
+                SignalType::Buy => (exit - signal.entry_price) / risk,
+                SignalType::Sell => (signal.entry_price - exit) / risk,
+            })
+            .unwrap_or(0.0),
+        SignalStatus::Active => 0.0,
     }
 }
 
@@ -107,7 +116,10 @@ pub fn evaluate_risk_guardrails(
         .filter(|signal| {
             matches!(
                 signal.status,
-                SignalStatus::Target1Hit | SignalStatus::Target2Hit | SignalStatus::StopLossHit
+                SignalStatus::Target1Hit
+                    | SignalStatus::Target1Closed
+                    | SignalStatus::Target2Hit
+                    | SignalStatus::StopLossHit
             )
         })
         .filter(|signal| {
@@ -145,7 +157,9 @@ pub fn evaluate_risk_guardrails(
                 .iter()
                 .filter(|signal| !signal.is_simulated)
                 .filter(|signal| signal.signal_type == side)
-                .filter(|signal| signal.status != SignalStatus::Cancelled)
+                .filter(|signal| {
+                    signal.status != SignalStatus::Cancelled || signal.exit_price.is_some()
+                })
                 .filter(|signal| is_same_vn_day(signal.created_at, now))
                 .max_by_key(|signal| signal.created_at);
             if let Some(latest) = latest_same_direction {
@@ -253,6 +267,8 @@ mod tests {
             is_simulated: simulated,
             confluence_score: 80,
             outcome_at: None,
+            invalidation_price: None,
+            exit_price: None,
             entry_type: EntryType::Market,
             candle_close_price: entry,
             live_market_price: Some(entry),
@@ -441,5 +457,113 @@ mod tests {
         let decision =
             evaluate_risk_guardrails(&config, &signals, now, Some(SignalType::Buy), Some(999.0));
         assert!(decision.allowed);
+    }
+
+    #[test]
+    fn invalidation_cancel_uses_exit_price_for_realized_r() {
+        let now = at(2026, 11, 16, 10, 0);
+        let mut signal = signal(SignalStatus::Cancelled, SignalType::Buy, now, 10.0, false);
+        signal.exit_price = Some(3994.0);
+        assert!((realized_r(&signal) - (-0.6)).abs() < 1e-9);
+
+        let mut sell = signal.clone();
+        sell.signal_type = SignalType::Sell;
+        sell.exit_price = Some(4006.0);
+        assert!((realized_r(&sell) - (-0.6)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn incident_2026_12_09_blocks_same_direction_45m_after_rsi50() {
+        let previous = at(2026, 12, 9, 1, 15);
+        let candidate_at = at(2026, 12, 9, 2, 0);
+        let mut previous_sell = signal(
+            SignalStatus::StopLossHit,
+            SignalType::Sell,
+            previous,
+            0.0,
+            false,
+        );
+        previous_sell.outcome_at = Some(at(2026, 12, 9, 1, 45));
+        let decision = evaluate_risk_guardrails(
+            &config(),
+            &[previous_sell],
+            candidate_at,
+            Some(SignalType::Sell),
+            None,
+        );
+        assert!(!decision.allowed);
+        assert!(decision.reason.unwrap().contains("cooldown"));
+    }
+
+    #[test]
+    fn incident_2026_12_09_blocks_after_three_daily_losses() {
+        let day = at(2026, 12, 9, 1, 15);
+        let mut first = signal(SignalStatus::StopLossHit, SignalType::Sell, day, 0.0, false);
+        first.outcome_at = Some(at(2026, 12, 9, 1, 45));
+        let mut second = signal(
+            SignalStatus::StopLossHit,
+            SignalType::Sell,
+            at(2026, 12, 9, 2, 0),
+            0.0,
+            false,
+        );
+        second.outcome_at = Some(at(2026, 12, 9, 2, 30));
+        let mut third = signal(
+            SignalStatus::StopLossHit,
+            SignalType::Sell,
+            at(2026, 12, 9, 12, 15),
+            0.0,
+            false,
+        );
+        third.outcome_at = Some(at(2026, 12, 9, 14, 45));
+        let decision = evaluate_risk_guardrails(
+            &config(),
+            &[first, second, third],
+            at(2026, 12, 9, 15, 15),
+            Some(SignalType::Buy),
+            None,
+        );
+        assert!(!decision.allowed);
+        assert!(decision.reason.unwrap().contains("realised"));
+    }
+
+    #[test]
+    fn incident_2026_12_10_blocks_counter_macro_alternate() {
+        let mut candidate = signal(
+            SignalStatus::Active,
+            SignalType::Sell,
+            at(2026, 12, 10, 1, 45),
+            0.0,
+            false,
+        );
+        candidate.macro_flow_alignment = Some("COUNTER".to_string());
+        assert!(counter_macro_block_reason(&config(), &candidate).is_some());
+    }
+
+    #[test]
+    fn invalidation_cancel_still_triggers_same_direction_cooldown() {
+        let now = at(2026, 12, 9, 9, 30);
+        let mut invalidated = signal(
+            SignalStatus::Cancelled,
+            SignalType::Sell,
+            at(2026, 12, 9, 9, 0),
+            0.0,
+            false,
+        );
+        invalidated.exit_price = Some(3700.0);
+        let blocked = evaluate_risk_guardrails(
+            &config(),
+            &[invalidated.clone()],
+            now,
+            Some(SignalType::Sell),
+            None,
+        );
+        assert!(!blocked.allowed);
+        assert!(blocked.reason.unwrap().contains("cooldown"));
+
+        invalidated.exit_price = None;
+        let allowed =
+            evaluate_risk_guardrails(&config(), &[invalidated], now, Some(SignalType::Sell), None);
+        assert!(allowed.allowed);
     }
 }

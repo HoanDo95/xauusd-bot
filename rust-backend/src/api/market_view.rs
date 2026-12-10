@@ -1,10 +1,10 @@
 //! Read-only MARKET VIEW API + shared outlook computation.
 //!
 //! The view is deterministic and always available (including outside the
-//! 13:00–23:00 session). Hard gates produce NO_TRADE; RSI/EMA never silence the
+//! 07:00–05:00 live session). Hard gates produce NO_TRADE; RSI/EMA never silence the
 //! view. This endpoint never sends Telegram, inserts a signal or consumes quota.
 
-use super::{current_scenarios, AppState};
+use super::{current_scenarios, preview_scenarios_from_latest, AppState};
 use crate::market_strategist::{review_market_strategist, volume_surge_ratio, StrategistView};
 use crate::market_view::{build_outlook, score_market, MarketOutlook, OutlookInput};
 use crate::models::{BotConfig, Candle, SignalStatus};
@@ -14,14 +14,71 @@ use crate::scenarios::scenario_triggered;
 use crate::storage::PersistentStore;
 use crate::trigger_journal::{record, TriggerEvent};
 use axum::{extract::State, response::IntoResponse, Json};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
+
+/// Frozen outlook for signals/Telegram. It never substitutes a preview plan.
+pub async fn compute_market_outlook(state: &AppState) -> MarketOutlook {
+    compute_market_outlook_inner(state, false).await
+}
+
+/// Dashboard/read-only outlook. When the current plan is a stale carry, this
+/// shows a fresh latest-data scenario preview and flags it. It never creates a
+/// signal or alters the frozen plan.
+pub async fn compute_market_outlook_for_view(state: &AppState) -> MarketOutlook {
+    compute_market_outlook_inner(state, true).await
+}
 
 /// Build the current Market Outlook from live state. Shared by the API and the
 /// H1 Telegram worker.
-pub async fn compute_market_outlook(state: &AppState) -> MarketOutlook {
+async fn compute_market_outlook_inner(state: &AppState, fresh_if_stale: bool) -> MarketOutlook {
     let config = state.config.read().await.clone();
     let now = Utc::now();
-    let scenarios = current_scenarios(state).await;
+    let slot = crate::daily_plan::current_slot_with_lead(now, config.session_alert_lead_minutes);
+    // Ensure the current slot plan exists before deciding whether the view is
+    // stale. This also keeps a dashboard refresh from blocking the first freeze.
+    let frozen_scenarios = current_scenarios(state).await;
+    let plan_snapshot = state.daily_plan.read().await.clone();
+    // View freshness is a property of the frozen plan, not of the signal
+    // engine's carry state. The signal worker can lag until the brief, but the
+    // 20:45 Daily View still uses the freshly built 20:30 plan.
+    let plan_current = plan_snapshot
+        .as_ref()
+        .is_some_and(|plan| plan.slot_key == slot.key && plan.generated_at == slot.generated_at);
+    let (
+        plan_stale,
+        plan_carried_from,
+        plan_origin_generated_at,
+        signal_stale,
+        signal_carried_from,
+        signal_origin_generated_at,
+    ) = {
+        let daily = state.daily_signal_state.read().await;
+        (
+            !plan_current,
+            if plan_current {
+                None
+            } else {
+                daily.carried_from.clone()
+            },
+            if plan_current {
+                None
+            } else {
+                daily.origin_generated_at.map(|origin| origin.to_rfc3339())
+            },
+            crate::daily_signal::carried_plan_expired(
+                daily.carried_from.as_deref(),
+                daily.origin_generated_at,
+                now,
+            ),
+            daily.carried_from.clone(),
+            daily.origin_generated_at.map(|origin| origin.to_rfc3339()),
+        )
+    };
+    let scenarios = if fresh_if_stale && plan_stale {
+        preview_scenarios_from_latest(state).await
+    } else {
+        frozen_scenarios
+    };
     let candles = state.candles.read().await.clone();
     let last_candle = candles.last().cloned();
     let mut context = state.market_context.read().await.clone();
@@ -86,20 +143,55 @@ pub async fn compute_market_outlook(state: &AppState) -> MarketOutlook {
         plan_status,
     });
 
+    outlook.plan_stale = plan_stale;
+    outlook.plan_carried_from = plan_carried_from;
+    outlook.plan_origin_generated_at = plan_origin_generated_at;
+    outlook.signal_stale = signal_stale;
+    outlook.signal_carried_from = signal_carried_from;
+    outlook.signal_origin_generated_at = signal_origin_generated_at;
+    let use_preview = fresh_if_stale && plan_stale;
+
     // Show the slot times of the frozen daily plan, not the request time. The
     // levels are already anchored by current_scenarios; this keeps the UI honest.
-    let slot = crate::daily_plan::current_slot(now);
-    if let Some(plan) = state.daily_plan.read().await.as_ref() {
+    let mut plan_generated_at = slot.generated_at;
+    if use_preview {
+        outlook.plan_preview = true;
+        outlook.plan_status = "STALE_PREVIEW".to_string();
+        outlook.generated_at = now.to_rfc3339();
+        outlook.valid_until = slot.valid_until.to_rfc3339();
+    } else if let Some(plan) = plan_snapshot.as_ref() {
         if plan.slot_key == slot.key {
             outlook.generated_at = plan.generated_at.to_rfc3339();
             outlook.valid_until = plan.valid_until.to_rfc3339();
+            plan_generated_at = plan.generated_at;
         }
     }
+    outlook.data_as_of = if use_preview {
+        // Preview uses the latest closed OHLCV candle, not the API build time.
+        let preview_as_of = last_candle
+            .as_ref()
+            .and_then(|candle| {
+                DateTime::<Utc>::from_timestamp_millis(candle.timestamp + 15 * 60 * 1000)
+            })
+            .unwrap_or(now);
+        Some(preview_as_of.to_rfc3339())
+    } else {
+        Some(
+            (plan_generated_at + Duration::minutes(crate::daily_plan::SLOT_DATA_DELAY_MINUTES))
+                .to_rfc3339(),
+        )
+    };
+    outlook.daily_view_sent_at = state
+        .daily_view_sent
+        .read()
+        .await
+        .get(&slot.key)
+        .map(|at| at.to_rfc3339());
     outlook
 }
 
 pub async fn get_market_view(State(state): State<AppState>) -> impl IntoResponse {
-    Json(compute_market_outlook(&state).await)
+    Json(compute_market_outlook_for_view(&state).await)
 }
 
 /// Manual, read-only AI strategist refresh for testing/A-B. No Telegram, no

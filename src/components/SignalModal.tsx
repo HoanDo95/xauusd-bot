@@ -2,6 +2,11 @@
 
 import React, { useState } from 'react';
 import { Signal } from '../types';
+import {
+  formatDivergenceLabel,
+  isBearishDivergence,
+  isBullishDivergence,
+} from '../lib/divergence';
 
 interface Props {
   signal: Signal | null;
@@ -46,7 +51,7 @@ export const SignalModal: React.FC<Props> = ({
       : '';
   const rsiDivergence =
     signal.rsi_divergence && signal.rsi_divergence !== 'None'
-      ? ` · ${signal.rsi_divergence} Divergence`
+      ? ` · ${formatDivergenceLabel(signal.rsi_divergence)} Divergence`
       : '';
   const rsiTelegramLine =
     typeof signal.rsi_value === 'number'
@@ -108,10 +113,24 @@ export const SignalModal: React.FC<Props> = ({
                 isBuy ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'
               }`}
             >
-              {signal.signal_type} SIGNAL
+              {signal.dedup_key?.startsWith('RSI50SWING_')
+                ? `RSI50 SWING · ${signal.signal_type}`
+                : signal.dedup_key?.startsWith('SWINGLIVE_')
+                  ? `GOLD SIGNAL — SWING VIEW · ${signal.signal_type}`
+                  : `${signal.signal_type} SIGNAL`}
             </span>
             <span className="text-lg font-bold text-white font-mono">{signal.symbol}</span>
             <span className="text-xs text-neutral-400 font-mono">· {signal.timeframe}</span>
+            {signal.dedup_key?.startsWith('RSI50SWING_') && (
+              <span className="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                RSI50 SWING · STRUCTURAL
+              </span>
+            )}
+            {signal.dedup_key?.startsWith('SWINGLIVE_') && (
+              <span className="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                GOLD SIGNAL · SWING VIEW
+              </span>
+            )}
             {signal.entry_type && (
               <span className="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-sky-500/15 text-sky-300 border border-sky-500/30">
                 {signal.entry_type}
@@ -121,8 +140,16 @@ export const SignalModal: React.FC<Props> = ({
               </span>
             )}
             {signal.is_simulated && (
-              <span className="px-2 py-0.5 rounded text-[10px] font-bold font-mono bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                SIMULATION · KHÔNG TÍNH LỆNH THẬT
+              <span
+                className={`px-2 py-0.5 rounded text-[10px] font-bold font-mono border ${
+                  signal.dedup_key?.startsWith('SWING_')
+                    ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                    : 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                }`}
+              >
+                {signal.dedup_key?.startsWith('SWING_')
+                  ? 'SWING SHADOW · SIMULATED · KHÔNG TÍNH LỆNH THẬT'
+                  : 'SIMULATION · KHÔNG TÍNH LỆNH THẬT'}
               </span>
             )}
             {typeof signal.confluence_score === 'number' && (
@@ -342,14 +369,14 @@ export const SignalModal: React.FC<Props> = ({
               {signal.rsi_divergence && signal.rsi_divergence !== 'None' && (
                 <span
                   className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
-                    signal.rsi_divergence === 'Bullish'
+                    isBullishDivergence(signal.rsi_divergence)
                       ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                      : signal.rsi_divergence === 'Bearish'
+                      : isBearishDivergence(signal.rsi_divergence)
                         ? 'bg-rose-500/10 text-rose-300 border-rose-500/30'
                         : 'bg-neutral-900 text-neutral-400 border-neutral-800'
                   }`}
                 >
-                  {signal.rsi_divergence} Divergence
+                  {formatDivergenceLabel(signal.rsi_divergence)} Divergence
                 </span>
               )}
               <span className="text-[10px] text-neutral-500">

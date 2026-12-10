@@ -472,6 +472,8 @@ mod tests {
             is_simulated: false,
             confluence_score: 90,
             outcome_at: None,
+            invalidation_price: None,
+            exit_price: None,
             entry_type: EntryType::Market,
             candle_close_price: 2684.50,
             live_market_price: Some(2684.50),

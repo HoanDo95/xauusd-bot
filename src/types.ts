@@ -18,7 +18,7 @@ export interface SupportResistanceZone {
 }
 
 export type SignalType = 'BUY' | 'SELL';
-export type SignalStatus = 'Active' | 'Target1Hit' | 'Target2Hit' | 'StopLossHit' | 'Cancelled';
+export type SignalStatus = 'Active' | 'Target1Hit' | 'Target1Closed' | 'Target2Hit' | 'StopLossHit' | 'Cancelled';
 export type EntryType = 'MARKET' | 'LIMIT' | 'BREAKOUT';
 export type EntryMode = 'MARKET' | 'LIMIT_RETEST' | 'BREAKOUT';
 
@@ -79,6 +79,10 @@ export interface DivergenceAlert {
   symbol: string;
   timeframe: 'M15' | 'H1' | 'H4' | string;
   direction: 'Bullish' | 'Bearish' | string;
+  /** Regular or hidden divergence. */
+  kind?: 'Regular' | 'Hidden' | string;
+  /** Bullish | Bearish | HiddenBullish | HiddenBearish */
+  variant?: string;
   price: number;
   rsi: number;
   /** Timestamp (ms) of the HTF/M15 candle the alert refers to. */
@@ -86,6 +90,20 @@ export interface DivergenceAlert {
   detected_at: string;
   /** Short Vietnamese explanation. */
   note: string;
+  /** Plain-language meaning of the divergence type. */
+  meaning?: string;
+  /** D1/H4/H1 bias and same/opposite timeframe context. */
+  mtf_context?: string;
+  /** Canh BUY / Canh SELL / Chờ xác nhận — advisory only. */
+  action_bias?: string;
+  /** What still needs confirmation; never an entry instruction. */
+  confirmation?: string;
+  price_first?: number | null;
+  price_second?: number | null;
+  rsi_first?: number | null;
+  rsi_second?: number | null;
+  /** "high" | "low" — which pivot leg produced the divergence. */
+  leg?: string;
 }
 
 /** GET /api/divergence-alerts response. */
@@ -377,7 +395,23 @@ export interface MarketOutlook {
   bot_state: BotState;
   generated_at: string;
   valid_until: string;
-  /** ACTIVE | TRIGGERED | RETEST_WINDOW | INVALIDATED | NO_TRADE */
+  /** First M15 close after the nominal slot (data cut actually used). */
+  data_as_of?: string | null;
+  /** When this slot's Daily View was actually sent to Telegram. */
+  daily_view_sent_at?: string | null;
+  /** Current plan is a carried plan older than the carry cap. */
+  plan_stale?: boolean;
+  /** Original slot key when the plan is carried. */
+  plan_carried_from?: string | null;
+  /** Original plan time when the plan is carried. */
+  plan_origin_generated_at?: string | null;
+  /** Levels are a fresh read-only preview, not the frozen Daily View plan. */
+  plan_preview?: boolean;
+  /** Active Daily signal is running on a carried setup older than 180 min. */
+  signal_stale?: boolean;
+  signal_carried_from?: string | null;
+  signal_origin_generated_at?: string | null;
+  /** ACTIVE | TRIGGERED | RETEST_WINDOW | INVALIDATED | NO_TRADE | STALE_PREVIEW */
   plan_status?: string;
   structure: string;
   market_view: string;
@@ -447,6 +481,10 @@ export interface Signal {
   status: SignalStatus;
   created_at: string;
   outcome_at?: string | null;
+  /** Daily View plan invalidation level; M15 close beyond it cancels early. */
+  invalidation_price?: number | null;
+  /** Actual exit price used for invalidation/cancel R accounting. */
+  exit_price?: number | null;
   telegram_message_id?: number | null;
   recommended_lot_size?: number;
   risk_amount_usd?: number;
@@ -494,6 +532,25 @@ export interface Signal {
   macro_flow_alignment?: string | null;
   /** Short Vietnamese macro/flow note (advisory only). */
   macro_flow_note?: string | null;
+  /** Reason a pending signal was cancelled. */
+  cancel_reason?: string | null;
+  /** Backend management note for the trade lifecycle. */
+  management_note?: string | null;
+}
+
+/** Exact workflow event persisted by the backend for one signal. */
+export interface WorkflowEvent {
+  signal_id: string;
+  stage: string;
+  at: string;
+  status: string;
+  detail: string;
+}
+
+export interface WorkflowEventsResponse {
+  status: string;
+  signal_id: string;
+  events: WorkflowEvent[];
 }
 
 /** AI Decision Mode verdict — primary BUY/SELL/STANDBY, never live SL/TP. */
@@ -544,6 +601,8 @@ export interface EntryCheckResult {
   market_strategist?: StrategistView | null;
   /** Deterministic panorama: volatility, structure, zones, scenarios, news. */
   panorama?: MarketPanorama | null;
+  /** Read-only conflict/advisory lines; never changes levels or signals. */
+  conflicts?: string[];
 }
 
 export interface MarketPanorama {
@@ -716,6 +775,8 @@ export interface NewsCalendarData {
   dataSource?: string;
   sessionFilterEnabled?: boolean;
   sessionWindowOpen?: boolean;
+  /** Last successful ForexFactory calendar refresh (ISO). */
+  updatedAt?: string;
 }
 
 export type NewsImpactEventClass =
@@ -746,6 +807,18 @@ export interface NewsAiView {
   confidence: number;
   conditions?: string | null;
   reasoning: string;
+}
+
+export interface UsdReaction {
+  symbol: string;
+  source: string;
+  baseline_price?: number | null;
+  baseline_time?: string | null;
+  return_15m_pct?: number | null;
+  return_60m_pct?: number | null;
+  return_240m_pct?: number | null;
+  reaction: NewsImpactReaction;
+  reason: string;
 }
 
 export interface NewsImpactRecord {
@@ -779,6 +852,8 @@ export interface NewsImpactRecord {
   h4_atr?: number | null;
   reaction: NewsImpactReaction;
   reaction_reason: string;
+  /** DXY/USD reaction, display-only. */
+  usd?: UsdReaction | null;
   price_source: string;
   volume_source: string;
   ai?: NewsAiView | null;
@@ -817,6 +892,12 @@ export interface NewsImpactSummary {
   ai_correct: number;
   ai_hit_rate?: number | null;
   majority_down_share?: number | null;
+  usd_measured: number;
+  usd_up: number;
+  usd_down: number;
+  usd_flat: number;
+  usd_unknown: number;
+  avg_abs_usd_move_60m_pct?: number | null;
   by_class: NewsImpactBucket[];
 }
 
@@ -884,11 +965,11 @@ export interface BotConfig {
   structural_sl_atr_cap?: number;
   /** Use Yahoo GC=F COMEX futures volume proxy. Default true. */
   yahoo_futures_volume_enabled?: boolean;
-  /** Prefer the split Vietnam session 07:00–20:00 + 22:00–05:00 (GMT+7). */
+  /** Prefer the split Vietnam session 07:00–05:00 (GMT+7; off 05:00–07:00). */
   session_filter_enabled: boolean;
-  /** Send informational Telegram briefings before London/New York opens (Mon–Fri, DST-aware). */
+  /** Send informational Telegram briefings after each Daily View (Morning/London/New York, Mon–Fri, DST-aware). */
   session_alerts_enabled: boolean;
-  /** Minutes before session open to send the briefing (15–120). */
+  /** Nominal Daily View lead (15–120); the view waits for the first M15 close after the slot and the brief follows 10 minutes later. */
   session_alert_lead_minutes: number;
   /** Active free market data source. */
   data_source?: 'BINANCE_PAXG' | 'TWELVEDATA' | 'OANDA' | 'EXNESS';
@@ -997,12 +1078,46 @@ export interface BotConfig {
   macro_flow_enabled?: boolean;
   /** Send the read-only 07:00 daily plan to Telegram. Default true; no quota impact. */
   daily_plan_enabled?: boolean;
+  /** Live signal from Daily View PRIMARY/ALTERNATE trigger. Default true. */
+  daily_plan_signal_enabled?: boolean;
+  /** Re-enable the legacy SETUP ENGINE + SCANNER SCENARIO signal flow. Default false. */
+  scenario_auto_signal_enabled?: boolean;
+  /** Re-enable legacy setup-engine Telegram PRE_ALERT/TRIGGERED/INVALIDATED. Default false. */
+  scenario_alert_telegram_enabled?: boolean;
+  /** Re-enable legacy scanner pinbar/volume live signals. Default false. */
+  legacy_scanner_signal_enabled?: boolean;
+  /** Legacy strict scanner structural/swing shadow (simulated only). Default true. */
+  legacy_swing_shadow_enabled?: boolean;
+  /** Deterministic HTF H4/D1 swing shadow (no AI Decision). Default true. */
+  legacy_swing_shadow_deterministic?: boolean;
+  /** Add M15 RSI regime-50 gate to the deterministic swing shadow. Default false. */
+  legacy_swing_shadow_rsi_regime_50?: boolean;
+  /** GOLD SIGNAL — SWING VIEW live, scalp view-only. Default false. */
+  legacy_swing_live_enabled?: boolean;
+  /** RSI50 divergence-pullback shadow research (journal only). Default true. */
+  rsi50_shadow_enabled?: boolean;
+  /** Use H4 divergence only (drop H1 fallback). Default true for the forward variant. */
+  rsi50_shadow_h4_only?: boolean;
+  /** Live view-only RSI50 Swing stream (structural exits). Default true. */
+  rsi50_swing_enabled?: boolean;
+  /** Send RSI50 Swing signals to the scalp Telegram channel. Default true. */
+  rsi50_swing_telegram_enabled?: boolean;
+  /** Block RSI50 Swing when an active Daily View signal is opposite. Default true. */
+  rsi50_swing_direction_lock?: boolean;
+  /** Require H4 confirmation or non-opposing H1 before RSI50 Swing entries. Default true. */
+  rsi50_swing_require_htf_alignment?: boolean;
+  /** ICT V2-S forward shadow (SELL-only strict D1/H4, journal only). Default false. */
+  ict_shadow_enabled?: boolean;
   /** Send the weekend brief (news + next-week assessment) at 07:00 Sat/Sun. Default true. */
   weekend_brief_enabled?: boolean;
   /** News impact/reaction journal (advisory, measurement-only). Default true. */
   news_reaction_enabled?: boolean;
   /** AI News Impact Analyst (post-actual only, capped). Default true. */
   news_ai_analyst_enabled?: boolean;
+  /** Send Telegram News Impact alerts after High-USD red news. Default true. */
+  news_impact_alert_enabled?: boolean;
+  /** Send News Impact alerts to the scalp channel instead of the primary chat. Default true. */
+  news_impact_alert_to_scalp?: boolean;
   /** Maximum distinct High-Impact events analyzed by AI per UTC day (0 = off). Default 6. */
   news_ai_daily_cap?: number;
   /** Reaction measurement/status horizon in minutes (60–240, default 240). */
@@ -1018,6 +1133,17 @@ export interface DailyMacroReport {
   high_impact_events_today: string[];
   recommended_action: string;
   updated_at: string;
+  /** Price/levels frozen when this report was generated. */
+  suggestion?: MacroSuggestion | null;
+}
+
+export interface MacroSuggestion {
+  snapshot_price?: number | null;
+  entry_low?: number | null;
+  entry_high?: number | null;
+  stop_loss?: number | null;
+  target?: number | null;
+  condition: string;
 }
 
 export interface TradingViewWebhookPayload {
@@ -1033,4 +1159,87 @@ export interface TradingViewWebhookPayload {
   timeframe?: string;
   comment?: string;
   timestamp?: number;
+}
+
+
+
+
+export interface SwingShadowSignal {
+  id: string;
+  side: string;
+  status: string;
+  entry: number;
+  stop_loss: number;
+  take_profit_1: number;
+  take_profit_2: number;
+  risk_points: number;
+  risk_reward_ratio: number;
+  created_at: string;
+  outcome_at?: string | null;
+  r_multiple?: number | null;
+  notes: string;
+  cancel_reason?: string | null;
+  current_price?: number | null;
+  tp2_distance?: number | null;
+}
+
+export interface Rsi50SwingSignal {
+  id: string;
+  side: string;
+  status: string;
+  entry: number;
+  stop_loss: number;
+  take_profit_1: number;
+  take_profit_2: number;
+  risk_points: number;
+  risk_reward_ratio: number;
+  created_at: string;
+  outcome_at?: string | null;
+  r_multiple?: number | null;
+  notes: string;
+}
+
+export interface Rsi50SwingResponse {
+  status: string;
+  enabled: boolean;
+  telegramEnabled: boolean;
+  directionLock: boolean;
+  shadowOnly: boolean;
+  active?: Rsi50SwingSignal | null;
+  recent: Rsi50SwingSignal[];
+  summary: {
+    records: number;
+    closed: number;
+    wins: number;
+    losses: number;
+    winRate?: number | null;
+    avgR?: number | null;
+    totalR: number;
+    profitFactor?: number | null;
+  };
+  lastSkipReason?: string | null;
+  lastSkipAt?: string | null;
+  lastEvalCandle?: number | null;
+  note: string;
+}
+
+export interface SwingShadowResponse {
+  status: string;
+  shadowOnly: boolean;
+  enabled: boolean;
+  liveEnabled: boolean;
+  mode?: string;
+  summary: {
+    records: number;
+    closed: number;
+    wins: number;
+    losses: number;
+    winRate?: number | null;
+    avgR?: number | null;
+    totalR: number;
+    profitFactor?: number | null;
+  };
+  active?: SwingShadowSignal | null;
+  recent: SwingShadowSignal[];
+  note: string;
 }

@@ -56,10 +56,10 @@ export const MetricCards: React.FC<Props> = ({
 }) => {
   // Statistics calculations — only REAL signals count toward performance.
   const liveSignals = signals.filter((s) => !s.is_simulated);
-  const closedStatuses = ['Target1Hit', 'Target2Hit', 'StopLossHit', 'Cancelled'];
+  const closedStatuses = ['Target1Hit', 'Target1Closed', 'Target2Hit', 'StopLossHit', 'Cancelled'];
   const closedSignals = liveSignals.filter((s) => closedStatuses.includes(s.status));
   const wins = liveSignals.filter(
-    (s) => s.status === 'Target1Hit' || s.status === 'Target2Hit',
+    (s) => s.status === 'Target1Hit' || s.status === 'Target1Closed' || s.status === 'Target2Hit',
   ).length;
   const losses = liveSignals.filter((s) => s.status === 'StopLossHit').length;
   const closed = closedSignals.length;
@@ -69,7 +69,7 @@ export const MetricCards: React.FC<Props> = ({
   const rMultiple = (s: Signal): number => {
     const risk = Math.abs(s.entry_price - s.stop_loss);
     if (risk <= 0) return 0;
-    if (s.status === 'Target1Hit') return Math.abs(s.take_profit_1 - s.entry_price) / risk;
+    if (s.status === 'Target1Hit' || s.status === 'Target1Closed') return Math.abs(s.take_profit_1 - s.entry_price) / risk;
     if (s.status === 'Target2Hit') return Math.abs(s.take_profit_2 - s.entry_price) / risk;
     if (s.status === 'StopLossHit') return -1;
     return 0;

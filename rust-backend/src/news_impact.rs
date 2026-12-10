@@ -24,6 +24,8 @@ pub const MAX_NEWS_IMPACT_RECORDS: usize = 500;
 /// Reaction label threshold: 0.3 × H4 ATR (fallback 2.0 points).
 pub const REACTION_ATR_THRESHOLD: f64 = 0.3;
 pub const REACTION_FALLBACK_POINTS: f64 = 2.0;
+/// USD (DXY) reaction threshold: 0.05% at +60m/+15m.
+pub const USD_REACTION_THRESHOLD_PCT: f64 = 0.05;
 /// Default measurement horizon used by the worker/report.
 pub const DEFAULT_REACTION_HORIZON_MINUTES: i64 = 240;
 
@@ -183,6 +185,19 @@ impl Default for NewsAiView {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct UsdReaction {
+    pub symbol: String,
+    pub source: String,
+    pub baseline_price: Option<f64>,
+    pub baseline_time: Option<DateTime<Utc>>,
+    pub return_15m_pct: Option<f64>,
+    pub return_60m_pct: Option<f64>,
+    pub return_240m_pct: Option<f64>,
+    pub reaction: Reaction,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NewsImpactRecord {
@@ -217,6 +232,8 @@ pub struct NewsImpactRecord {
     pub h4_atr: Option<f64>,
     pub reaction: Reaction,
     pub reaction_reason: String,
+    #[serde(default)]
+    pub usd: Option<UsdReaction>,
     pub price_source: String,
     pub volume_source: String,
     pub ai: Option<NewsAiView>,
@@ -260,6 +277,7 @@ impl Default for NewsImpactRecord {
             h4_atr: None,
             reaction: Reaction::Unknown,
             reaction_reason: String::new(),
+            usd: None,
             price_source: String::new(),
             volume_source: String::new(),
             ai: None,
@@ -302,6 +320,12 @@ pub struct NewsImpactSummary {
     pub ai_correct: usize,
     pub ai_hit_rate: Option<f64>,
     pub majority_down_share: Option<f64>,
+    pub usd_measured: usize,
+    pub usd_up: usize,
+    pub usd_down: usize,
+    pub usd_flat: usize,
+    pub usd_unknown: usize,
+    pub avg_abs_usd_move_60m_pct: Option<f64>,
     pub by_class: Vec<NewsImpactBucket>,
 }
 
@@ -335,6 +359,9 @@ pub struct ReactionMetrics {
 pub struct RecordContext<'a> {
     pub candles: &'a [Candle],
     pub h4_atr: Option<f64>,
+    pub usd_candles: &'a [Candle],
+    pub usd_symbol: &'a str,
+    pub usd_source: &'a str,
     pub price_source: &'a str,
     pub volume_source: &'a str,
     pub horizon_minutes: i64,
@@ -799,6 +826,148 @@ pub fn measure_reaction(
     }
 }
 
+/// Measure DXY (USD) reaction from M15 closes. Returns None when there is no
+/// usable DXY series; the gold reaction still works independently.
+pub fn measure_usd_reaction(
+    event_time: DateTime<Utc>,
+    candles: &[Candle],
+    symbol: &str,
+    source: &str,
+) -> Option<UsdReaction> {
+    const STEP_MS: i64 = 15 * 60 * 1000;
+    let event_ms = event_time.timestamp_millis();
+
+    let mut bars: Vec<&Candle> = candles
+        .iter()
+        .filter(|candle| candle.timeframe == Timeframe::M15)
+        .collect();
+    bars.sort_by_key(|candle| candle.timestamp);
+    bars.dedup_by_key(|candle| candle.timestamp);
+    if bars.is_empty() {
+        return None;
+    }
+    let baseline_idx = bars
+        .iter()
+        .rposition(|candle| candle.timestamp + STEP_MS <= event_ms)?;
+    let baseline = bars[baseline_idx];
+    let baseline_price = baseline.close;
+    if !baseline_price.is_finite() || baseline_price <= 0.0 {
+        return None;
+    }
+    let last_close_ms = bars.last()?.timestamp + STEP_MS;
+    let close_at = |target_ms: i64| -> Option<f64> {
+        if last_close_ms < target_ms {
+            return None;
+        }
+        bars.iter()
+            .rev()
+            .find(|candle| candle.timestamp + STEP_MS <= target_ms)
+            .map(|candle| candle.close)
+    };
+    let pct_at = |target_ms: i64| -> Option<f64> {
+        close_at(target_ms).and_then(|price| pct_change(price, baseline_price))
+    };
+    let return_15m_pct = pct_at(event_ms + 15 * 60 * 1000);
+    let return_60m_pct = pct_at(event_ms + 60 * 60 * 1000);
+    let return_240m_pct = pct_at(event_ms + 240 * 60 * 1000);
+    let observed = return_60m_pct.or(return_15m_pct);
+    let (reaction, reason) = match observed {
+        Some(value) if value >= USD_REACTION_THRESHOLD_PCT => (
+            Reaction::Up,
+            format!(
+                "DXY {value:+.2}% tại {} (ngưỡng ±{:.2}%) → UP.",
+                if return_60m_pct.is_some() {
+                    "+60m"
+                } else {
+                    "+15m"
+                },
+                USD_REACTION_THRESHOLD_PCT
+            ),
+        ),
+        Some(value) if value <= -USD_REACTION_THRESHOLD_PCT => (
+            Reaction::Down,
+            format!(
+                "DXY {value:+.2}% tại {} (ngưỡng ±{:.2}%) → DOWN.",
+                if return_60m_pct.is_some() {
+                    "+60m"
+                } else {
+                    "+15m"
+                },
+                USD_REACTION_THRESHOLD_PCT
+            ),
+        ),
+        Some(value) => (
+            Reaction::Flat,
+            format!(
+                "DXY {value:+.2}% nằm trong ngưỡng ±{:.2}% tại {} → FLAT.",
+                USD_REACTION_THRESHOLD_PCT,
+                if return_60m_pct.is_some() {
+                    "+60m"
+                } else {
+                    "+15m"
+                }
+            ),
+        ),
+        None => (
+            Reaction::Unknown,
+            "Chưa đủ nến DXY M15 sau tin để đo +15m/+60m.".to_string(),
+        ),
+    };
+    Some(UsdReaction {
+        symbol: symbol.to_string(),
+        source: source.to_string(),
+        baseline_price: Some(baseline_price),
+        baseline_time: Utc.timestamp_millis_opt(baseline.timestamp).single(),
+        return_15m_pct,
+        return_60m_pct,
+        return_240m_pct,
+        reaction,
+        reason,
+    })
+}
+
+fn merge_usd_reaction(
+    existing: Option<&UsdReaction>,
+    fresh: Option<UsdReaction>,
+) -> Option<UsdReaction> {
+    match (existing, fresh) {
+        (None, None) => None,
+        (Some(old), None) => Some(old.clone()),
+        (None, Some(new)) => Some(new),
+        (Some(old), Some(new)) => {
+            let keep_old_label =
+                new.reaction == Reaction::Unknown && old.reaction != Reaction::Unknown;
+            Some(UsdReaction {
+                symbol: if new.symbol.is_empty() {
+                    old.symbol.clone()
+                } else {
+                    new.symbol
+                },
+                source: if new.source.is_empty() {
+                    old.source.clone()
+                } else {
+                    new.source
+                },
+                baseline_price: new.baseline_price.or(old.baseline_price),
+                baseline_time: new.baseline_time.or(old.baseline_time),
+                return_15m_pct: new.return_15m_pct.or(old.return_15m_pct),
+                return_60m_pct: new.return_60m_pct.or(old.return_60m_pct),
+                return_240m_pct: new.return_240m_pct.or(old.return_240m_pct),
+                reaction: if keep_old_label {
+                    old.reaction
+                } else {
+                    new.reaction
+                },
+                reason: if keep_old_label {
+                    old.reason.clone()
+                } else {
+                    new.reason
+                },
+            })
+        }
+    }
+}
+
 /// Merge fresh reaction metrics with the previous record so a short candle
 /// window or a feed hiccup never erases a completed +60m/+240m measurement.
 fn merge_reaction(existing: Option<&NewsImpactRecord>, fresh: ReactionMetrics) -> ReactionMetrics {
@@ -868,6 +1037,15 @@ pub fn build_record(
         existing,
         measure_reaction(event.scheduled_time, context.candles, context.h4_atr),
     );
+    let usd = merge_usd_reaction(
+        existing.and_then(|record| record.usd.as_ref()),
+        measure_usd_reaction(
+            event.scheduled_time,
+            context.usd_candles,
+            context.usd_symbol,
+            context.usd_source,
+        ),
+    );
     let created_at = existing
         .map(|record| record.created_at)
         .unwrap_or(context.now);
@@ -915,6 +1093,7 @@ pub fn build_record(
         h4_atr,
         reaction: reaction.reaction,
         reaction_reason: reaction.reason,
+        usd,
         price_source: non_empty_or(
             context.price_source.to_string(),
             existing.map(|record| record.price_source.clone()),
@@ -1019,6 +1198,7 @@ pub fn summarize(records: &[NewsImpactRecord]) -> NewsImpactSummary {
     let mut moves_15m = Vec::new();
     let mut moves_60m = Vec::new();
     let mut moves_240m = Vec::new();
+    let mut usd_moves_60m = Vec::new();
     let mut conditional_total = 0;
     let mut conditional_correct = 0;
     let mut ai_total = 0;
@@ -1044,6 +1224,20 @@ pub fn summarize(records: &[NewsImpactRecord]) -> NewsImpactSummary {
         if let Some(value) = record.return_240m.filter(|value| value.is_finite()) {
             moves_240m.push(value);
         }
+        if let Some(usd) = record.usd.as_ref() {
+            match usd.reaction {
+                Reaction::Up => summary.usd_up += 1,
+                Reaction::Down => summary.usd_down += 1,
+                Reaction::Flat => summary.usd_flat += 1,
+                Reaction::Unknown => summary.usd_unknown += 1,
+            }
+            if usd.reaction != Reaction::Unknown {
+                summary.usd_measured += 1;
+            }
+            if let Some(value) = usd.return_60m_pct.filter(|value| value.is_finite()) {
+                usd_moves_60m.push(value.abs());
+            }
+        }
         if record.conditional_lean != Lean::Unclear
             && matches!(record.reaction, Reaction::Up | Reaction::Down)
         {
@@ -1068,6 +1262,7 @@ pub fn summarize(records: &[NewsImpactRecord]) -> NewsImpactSummary {
     summary.avg_abs_move_15m = average_abs(&moves_15m);
     summary.avg_abs_move_60m = average_abs(&moves_60m);
     summary.avg_abs_move_240m = average_abs(&moves_240m);
+    summary.avg_abs_usd_move_60m_pct = average_abs(&usd_moves_60m);
     summary.conditional_total = conditional_total;
     summary.conditional_correct = conditional_correct;
     summary.conditional_hit_rate = hit_rate(conditional_correct, conditional_total);
@@ -1345,6 +1540,31 @@ mod tests {
     }
 
     #[test]
+    fn usd_reaction_measures_dxy_and_keeps_previous_label() {
+        let event = at(2026, 11, 17, 13, 30);
+        let event_ms = event.timestamp_millis();
+        let step = 15 * 60 * 1000;
+        let candles: Vec<Candle> = (0..20)
+            .map(|index| {
+                let ts = event_ms - 2 * step + index * step;
+                let close = 100.0 + index as f64 * 0.2;
+                candle(ts, close, close, close, 0.0)
+            })
+            .collect();
+
+        let fresh = measure_usd_reaction(event, &candles, "DX-Y.NYB", "YAHOO:DX-Y.NYB")
+            .expect("DXY series");
+        assert_eq!(fresh.symbol, "DX-Y.NYB");
+        assert_eq!(fresh.reaction, Reaction::Up);
+        assert!(fresh.return_60m_pct.unwrap() > USD_REACTION_THRESHOLD_PCT);
+
+        // A later empty fetch must not erase a completed label.
+        let merged = merge_usd_reaction(Some(&fresh), None).expect("merged");
+        assert_eq!(merged.reaction, Reaction::Up);
+        assert_eq!(merged.return_60m_pct, fresh.return_60m_pct);
+    }
+
+    #[test]
     fn build_record_preserves_actual_and_completed_reaction() {
         let event_time = at(2026, 11, 17, 13, 30);
         let existing = NewsImpactRecord {
@@ -1356,6 +1576,7 @@ mod tests {
             return_60m_pct: Some(-0.2),
             reaction: Reaction::Down,
             reaction_reason: "old measurement".to_string(),
+            usd: None,
             h4_atr: Some(18.0),
             price_source: "TWELVEDATA".to_string(),
             volume_source: "YAHOO_FUTURES_PROXY".to_string(),
@@ -1374,6 +1595,9 @@ mod tests {
         let context = RecordContext {
             candles: &[],
             h4_atr: None,
+            usd_candles: &[],
+            usd_symbol: "DX-Y.NYB",
+            usd_source: "YAHOO:DX-Y.NYB",
             price_source: "",
             volume_source: "",
             horizon_minutes: 240,
@@ -1407,6 +1631,11 @@ mod tests {
             gold_lean: Lean::Down,
             ..NewsAiView::default()
         });
+        first.usd = Some(UsdReaction {
+            reaction: Reaction::Up,
+            return_60m_pct: Some(0.4),
+            ..UsdReaction::default()
+        });
         let second = NewsImpactRecord {
             event_id: "B".to_string(),
             event_class: EventClass::Inflation,
@@ -1414,6 +1643,14 @@ mod tests {
             reaction: Reaction::Up,
             return_60m: Some(6.0),
             ..NewsImpactRecord::default()
+        };
+        let second = NewsImpactRecord {
+            usd: Some(UsdReaction {
+                reaction: Reaction::Down,
+                return_60m_pct: Some(-0.2),
+                ..UsdReaction::default()
+            }),
+            ..second
         };
         let summary = summarize(&[first, second]);
         assert_eq!(summary.total_events, 2);
@@ -1424,6 +1661,11 @@ mod tests {
         assert_eq!(summary.ai_total, 1);
         assert_eq!(summary.ai_hit_rate, Some(1.0));
         assert_eq!(summary.avg_abs_move_60m, Some(7.0));
+        assert_eq!(summary.usd_measured, 2);
+        assert_eq!(summary.usd_up, 1);
+        assert_eq!(summary.usd_down, 1);
+        let avg_usd = summary.avg_abs_usd_move_60m_pct.expect("usd avg");
+        assert!((avg_usd - 0.3).abs() < 1e-9);
     }
 
     #[test]

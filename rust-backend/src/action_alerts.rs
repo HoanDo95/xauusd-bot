@@ -507,6 +507,8 @@ fn confirmed_setup_signal(
         is_simulated: false,
         confluence_score: scenario.confidence,
         outcome_at: None,
+        invalidation_price: None,
+        exit_price: None,
         entry_type: EntryType::Market,
         candle_close_price: candle.close,
         live_market_price: Some(candle.close),
@@ -544,60 +546,94 @@ async fn send_triggered_signal(
     config: &BotConfig,
     market: Option<&ScenarioMarket>,
 ) -> TriggerOutcome {
-    let _gate = state.signal_gate.lock().await;
+    let send_telegram = config.scenario_alert_telegram_enabled;
+    let insert_signal = config.scenario_auto_signal_enabled;
 
-    let has_signal_for_candle = {
-        let signals = state.signals.read().await;
-        signals
-            .iter()
-            .any(|signal| !signal.is_simulated && signal.candle_timestamp == candle.timestamp)
-    };
-    if has_signal_for_candle {
+    // Legacy scenario flow disabled: keep the dashboard/journal transition but
+    // do not send Telegram or insert a live signal.
+    if !send_telegram && !insert_signal {
         info!(
-            "ℹ️ [Setup Engine] {} trigger bị bỏ qua: đã có signal cho nến {}.",
-            setup.setup_id, candle.timestamp
-        );
-        return TriggerOutcome::Duplicate;
-    }
-
-    let sent = match telegram.send_setup_alert_text(text, extra_chat_ids).await {
-        Ok(sent) => sent,
-        Err(err) => {
-            warn!(
-                "⚠️ [Setup Engine] Không gửi được TRIGGERED {}: {}",
-                setup.setup_id, err
-            );
-            return TriggerOutcome::Failed;
-        }
-    };
-    let message_id = sent.first().map(|(_, message_id)| *message_id);
-
-    let last_ai = state.last_ai_decision.read().await.clone();
-    let data_source = state.active_data_source.read().await.clone();
-    let signal = confirmed_setup_signal(
-        setup,
-        candle,
-        config,
-        market,
-        &data_source,
-        Utc::now(),
-        message_id,
-        last_ai.as_ref(),
-    );
-    let signal_id = signal.as_ref().map(|signal| signal.id.clone());
-    if let Some(signal) = signal {
-        state.signals.write().await.insert(0, signal);
-        if let Err(err) = persist_state(state).await {
-            warn!(
-                "⚠️ [Setup Engine] Không lưu được confirmed signal {}: {}",
-                setup.setup_id, err
-            );
-        }
-    } else {
-        warn!(
-            "⚠️ [Setup Engine] TRIGGERED {} nhưng không build được signal (zone levels).",
+            "🔇 [Setup Engine] TRIGGERED {} — scenario flow tắt Telegram + signal, dashboard only.",
             setup.setup_id
         );
+        return TriggerOutcome::Sent {
+            signal_id: None,
+            message_id: None,
+        };
+    }
+
+    let mut message_id = None;
+    let mut signal_id = None;
+
+    if insert_signal {
+        let _gate = state.signal_gate.lock().await;
+        let has_signal_for_candle = {
+            let signals = state.signals.read().await;
+            signals
+                .iter()
+                .any(|signal| !signal.is_simulated && signal.candle_timestamp == candle.timestamp)
+        };
+        if has_signal_for_candle {
+            info!(
+                "ℹ️ [Setup Engine] {} trigger bị bỏ qua: đã có signal cho nến {}.",
+                setup.setup_id, candle.timestamp
+            );
+            return TriggerOutcome::Duplicate;
+        }
+
+        if send_telegram {
+            let sent = match telegram.send_setup_alert_text(text, extra_chat_ids).await {
+                Ok(sent) => sent,
+                Err(err) => {
+                    warn!(
+                        "⚠️ [Setup Engine] Không gửi được TRIGGERED {}: {}",
+                        setup.setup_id, err
+                    );
+                    return TriggerOutcome::Failed;
+                }
+            };
+            message_id = sent.first().map(|(_, message_id)| *message_id);
+        }
+
+        let last_ai = state.last_ai_decision.read().await.clone();
+        let data_source = state.active_data_source.read().await.clone();
+        let signal = confirmed_setup_signal(
+            setup,
+            candle,
+            config,
+            market,
+            &data_source,
+            Utc::now(),
+            message_id,
+            last_ai.as_ref(),
+        );
+        signal_id = signal.as_ref().map(|signal| signal.id.clone());
+        if let Some(signal) = signal {
+            state.signals.write().await.insert(0, signal);
+            if let Err(err) = persist_state(state).await {
+                warn!(
+                    "⚠️ [Setup Engine] Không lưu được confirmed signal {}: {}",
+                    setup.setup_id, err
+                );
+            }
+        } else {
+            warn!(
+                "⚠️ [Setup Engine] TRIGGERED {} nhưng không build được signal (zone levels).",
+                setup.setup_id
+            );
+        }
+    } else if send_telegram {
+        let sent = match telegram.send_setup_alert_text(text, extra_chat_ids).await {
+            Ok(sent) => sent,
+            Err(err) => {
+                warn!(
+                    "⚠️ [Setup Engine] Không gửi được TRIGGERED {}: {}",
+                    setup.setup_id, err
+                );
+                return TriggerOutcome::Failed;
+            }
+        };
+        message_id = sent.first().map(|(_, message_id)| *message_id);
     }
 
     TriggerOutcome::Sent {
@@ -830,9 +866,9 @@ async fn evaluate_once(state: &AppState) -> Result<(), String> {
                     &flags,
                     &reason,
                 );
-                let sent = if config.action_quiet_mode {
+                let sent = if config.action_quiet_mode || !config.scenario_alert_telegram_enabled {
                     info!(
-                        "🔇 [Setup Engine] INVALIDATED {} quiet mode — state only.",
+                        "🔇 [Setup Engine] INVALIDATED {} quiet/scenario Telegram off — state only.",
                         record.setup_id
                     );
                     true
@@ -989,9 +1025,9 @@ async fn evaluate_once(state: &AppState) -> Result<(), String> {
                 &confirmation,
                 &context_line,
             );
-            let sent = if config.action_quiet_mode {
+            let sent = if config.action_quiet_mode || !config.scenario_alert_telegram_enabled {
                 info!(
-                    "🔇 [Setup Engine] PRE_ALERT {} quiet mode — state only.",
+                    "🔇 [Setup Engine] PRE_ALERT {} quiet/scenario Telegram off — state only.",
                     record.setup_id
                 );
                 true
@@ -1140,9 +1176,9 @@ async fn evaluate_once(state: &AppState) -> Result<(), String> {
                     &confirmation,
                     &context_line,
                 );
-                let sent = if config.action_quiet_mode {
+                let sent = if config.action_quiet_mode || !config.scenario_alert_telegram_enabled {
                     info!(
-                        "🔇 [Setup Engine] PRE_ALERT {} quiet mode — state only.",
+                        "🔇 [Setup Engine] PRE_ALERT {} quiet/scenario Telegram off — state only.",
                         record.setup_id
                     );
                     true

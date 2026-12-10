@@ -1,53 +1,55 @@
 //! DAILY MARKET VIEW Telegram worker.
 //!
-//! Sends exactly three discretionary plans per weekday (07:00, 13:00, 19:00
-//! Vietnam time). Every daily send goes through the AI Market Strategist; if AI
-//! is unavailable the deterministic plan is still sent with an explicit warning.
-//! The worker never inserts a signal, consumes quota or places an order.
+//! Sends exactly three discretionary plans per weekday, DST-aware:
+//! 07:00 VN plus 30 minutes before London/FX New York open. Every daily send goes through
+//! the AI Market Strategist; if AI is unavailable the deterministic plan is
+//! still sent with an explicit warning. The worker never inserts a signal,
+//! consumes quota or places an order.
 
 use crate::api::{compute_market_outlook, persist_state, AppState};
 use crate::market_view::MarketOutlook;
-use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, Utc};
 use std::collections::HashMap;
 use std::time::Duration as StdDuration;
 use tracing::{info, warn};
 
-const MARKET_VIEW_INTERVAL_SECS: u64 = 60;
-const DAILY_PLAN_HOURS_VN: [u32; 3] = [7, 13, 19];
+const MARKET_VIEW_INTERVAL_SECS: u64 = 15;
 const MIN_DAILY_CONFIDENCE: u8 = 60;
 const DAILY_VIEW_RETENTION_DAYS: i64 = 7;
+/// A slot may still be sent after a short late restart, but not after the
+/// signal/brief window has effectively passed. Keep this aligned with the
+/// Daily Signal plan-age cap.
+const MAX_SLOT_AGE_MINUTES: i64 = 30;
 
-/// Return the most recent due slot that has not been sent yet, or `None`.
-///
-/// Example: if the bot starts at 14:00 VN it sends the 13:00 slot, not both
-/// 07:00 and 13:00. A failed send remains due for a later retry in the same slot.
+/// Return the current session-relative slot if it is due, not sent yet and
+/// young enough to be useful. A late restart does not replay an old slot.
 fn daily_plan_slot(
-    vietnam_now: DateTime<Utc>,
+    now: DateTime<Utc>,
     sent: &HashMap<String, DateTime<Utc>>,
-) -> Option<u32> {
+    lead_minutes: i64,
+) -> Option<crate::daily_plan::PlanSlot> {
     if matches!(
-        vietnam_now.weekday(),
+        (now + Duration::hours(7)).weekday(),
         chrono::Weekday::Sat | chrono::Weekday::Sun
     ) {
         return None;
     }
-    let date_key = vietnam_now.format("%Y-%m-%d").to_string();
-    let slot = DAILY_PLAN_HOURS_VN
-        .iter()
-        .copied()
-        .filter(|hour| vietnam_now.hour() >= *hour)
-        .max()?;
-    let key = format!("{date_key}:{slot:02}");
-    (!sent.contains_key(&key)).then_some(slot)
+    let slot = crate::daily_plan::current_slot_with_lead(now, lead_minutes);
+    let data_ready_at =
+        slot.generated_at + Duration::minutes(crate::daily_plan::SLOT_DATA_DELAY_MINUTES);
+    if now < data_ready_at {
+        return None;
+    }
+    let age_minutes = (now - slot.generated_at).num_minutes();
+    if !(0..=MAX_SLOT_AGE_MINUTES).contains(&age_minutes) {
+        return None;
+    }
+    (!sent.contains_key(&slot.key)).then_some(slot)
 }
 
 fn prune_daily_view_sent(sent: &mut HashMap<String, DateTime<Utc>>, now: DateTime<Utc>) {
     let cutoff = now - Duration::days(DAILY_VIEW_RETENTION_DAYS);
     sent.retain(|_, at| *at >= cutoff);
-}
-
-fn daily_plan_key(vietnam_now: DateTime<Utc>, slot: u32) -> String {
-    format!("{}:{:02}", vietnam_now.format("%Y-%m-%d"), slot)
 }
 
 fn no_plan_reason(outlook: &MarketOutlook) -> String {
@@ -72,9 +74,10 @@ fn no_plan_reason(outlook: &MarketOutlook) -> String {
 
 pub fn spawn_market_view_worker(state: AppState) {
     tokio::spawn(async move {
+        let lead_minutes = state.config.read().await.session_alert_lead_minutes;
         info!(
-            "🧭 [Market View] Worker đã khởi chạy (daily {:?} VN, min confidence {}%, AI mỗi lần gửi).",
-            DAILY_PLAN_HOURS_VN, MIN_DAILY_CONFIDENCE
+            "🧭 [Market View] Worker đã khởi chạy (07:00 + London/NY lead -{}m; gửi sau nến M15 đóng đầu tiên; min confidence {}%, AI mỗi lần gửi).",
+            lead_minutes, MIN_DAILY_CONFIDENCE
         );
         let mut interval = tokio::time::interval(StdDuration::from_secs(MARKET_VIEW_INTERVAL_SECS));
 
@@ -86,47 +89,82 @@ pub fn spawn_market_view_worker(state: AppState) {
             }
 
             let now = Utc::now();
-            let vietnam_now = now + Duration::hours(7);
             let sent = state.daily_view_sent.read().await.clone();
-            let Some(slot) = daily_plan_slot(vietnam_now, &sent) else {
+            let Some(slot) = daily_plan_slot(now, &sent, config.session_alert_lead_minutes) else {
                 continue;
             };
+            let data_as_of = format!("{} VN", slot.data_label);
 
             let mut outlook = compute_market_outlook(&state).await;
+
+            // Never send a Daily View built from a stale one-bar-old snapshot.
+            // compute_market_outlook freezes the slot only when the first M15
+            // close after the slot is present; otherwise retry on the next tick.
+            let plan_ready = state
+                .daily_plan
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|plan| plan.slot_key == slot.key);
+            if !plan_ready {
+                warn!(
+                    "⏳ [Market View] Chờ nến M15 đóng tại slot {} VN — chưa gửi Daily View.",
+                    slot.label
+                );
+                continue;
+            }
 
             // Daily views must go through AI every time. If the provider is
             // unavailable, keep the deterministic plan and label it explicitly.
             let strategist = crate::api::refresh_market_strategist(&state, &outlook, &config).await;
             outlook.strategist = strategist;
 
+            // A Daily View is sent only after the current slot plan exists, so
+            // it always uses that slot's fresh data. Signal-state carry is a
+            // separate concern and must not label the view as old.
+            let carry_note: Option<String> = None;
+
             let telegram = state.telegram.read().await.clone();
-            let extra_chat_ids = crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
             let result = match outlook.primary.as_ref() {
                 Some(primary) if primary.confidence >= MIN_DAILY_CONFIDENCE => {
                     telegram
-                        .send_daily_view_with_actionable_extra(&outlook, slot, &extra_chat_ids)
+                        .send_daily_view(
+                            &outlook,
+                            &slot.data_label,
+                            &data_as_of,
+                            carry_note.as_deref(),
+                        )
                         .await
                 }
                 _ => {
                     let reason = no_plan_reason(&outlook);
-                    telegram.send_daily_view_no_plan(slot, &reason).await
+                    telegram
+                        .send_daily_view_no_plan(
+                            &slot.data_label,
+                            &reason,
+                            &data_as_of,
+                            carry_note.as_deref(),
+                        )
+                        .await
                 }
             };
 
             match result {
                 Ok(msg_id) => {
-                    let key = daily_plan_key(vietnam_now, slot);
                     {
+                        let sent_at = Utc::now();
                         let mut sent = state.daily_view_sent.write().await;
-                        sent.insert(key, now);
-                        prune_daily_view_sent(&mut sent, now);
+                        sent.insert(slot.key.clone(), sent_at);
+                        prune_daily_view_sent(&mut sent, sent_at);
                     }
                     if let Err(err) = persist_state(&state).await {
                         warn!("⚠️ [Market View] Không lưu được slot đã gửi: {}", err);
                     }
                     info!(
-                        "🧭 [Market View] DAILY {:02}:00 VN · state {} · confidence {}% · ai={} · msg_id={}",
-                        slot,
+                        "🧭 [Market View] DAILY {} VN (slot {} · {}) · state {} · confidence {}% · ai={} · msg_id={}",
+                        slot.data_label,
+                        slot.label,
+                        slot.session_label,
                         outlook.bot_state.as_str(),
                         outlook
                             .primary
@@ -138,8 +176,8 @@ pub fn spawn_market_view_worker(state: AppState) {
                     );
                 }
                 Err(err) => warn!(
-                    "⚠️ [Market View] Không gửi được Daily View {:02}:00: {}",
-                    slot, err
+                    "⚠️ [Market View] Không gửi được Daily View {} VN: {}",
+                    slot.data_label, err
                 ),
             }
         }
@@ -155,49 +193,78 @@ mod tests {
         Utc.with_ymd_and_hms(y, m, d, hour, minute, 0)
             .single()
             .expect("valid Vietnam local time")
+            - Duration::hours(7)
     }
 
     #[test]
-    fn daily_slot_is_the_latest_due_slot() {
+    fn daily_slot_waits_for_the_first_m15_close() {
         assert_eq!(
-            daily_plan_slot(vn_at(2026, 11, 16, 6, 59), &HashMap::new()),
+            daily_plan_slot(vn_at(2026, 11, 16, 6, 59), &HashMap::new(), 30),
             None
         );
         assert_eq!(
-            daily_plan_slot(vn_at(2026, 11, 16, 7, 0), &HashMap::new()),
-            Some(7)
+            daily_plan_slot(vn_at(2026, 11, 16, 7, 0), &HashMap::new(), 30),
+            None
         );
         assert_eq!(
-            daily_plan_slot(vn_at(2026, 11, 16, 13, 0), &HashMap::new()),
-            Some(13)
+            daily_plan_slot(vn_at(2026, 11, 16, 7, 15), &HashMap::new(), 30).map(|slot| slot.label),
+            Some("07:00".to_string())
         );
         assert_eq!(
-            daily_plan_slot(vn_at(2026, 11, 16, 19, 0), &HashMap::new()),
-            Some(19)
+            daily_plan_slot(vn_at(2026, 11, 16, 14, 30), &HashMap::new(), 30),
+            None
         );
         assert_eq!(
-            daily_plan_slot(vn_at(2026, 11, 16, 23, 0), &HashMap::new()),
-            Some(19)
+            daily_plan_slot(vn_at(2026, 11, 16, 14, 45), &HashMap::new(), 30)
+                .map(|slot| slot.label),
+            Some("14:30".to_string())
+        );
+        assert_eq!(
+            daily_plan_slot(vn_at(2026, 11, 16, 21, 0), &HashMap::new(), 30),
+            None
+        );
+        assert_eq!(
+            daily_plan_slot(vn_at(2026, 11, 16, 21, 15), &HashMap::new(), 30)
+                .map(|slot| slot.label),
+            Some("21:00".to_string())
+        );
+        // Still within the 30-minute send window.
+        assert_eq!(
+            daily_plan_slot(vn_at(2026, 11, 16, 21, 16), &HashMap::new(), 30)
+                .map(|slot| slot.label),
+            Some("21:00".to_string())
+        );
+        // Too old to replay after a late restart.
+        assert_eq!(
+            daily_plan_slot(vn_at(2026, 11, 16, 21, 31), &HashMap::new(), 30),
+            None
+        );
+        assert_eq!(
+            daily_plan_slot(vn_at(2026, 11, 16, 23, 0), &HashMap::new(), 30),
+            None
         );
     }
 
     #[test]
     fn sent_slot_is_not_sent_again() {
-        let now = vn_at(2026, 11, 16, 13, 5);
+        let now = vn_at(2026, 11, 16, 21, 20);
         let mut sent = HashMap::new();
-        sent.insert("2026-11-16:13".to_string(), now);
-        assert_eq!(daily_plan_slot(now, &sent), None);
-        assert_eq!(daily_plan_slot(vn_at(2026, 11, 16, 19, 1), &sent), Some(19));
+        sent.insert("2026-11-16:2100".to_string(), now);
+        assert_eq!(daily_plan_slot(now, &sent, 30), None);
+        assert_eq!(
+            daily_plan_slot(vn_at(2026, 11, 17, 7, 15), &sent, 30).map(|slot| slot.label),
+            Some("07:00".to_string())
+        );
     }
 
     #[test]
     fn weekends_have_no_daily_slot() {
         assert_eq!(
-            daily_plan_slot(vn_at(2026, 11, 14, 13, 0), &HashMap::new()),
+            daily_plan_slot(vn_at(2026, 11, 14, 14, 45), &HashMap::new(), 30),
             None
         );
         assert_eq!(
-            daily_plan_slot(vn_at(2026, 11, 15, 19, 0), &HashMap::new()),
+            daily_plan_slot(vn_at(2026, 11, 15, 21, 15), &HashMap::new(), 30),
             None
         );
     }
@@ -206,10 +273,10 @@ mod tests {
     fn prune_removes_old_slots() {
         let now = vn_at(2026, 11, 16, 13, 0);
         let mut sent = HashMap::new();
-        sent.insert("2026-11-01:07".to_string(), now - Duration::days(15));
-        sent.insert("2026-11-16:07".to_string(), now - Duration::hours(6));
+        sent.insert("2026-11-01:0700".to_string(), now - Duration::days(15));
+        sent.insert("2026-11-16:0700".to_string(), now - Duration::hours(6));
         prune_daily_view_sent(&mut sent, now);
-        assert!(!sent.contains_key("2026-11-01:07"));
-        assert!(sent.contains_key("2026-11-16:07"));
+        assert!(!sent.contains_key("2026-11-01:0700"));
+        assert!(sent.contains_key("2026-11-16:0700"));
     }
 }

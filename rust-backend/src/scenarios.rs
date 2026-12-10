@@ -1252,6 +1252,8 @@ pub fn anti_chase_blocks_breakout(
         match m15_divergence {
             RsiDivergence::Bullish => "Bullish",
             RsiDivergence::Bearish => "Bearish",
+            RsiDivergence::HiddenBullish => "HiddenBullish",
+            RsiDivergence::HiddenBearish => "HiddenBearish",
             RsiDivergence::None => "None",
         }
     ))
@@ -1295,6 +1297,8 @@ fn apply_anti_chase_filter(scenarios: &mut [Scenario], inputs: &ScenarioInputs<'
             match inputs.m15_divergence {
                 RsiDivergence::Bullish => "Bullish",
                 RsiDivergence::Bearish => "Bearish",
+                RsiDivergence::HiddenBullish => "HiddenBullish",
+                RsiDivergence::HiddenBearish => "HiddenBearish",
                 RsiDivergence::None => "None",
             }
         ));
@@ -2159,11 +2163,13 @@ mod tests {
             value: Some(rsi_h1),
             state: "Oversold".to_string(),
             divergence: RsiDivergence::None,
+            divergence_detail: None,
         });
         context.rsi_h4 = Some(RsiSnapshot {
             value: Some(rsi_h4),
             state: "Oversold".to_string(),
             divergence: RsiDivergence::None,
+            divergence_detail: None,
         });
         context
     }

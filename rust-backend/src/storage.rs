@@ -21,6 +21,14 @@ pub struct PersistentState {
     /// Dedup keys của các briefing trước phiên đã gửi (mới nhất ở cuối).
     #[serde(default)]
     pub sent_session_alerts: Vec<String>,
+    /// Dedup keys cho Telegram News Impact alerts (`event_id:stage:label`).
+    /// Lưu bền vững để restart/deploy không gửi lại cùng một tin.
+    #[serde(default)]
+    pub news_impact_alerts_sent: Vec<String>,
+    /// Daily View signal engine state (armed scenarios, triggered/blocked ids,
+    /// active direction and last evaluated candle).
+    #[serde(default)]
+    pub daily_signal_state: crate::daily_signal::DailySignalState,
     /// Setup đang được theo dõi. Mỗi setup chỉ gửi 1 SETUP WATCHING cho đến khi
     /// trigger hoặc invalid; lưu bền vững để restart/deploy không spam lại.
     #[serde(default)]
@@ -201,9 +209,22 @@ impl PersistentStore {
     /// entry, so two rebuilds of the same candle can produce different keys.
     /// The candle timestamp is the stable identity for "one signal per candle".
     pub fn is_duplicate_candle_timestamp(signals: &[Signal], candle_timestamp: i64) -> bool {
-        signals
-            .iter()
-            .any(|signal| !signal.is_simulated && signal.candle_timestamp == candle_timestamp)
+        signals.iter().any(|signal| {
+            !signal.is_simulated
+                && !signal.dedup_key.starts_with("RSI50SWING_")
+                && signal.candle_timestamp == candle_timestamp
+        })
+    }
+
+    /// True when a simulated swing-shadow record already exists for this candle.
+    /// Swing shadow is journal-only but must not re-run AI/risk gates every
+    /// scanner cycle on the same closed candle.
+    pub fn has_swing_shadow_for_candle(signals: &[Signal], candle_timestamp: i64) -> bool {
+        signals.iter().any(|signal| {
+            signal.is_simulated
+                && signal.dedup_key.starts_with("SWING_")
+                && signal.candle_timestamp == candle_timestamp
+        })
     }
 
     /// Giữ tối đa 40 dedup key briefing gần nhất (mới nhất ở cuối, cắt từ đầu).
@@ -235,10 +256,12 @@ impl PersistentStore {
         (13..=23).contains(&(vietnam_now.hour() as i64))
     }
 
-    /// Live split session: 07:00–20:00 + 22:00–05:00 VN.
+    /// Live split session: 07:00–05:00 VN (off 05:00–07:00).
     ///
-    /// The report bucket uses `07 <= hour < 20 || hour >= 22 || hour < 5`;
-    /// this function mirrors that boundary. Weekends are always closed.
+    /// Includes the London–NY overlap 20:00–00:00; the only daily gap is the
+    /// low-liquidity 05:00–07:00 window. Weekends are always closed.
+    pub const LIVE_SESSION_LABEL: &'static str = "07:00–05:00 VN";
+
     pub fn is_within_split_session(now: DateTime<Utc>, session_filter_enabled: bool) -> bool {
         if !session_filter_enabled {
             return true;
@@ -250,7 +273,7 @@ impl PersistentStore {
         }
 
         let hour = vietnam_now.hour() as i64;
-        (7..20).contains(&hour) || !(5..22).contains(&hour)
+        (7..24).contains(&hour) || hour < 5
     }
 
     /// Hard weekend gate: XAU/USD is closed on Saturday/Sunday (Vietnam time),
@@ -309,6 +332,8 @@ mod tests {
             is_simulated,
             confluence_score: 90,
             outcome_at: None,
+            invalidation_price: None,
+            exit_price: None,
             entry_type: EntryType::Market,
             candle_close_price: 2675.0,
             live_market_price: None,
@@ -466,6 +491,53 @@ mod tests {
     }
 
     #[test]
+    fn rsi50_swing_signal_does_not_block_scanner_candle() {
+        let now = at(2026, 11, 27, 2, 15);
+        let signals = vec![sample_signal(
+            "SIG-RSI50SWING-1",
+            now,
+            false,
+            "RSI50SWING_1764219300000_BUY",
+        )];
+        assert!(!PersistentStore::is_duplicate_candle_timestamp(
+            &signals,
+            now.timestamp_millis()
+        ));
+    }
+
+    #[test]
+    fn swing_shadow_dedup_is_per_candle() {
+        let now = at(2026, 11, 27, 2, 15);
+        let signals = vec![
+            sample_signal("SIG-SWING-1", now, true, "SWING_LEGACY_1"),
+            sample_signal("SIM-OTHER", now, true, "SIM_OTHER"),
+        ];
+
+        assert!(PersistentStore::has_swing_shadow_for_candle(
+            &signals,
+            now.timestamp_millis()
+        ));
+        assert!(!PersistentStore::has_swing_shadow_for_candle(
+            &signals,
+            now.timestamp_millis() + 900_000
+        ));
+        assert!(!PersistentStore::has_swing_shadow_for_candle(
+            &[],
+            now.timestamp_millis()
+        ));
+    }
+
+    #[test]
+    fn live_signal_is_not_a_swing_shadow_record() {
+        let now = at(2026, 11, 27, 2, 15);
+        let signals = vec![sample_signal("SIG-1", now, false, "SWING_LEGACY_1")];
+        assert!(!PersistentStore::has_swing_shadow_for_candle(
+            &signals,
+            now.timestamp_millis()
+        ));
+    }
+
+    #[test]
     fn test_trading_day_uses_vietnam_timezone() {
         // 18:00 UTC ngày 09/11 = 01:00 sáng 10/11 giờ Việt Nam.
         assert_eq!(
@@ -544,16 +616,22 @@ mod tests {
             (5, 30, true),
             // 12:59 UTC = 19:59 VN -> in.
             (12, 59, true),
-            // 13:00 UTC = 20:00 VN -> out.
-            (13, 0, false),
-            // 14:00 UTC = 21:00 VN -> out.
-            (14, 0, false),
+            // 13:00 UTC = 20:00 VN -> in (overlap now included).
+            (13, 0, true),
+            // 14:00 UTC = 21:00 VN -> in.
+            (14, 0, true),
             // 15:00 UTC = 22:00 VN -> in.
             (15, 0, true),
             // 21:30 UTC = 04:30 VN next day -> in.
             (21, 30, true),
             // 22:00 UTC = 05:00 VN next day -> out.
             (22, 0, false),
+            // 22:30 UTC = 05:30 VN next day -> out.
+            (22, 30, false),
+            // 23:30 UTC = 06:30 VN next day -> out.
+            (23, 30, false),
+            // 00:00 UTC next day = 07:00 VN -> in.
+            (0, 0, true),
         ];
 
         for (hour, minute, expected) in cases {
@@ -652,6 +730,9 @@ mod tests {
         state
             .sent_session_alerts
             .push("SESSION_LONDON_2026-11-09".to_string());
+        state
+            .news_impact_alerts_sent
+            .push("FF-1:15m:BEARISH|NEUTRAL".to_string());
 
         store.save(&state).expect("save state");
         let loaded = store.load();
@@ -660,6 +741,10 @@ mod tests {
         assert_eq!(loaded.signals[0].dedup_key, "XAU/USD_M15_1");
         assert_eq!(loaded.config.max_signals_per_day, 1);
         assert_eq!(loaded.sent_session_alerts, state.sent_session_alerts);
+        assert_eq!(
+            loaded.news_impact_alerts_sent,
+            state.news_impact_alerts_sent
+        );
 
         let _ = fs::remove_file(&path);
     }

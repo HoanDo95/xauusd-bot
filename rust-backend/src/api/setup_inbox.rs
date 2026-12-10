@@ -63,8 +63,17 @@ struct InboxSignal {
 }
 
 fn signal_source(signal: &Signal) -> &'static str {
+    if signal.is_simulated && signal.dedup_key.starts_with("SWING_") {
+        return "SWING_SHADOW";
+    }
+    if !signal.is_simulated && signal.dedup_key.starts_with("SWINGLIVE_") {
+        return "SWING_LIVE";
+    }
     if signal.is_simulated {
         return "SIMULATION";
+    }
+    if signal.dedup_key.starts_with("DAILY_") {
+        return "DAILY_VIEW";
     }
     if signal
         .price_action_notes

@@ -342,6 +342,32 @@ impl Variant {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionWindow {
+    Golden,
+    Current,
+    Full,
+}
+
+impl SessionWindow {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "golden" | "legacy" => Some(Self::Golden),
+            "current" | "split" => Some(Self::Current),
+            "full" | "overlap" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Golden => "golden_13_23",
+            Self::Current => "split_07_20_22_05",
+            Self::Full => "full_07_05",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Args {
     symbol: String,
@@ -354,6 +380,7 @@ struct Args {
     early_be: f64,
     cost_usd: f64,
     sr_atr_fraction: f64,
+    session_window: SessionWindow,
     /// Walk-forward analysis is always included in the report; the flag is
     /// accepted so the requested invocation is explicit.
     walk_forward: bool,
@@ -377,6 +404,7 @@ impl Default for Args {
             early_be: 0.0,
             cost_usd: 0.0,
             sr_atr_fraction: 0.0,
+            session_window: SessionWindow::Golden,
             walk_forward: false,
         }
     }
@@ -421,6 +449,8 @@ fn print_usage() {
                                    as cost_usd / risk from every trade R (default: 0)\n\
            --sr-atr-fraction <R>   S/R cluster tolerance = avg M15 range * R, clamp 2.5–8\n\
                                    (default: 0 = fixed 2.5 USD)\n\
+           --session-window <W>    golden (13–23 VN, default), current (07–20 + 22–05),\n\
+                                   full (07–05, includes 20–22 overlap)\n\
            --walk-forward          Explicitly enable walk-forward reporting (always on)\n\
            --help                  Show this help"
     );
@@ -520,6 +550,11 @@ fn parse_args() -> Result<Args> {
                     ));
                 }
                 args.sr_atr_fraction = parsed;
+            }
+            "--session-window" => {
+                let value = require_value(&mut iter, &flag)?;
+                args.session_window = SessionWindow::parse(&value)
+                    .ok_or_else(|| AppError::Message(format!("unknown session window: {value}")))?;
             }
             "--help" | "-h" => {
                 print_usage();
@@ -863,6 +898,28 @@ fn is_in_golden_session(timestamp_ms: i64) -> bool {
     };
     let vietnam = datetime.with_timezone(&vietnam_offset());
     (13..=23).contains(&vietnam.hour())
+}
+
+fn is_in_session_window(timestamp_ms: i64, window: SessionWindow) -> bool {
+    if window == SessionWindow::Golden {
+        return is_in_golden_session(timestamp_ms);
+    }
+    let Some(datetime) = DateTime::<Utc>::from_timestamp_millis(timestamp_ms) else {
+        return false;
+    };
+    let vietnam = datetime.with_timezone(&vietnam_offset());
+    if matches!(
+        vietnam.weekday(),
+        chrono::Weekday::Sat | chrono::Weekday::Sun
+    ) {
+        return false;
+    }
+    let hour = vietnam.hour() as i64;
+    match window {
+        SessionWindow::Golden => is_in_golden_session(timestamp_ms),
+        SessionWindow::Current => (7..20).contains(&hour) || !(5..22).contains(&hour),
+        SessionWindow::Full => (7..24).contains(&hour) || hour < 5,
+    }
 }
 
 fn vietnam_date(timestamp_ms: i64) -> Option<NaiveDate> {
@@ -1857,7 +1914,11 @@ fn backtest_config(sr_atr_fraction: f64) -> BotConfig {
     }
 }
 
-fn generate_signals(candles: &[Candle], config: &BotConfig) -> Vec<RawSignal> {
+fn generate_signals(
+    candles: &[Candle],
+    config: &BotConfig,
+    session_window: SessionWindow,
+) -> Vec<RawSignal> {
     if candles.len() < WINDOW_SIZE {
         return Vec::new();
     }
@@ -1876,7 +1937,7 @@ fn generate_signals(candles: &[Candle], config: &BotConfig) -> Vec<RawSignal> {
         }
 
         let signal_candle = &candles[index];
-        if !is_in_golden_session(signal_candle.timestamp) {
+        if !is_in_session_window(signal_candle.timestamp, session_window) {
             continue;
         }
 
@@ -2237,6 +2298,7 @@ fn rsi_divergence_allows(
     let allowed = match divergence {
         RsiDivergence::Bullish => is_buy,
         RsiDivergence::Bearish => !is_buy,
+        RsiDivergence::HiddenBullish | RsiDivergence::HiddenBearish => false,
         RsiDivergence::None => false,
     };
 
@@ -5197,6 +5259,7 @@ fn write_report(path: &Path, report: &Report) -> Result<()> {
 async fn run() -> Result<()> {
     let args = parse_args()?;
     let (timeframe, step_ms) = timeframe_for_interval(&args.interval)?;
+    println!("Session window: {}", args.session_window.as_str());
 
     let requested_start_ms = args
         .start
@@ -5412,7 +5475,7 @@ async fn run() -> Result<()> {
         RSI_PIVOT_K
     );
 
-    let signals = generate_signals(&candles, &config);
+    let signals = generate_signals(&candles, &config, args.session_window);
     println!(
         "Signals: {} (session + 1/day quota, before variant filters)",
         signals.len()
@@ -5434,7 +5497,7 @@ async fn run() -> Result<()> {
         .iter()
         .any(|variant| variant_plan(*variant).volume.is_some());
     let volume_signals = if needs_volume_universe {
-        let signals = generate_signals(&candles, &volume_config);
+        let signals = generate_signals(&candles, &volume_config, args.session_window);
         println!(
             "Volume-mode signals: {} (analyzer surge disabled; variant volume gate applied after)",
             signals.len()

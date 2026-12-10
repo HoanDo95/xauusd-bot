@@ -2,7 +2,7 @@ use crate::macro_flow::{align_signal_with_macro_flow, MacroFlowSnapshot};
 use crate::market_context::{MarketContext, TimeframeContext};
 use crate::models::{BotConfig, EconomicEvent, ImpactLevel, Signal};
 use crate::rsi::{divergence_label, RsiSnapshot};
-use chrono::{DateTime, Duration, Timelike, Utc};
+use chrono::{DateTime, Duration, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -305,12 +305,16 @@ fn build_review_prompt(
     macro_flow: Option<&MacroFlowSnapshot>,
     events: &[EconomicEvent],
     now: DateTime<Utc>,
+    config: &BotConfig,
 ) -> String {
     let vn_now = now + Duration::hours(7);
-    let session_label = if (13..=23).contains(&vn_now.hour()) {
-        "IN golden session 13:00-23:00 VN"
+    let session_label = if crate::storage::PersistentStore::is_within_split_session(
+        now,
+        config.session_filter_enabled,
+    ) {
+        "IN live session 07:00–05:00 VN"
     } else {
-        "OUTSIDE golden session 13:00-23:00 VN"
+        "OUTSIDE live session 07:00–05:00 VN"
     };
 
     let context_lines = match context {
@@ -845,7 +849,7 @@ pub async fn review_signal(
     )?;
 
     let now = Utc::now();
-    let prompt = build_review_prompt(candidate, context, macro_flow, events, now);
+    let prompt = build_review_prompt(candidate, context, macro_flow, events, now, config);
     let (content, model_used) = post_ai_chat_completion(
         &settings,
         "You are the independent Chief Risk Officer for an XAU/USD signal bot. You can only approve, veto (STANDBY) or contradict a candidate. Return pure valid JSON only, with no markdown wrapping.",
@@ -951,6 +955,8 @@ mod tests {
             is_simulated: false,
             confluence_score: 90,
             outcome_at: None,
+            invalidation_price: None,
+            exit_price: None,
             entry_type: EntryType::Market,
             candle_close_price: 2684.50,
             live_market_price: Some(2684.80),
@@ -1236,11 +1242,18 @@ mod tests {
             actual: None,
         }];
 
-        let prompt = build_review_prompt(&sample_signal(), None, None, &events, now);
+        let prompt = build_review_prompt(
+            &sample_signal(),
+            None,
+            None,
+            &events,
+            now,
+            &BotConfig::default(),
+        );
 
         assert!(prompt.contains("side=BUY"));
         assert!(prompt.contains("Upcoming High-Impact USD events: US Core CPI m/m"));
-        assert!(prompt.contains("IN golden session 13:00-23:00 VN"));
+        assert!(prompt.contains("IN live session 07:00–05:00 VN"));
         assert!(prompt.contains("\"action\":\"BUY\"|"));
         assert!(prompt.contains("VETO-ONLY"));
     }
@@ -1256,7 +1269,7 @@ mod tests {
         candidate.rsi_state = Some("Overbought".to_string());
         candidate.rsi_divergence = Some("Bearish".to_string());
 
-        let prompt = build_review_prompt(&candidate, None, None, &[], now);
+        let prompt = build_review_prompt(&candidate, None, None, &[], now, &BotConfig::default());
 
         assert!(prompt.contains("RSI context (Wilder, closed candles):"));
         assert!(prompt.contains("rsi_m15: value=76.4 state=Overbought divergence=Bearish"));
@@ -1289,9 +1302,17 @@ mod tests {
             value: Some(81.2),
             state: "Overbought".to_string(),
             divergence: RsiDivergence::Bearish,
+            divergence_detail: None,
         });
 
-        let prompt = build_review_prompt(&candidate, Some(&context), None, &[], now);
+        let prompt = build_review_prompt(
+            &candidate,
+            Some(&context),
+            None,
+            &[],
+            now,
+            &BotConfig::default(),
+        );
         assert!(prompt.contains("rsi_m15: value=81.2 state=Overbought divergence=Bearish"));
         assert!(!prompt.contains("rsi_m15: value=40.0"));
     }
@@ -1304,7 +1325,14 @@ mod tests {
             .expect("valid timestamp");
         let snapshot = macro_snapshot();
 
-        let prompt = build_review_prompt(&sample_signal(), None, Some(&snapshot), &[], now);
+        let prompt = build_review_prompt(
+            &sample_signal(),
+            None,
+            Some(&snapshot),
+            &[],
+            now,
+            &BotConfig::default(),
+        );
 
         assert!(prompt.contains("Macro & Flow (read-only):"));
         assert!(prompt.contains("bias=BEARISH score=-4 confidence=95 flow=CONFIRMING"));
@@ -1328,7 +1356,14 @@ mod tests {
             .single()
             .expect("valid timestamp");
 
-        let prompt = build_review_prompt(&sample_signal(), None, None, &[], now);
+        let prompt = build_review_prompt(
+            &sample_signal(),
+            None,
+            None,
+            &[],
+            now,
+            &BotConfig::default(),
+        );
         assert!(prompt.contains("Macro & Flow (read-only):"));
         assert!(prompt.contains("macro_flow: unavailable"));
         assert!(!prompt.contains("bias=BEARISH"));

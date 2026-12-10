@@ -133,6 +133,8 @@ impl EntryType {
 pub enum SignalStatus {
     Active,
     Target1Hit,
+    /// TP1 booked; runner was stopped at BE+1. Final state, no longer active.
+    Target1Closed,
     Target2Hit,
     StopLossHit,
     Cancelled,
@@ -201,6 +203,13 @@ pub struct Signal {
     /// Thời điểm chốt trạng thái TP1/TP2/SL (nếu có)
     #[serde(default)]
     pub outcome_at: Option<DateTime<Utc>>,
+    /// Giá invalidation của plan (Daily View). Khi M15 đóng cửa vượt mức này,
+    /// signal bị huỷ sớm thay vì chờ SL. None = không enforce.
+    #[serde(default)]
+    pub invalidation_price: Option<f64>,
+    /// Giá thoát thực tế khi huỷ sớm (invalidation). Dùng để tính R chính xác.
+    #[serde(default)]
+    pub exit_price: Option<f64>,
     /// Cách vào lệnh: MARKET / LIMIT / BREAKOUT.
     #[serde(default)]
     pub entry_type: EntryType,
@@ -381,7 +390,7 @@ pub struct BotConfig {
     /// Volume ratio cho trigger confirmation. Mặc định 1.2.
     #[serde(default = "default_quantum_volume_confirm_ratio")]
     pub quantum_volume_confirm_ratio: f64,
-    /// Bật split session 07:00–20:00 + 22:00–05:00 GMT+7 (live scanner).
+    /// Bật split session 07:00–05:00 GMT+7 (live scanner; off 05:00–07:00).
     #[serde(default = "default_session_filter_enabled")]
     pub session_filter_enabled: bool,
     /// Nguồn dữ liệu giá đang sử dụng: "BINANCE_PAXG" hoặc "TWELVEDATA"
@@ -564,6 +573,64 @@ pub struct BotConfig {
     /// Mặc định true.
     #[serde(default = "default_true")]
     pub daily_plan_enabled: bool,
+    /// Bật signal view-only khi Daily View scenario trigger (M15 close).
+    /// Mặc định BẬT; đây là nguồn signal live duy nhất trong giai đoạn test.
+    #[serde(default = "default_true")]
+    pub daily_plan_signal_enabled: bool,
+    /// Bật lại luồng scenario tự confirm thành signal cũ (SETUP ENGINE +
+    /// SCANNER SCENARIO). Mặc định TẮT để tránh nhiễu/ngược chiều.
+    #[serde(default)]
+    pub scenario_auto_signal_enabled: bool,
+    /// Bật lại Telegram PRE_ALERT/TRIGGERED/INVALIDATED của setup engine cũ.
+    /// Mặc định TẮT; dashboard/Setup Inbox vẫn ghi event.
+    #[serde(default)]
+    pub scenario_alert_telegram_enabled: bool,
+    /// Bật lại signal live từ scanner pinbar/volume cũ. Mặc định TẮT; scanner
+    /// vẫn chạy/tính candidate để tham khảo nhưng không chèn signal, không gửi Telegram.
+    #[serde(default)]
+    pub legacy_scanner_signal_enabled: bool,
+    /// Bật shadow cho scanner cũ (STRUCTURAL/SWING view). Chỉ lưu simulated
+    /// signal/journal, không gửi Telegram. Mặc định BẬT.
+    #[serde(default = "default_true")]
+    pub legacy_swing_shadow_enabled: bool,
+    /// Deterministic HTF H4/D1 shadow variant (no AI Decision). Mặc định BẬT;
+    /// dùng đúng htf_h4_d1 hoặc htf_h4_d1_rsi_regime_50 thay vì AI shadow.
+    #[serde(default = "default_true")]
+    pub legacy_swing_shadow_deterministic: bool,
+    /// Thêm M15 RSI regime 50 vào deterministic swing shadow
+    /// (BUY: RSI>50 và tăng; SELL: RSI<50 và giảm). Mặc định TẮT.
+    #[serde(default)]
+    pub legacy_swing_shadow_rsi_regime_50: bool,
+    /// Bật GOLD SIGNAL — SWING VIEW live (view-only, scalp Telegram) cho
+    /// deterministic HTF H4/D1 swing. Mặc định TẮT; bật sau khi duyệt.
+    #[serde(default)]
+    pub legacy_swing_live_enabled: bool,
+    /// Bật shadow research cho RSI50 divergence pullback. Chỉ journal/API,
+    /// không tạo signal live, không gửi Telegram. Mặc định BẬT.
+    #[serde(default = "default_true")]
+    pub rsi50_shadow_enabled: bool,
+    /// Variant forward: chỉ dùng H4 divergence, bỏ H1 fallback (H1 âm trong
+    /// backtest 2022–2026). Mặc định BẬT.
+    #[serde(default = "default_true")]
+    pub rsi50_shadow_h4_only: bool,
+    /// Bật stream live view-only RSI50 Swing (H4 divergence + structural swing
+    /// exits). Tách khỏi RSI50 journal shadow. Mặc định BẬT.
+    #[serde(default = "default_true")]
+    pub rsi50_swing_enabled: bool,
+    /// Gửi Telegram scalp cho RSI50 Swing. Mặc định BẬT.
+    #[serde(default = "default_true")]
+    pub rsi50_swing_telegram_enabled: bool,
+    /// Chặn RSI50 Swing nếu Daily View đang active ngược chiều. Mặc định BẬT.
+    #[serde(default = "default_true")]
+    pub rsi50_swing_direction_lock: bool,
+    /// Yêu cầu H4 xác nhận hướng, hoặc H1 không ngược hướng, trước khi cho
+    /// RSI50 Swing vào lệnh. Mặc định BẬT sau sự cố 8 lệnh thua 12/2026.
+    #[serde(default = "default_true")]
+    pub rsi50_swing_require_htf_alignment: bool,
+    /// Bật ICT intraday-swing forward shadow V2-S (SELL-only strict D1/H4,
+    /// journal-only). Mặc định TẮT; bật sau khi duyệt.
+    #[serde(default)]
+    pub ict_shadow_enabled: bool,
     /// Bật brief cuối tuần 07:00 Thứ Bảy/Chủ Nhật: tin tức tuần tới + đánh giá,
     /// không gửi entry/SL/TP. Mặc định true.
     #[serde(default = "default_true")]
@@ -576,6 +643,14 @@ pub struct BotConfig {
     /// `news_ai_daily_cap` sự kiện/ngày UTC. Mặc định BẬT.
     #[serde(default = "default_true")]
     pub news_ai_analyst_enabled: bool,
+    /// Gửi Telegram News Impact alert sau tin đỏ High-USD (advisory).
+    /// Không phải Entry/SL/TP, không ảnh hưởng tín hiệu. Mặc định BẬT.
+    #[serde(default = "default_true")]
+    pub news_impact_alert_enabled: bool,
+    /// Gửi News Impact alert về scalp channel (`telegram_alert_chat_ids`) thay
+    /// vì chat chính. Mặc định BẬT.
+    #[serde(default = "default_true")]
+    pub news_impact_alert_to_scalp: bool,
     /// Số sự kiện tối đa được gọi AI mỗi ngày UTC (0 = tắt AI). Mặc định 6.
     #[serde(default = "default_news_ai_daily_cap")]
     pub news_ai_daily_cap: usize,
@@ -644,7 +719,7 @@ fn default_true() -> bool {
 }
 
 fn default_session_alert_lead_minutes() -> i64 {
-    60
+    30
 }
 
 fn default_ai_signal_review_min_confidence() -> f64 {
@@ -847,9 +922,26 @@ impl Default for BotConfig {
             max_spread_proxy_atr: default_max_spread_proxy_atr(),
             macro_flow_enabled: true,
             daily_plan_enabled: true,
+            daily_plan_signal_enabled: true,
+            scenario_auto_signal_enabled: false,
+            scenario_alert_telegram_enabled: false,
+            legacy_scanner_signal_enabled: false,
+            legacy_swing_shadow_enabled: true,
+            legacy_swing_shadow_deterministic: true,
+            legacy_swing_shadow_rsi_regime_50: false,
+            legacy_swing_live_enabled: false,
+            rsi50_shadow_enabled: true,
+            rsi50_shadow_h4_only: true,
+            rsi50_swing_enabled: true,
+            rsi50_swing_telegram_enabled: true,
+            rsi50_swing_direction_lock: true,
+            rsi50_swing_require_htf_alignment: true,
+            ict_shadow_enabled: false,
             weekend_brief_enabled: true,
             news_reaction_enabled: true,
             news_ai_analyst_enabled: true,
+            news_impact_alert_enabled: true,
+            news_impact_alert_to_scalp: true,
             news_ai_daily_cap: default_news_ai_daily_cap(),
             news_reaction_horizon_minutes: default_news_reaction_horizon_minutes(),
         }
@@ -1320,7 +1412,7 @@ mod tests {
     fn session_alert_defaults_are_backward_compatible() {
         let defaults = BotConfig::default();
         assert!(defaults.session_alerts_enabled);
-        assert_eq!(defaults.session_alert_lead_minutes, 60);
+        assert_eq!(defaults.session_alert_lead_minutes, 30);
 
         let mut value = serde_json::to_value(BotConfig::default()).expect("serialize config");
         let object = value.as_object_mut().expect("config object");
@@ -1329,7 +1421,7 @@ mod tests {
 
         let config: BotConfig = serde_json::from_value(value).expect("deserialize legacy config");
         assert!(config.session_alerts_enabled);
-        assert_eq!(config.session_alert_lead_minutes, 60);
+        assert_eq!(config.session_alert_lead_minutes, 30);
     }
 
     #[test]
@@ -1859,6 +1951,34 @@ mod tests {
     }
 
     #[test]
+    fn daily_view_signal_flags_default_to_the_new_flow() {
+        let defaults = BotConfig::default();
+        assert!(defaults.daily_plan_signal_enabled);
+        assert!(!defaults.scenario_auto_signal_enabled);
+        assert!(!defaults.scenario_alert_telegram_enabled);
+        assert!(!defaults.legacy_scanner_signal_enabled);
+        assert!(defaults.news_impact_alert_to_scalp);
+
+        let mut value = serde_json::to_value(BotConfig::default()).expect("serialize config");
+        let object = value.as_object_mut().expect("config object");
+        for key in [
+            "daily_plan_signal_enabled",
+            "scenario_auto_signal_enabled",
+            "scenario_alert_telegram_enabled",
+            "legacy_scanner_signal_enabled",
+            "news_impact_alert_to_scalp",
+        ] {
+            object.remove(key);
+        }
+        let legacy: BotConfig = serde_json::from_value(value).expect("deserialize legacy config");
+        assert!(legacy.daily_plan_signal_enabled);
+        assert!(!legacy.scenario_auto_signal_enabled);
+        assert!(!legacy.scenario_alert_telegram_enabled);
+        assert!(!legacy.legacy_scanner_signal_enabled);
+        assert!(legacy.news_impact_alert_to_scalp);
+    }
+
+    #[test]
     fn weekend_brief_defaults_true_and_is_backward_compatible() {
         let defaults = BotConfig::default();
         assert!(defaults.weekend_brief_enabled);
@@ -1931,4 +2051,21 @@ pub struct DailyMacroReport {
     pub high_impact_events_today: Vec<String>,
     pub recommended_action: String,
     pub updated_at: DateTime<Utc>,
+    /// Price/levels snapshot at the moment this report was generated. Manual
+    /// refresh and the 07:00 reset each produce their own snapshot.
+    #[serde(default)]
+    pub suggestion: Option<MacroSuggestion>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MacroSuggestion {
+    /// Actual price when the suggestion was generated.
+    pub snapshot_price: Option<f64>,
+    /// Entry zone; BUY at support, SELL at resistance.
+    pub entry_low: Option<f64>,
+    pub entry_high: Option<f64>,
+    pub stop_loss: Option<f64>,
+    pub target: Option<f64>,
+    /// Confirmation rule (M15 MSS + FVG, no chase).
+    pub condition: String,
 }

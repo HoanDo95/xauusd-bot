@@ -200,6 +200,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         spot_price: Arc::new(RwLock::new(initial_spot_price)),
         spot_basis: Arc::new(RwLock::new(initial_spot_basis)),
         sent_session_alerts: Arc::new(RwLock::new(persisted.sent_session_alerts)),
+        news_impact_alerts_sent: Arc::new(RwLock::new(persisted.news_impact_alerts_sent)),
+        daily_signal_state: Arc::new(RwLock::new(persisted.daily_signal_state)),
+        daily_plan_lock: Arc::new(tokio::sync::Mutex::new(())),
         market_context: Arc::new(RwLock::new(initial_market_context)),
         htf_h4_candles: Arc::new(RwLock::new(initial_h4_candles)),
         htf_d1_candles: Arc::new(RwLock::new(initial_d1_candles)),
@@ -243,6 +246,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     gold_signal_bot::session_shadow::spawn_session_shadow_worker(state.clone());
     gold_signal_bot::market_view_worker::spawn_market_view_worker(state.clone());
     gold_signal_bot::news_impact_worker::spawn_news_impact_worker(state.clone());
+    gold_signal_bot::news_refresh_worker::spawn_news_refresh_worker(state.clone());
+    gold_signal_bot::daily_signal::spawn_daily_signal_worker(state.clone());
+    gold_signal_bot::ict_shadow::spawn_ict_shadow_worker(state.clone());
+    gold_signal_bot::rsi50_shadow::spawn_rsi50_shadow_worker(state.clone());
+    gold_signal_bot::rsi50_swing::spawn_rsi50_swing_worker(state.clone());
     gold_signal_bot::telegram_commands::spawn_telegram_command_worker(state.clone());
 
     // 9. CORS + Router

@@ -196,6 +196,8 @@ pub fn signal_from_scenario(
         is_simulated: false,
         confluence_score: scenario.confidence,
         outcome_at: None,
+        invalidation_price: None,
+        exit_price: None,
         entry_type,
         candle_close_price: round2(last_candle.close),
         live_market_price: live_price,

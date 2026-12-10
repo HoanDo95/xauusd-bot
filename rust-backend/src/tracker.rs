@@ -204,6 +204,11 @@ pub fn evaluate_active_signals(
     let mut updates = Vec::new();
 
     for signal in signals.iter_mut() {
+        // RSI50 Swing is managed by its own worker so a runner stop after TP1
+        // books TP1 (+2R) instead of turning into a full -1R stop.
+        if signal.dedup_key.starts_with("RSI50SWING_") {
+            continue;
+        }
         if !matches!(
             signal.status,
             SignalStatus::Active | SignalStatus::Target1Hit
@@ -220,6 +225,10 @@ pub fn evaluate_active_signals(
         let mut status = signal.status;
         let mut changed = false;
         let mut filled = signal.is_entry_filled;
+        let runner_stop = match signal.signal_type {
+            SignalType::Buy => signal.entry_price + 1.0,
+            SignalType::Sell => signal.entry_price - 1.0,
+        };
 
         let mut waited = 0usize;
         for (index, candle) in candles
@@ -312,23 +321,32 @@ pub fn evaluate_active_signals(
 
             match signal.signal_type {
                 SignalType::Buy => {
-                    let hit_sl = candle.low <= signal.stop_loss;
+                    let active_stop = if status == SignalStatus::Target1Hit {
+                        runner_stop
+                    } else {
+                        signal.stop_loss
+                    };
+                    let hit_sl = candle.low <= active_stop;
                     let hit_tp1 = candle.high >= signal.take_profit_1;
                     let hit_tp2 = candle.high >= signal.take_profit_2;
 
                     if hit_sl && hit_tp1 {
                         // Cùng một nến vừa quét SL vừa chạm TP1: thận trọng tính SL.
-                        if status != SignalStatus::Target1Hit {
+                        if status == SignalStatus::Target1Hit {
+                            status = SignalStatus::Target1Closed;
+                        } else if status != SignalStatus::Target1Closed {
                             status = SignalStatus::StopLossHit;
-                            changed = true;
                         }
+                        changed = true;
                         break;
                     }
                     if hit_sl {
-                        if status != SignalStatus::Target1Hit {
+                        if status == SignalStatus::Target1Hit {
+                            status = SignalStatus::Target1Closed;
+                        } else if status != SignalStatus::Target1Closed {
                             status = SignalStatus::StopLossHit;
-                            changed = true;
                         }
+                        changed = true;
                         break;
                     }
                     if hit_tp2 {
@@ -344,22 +362,31 @@ pub fn evaluate_active_signals(
                     }
                 }
                 SignalType::Sell => {
-                    let hit_sl = candle.high >= signal.stop_loss;
+                    let active_stop = if status == SignalStatus::Target1Hit {
+                        runner_stop
+                    } else {
+                        signal.stop_loss
+                    };
+                    let hit_sl = candle.high >= active_stop;
                     let hit_tp1 = candle.low <= signal.take_profit_1;
                     let hit_tp2 = candle.low <= signal.take_profit_2;
 
                     if hit_sl && hit_tp1 {
-                        if status != SignalStatus::Target1Hit {
+                        if status == SignalStatus::Target1Hit {
+                            status = SignalStatus::Target1Closed;
+                        } else if status != SignalStatus::Target1Closed {
                             status = SignalStatus::StopLossHit;
-                            changed = true;
                         }
+                        changed = true;
                         break;
                     }
                     if hit_sl {
-                        if status != SignalStatus::Target1Hit {
+                        if status == SignalStatus::Target1Hit {
+                            status = SignalStatus::Target1Closed;
+                        } else if status != SignalStatus::Target1Closed {
                             status = SignalStatus::StopLossHit;
-                            changed = true;
                         }
+                        changed = true;
                         break;
                     }
                     if hit_tp2 {
@@ -375,6 +402,46 @@ pub fn evaluate_active_signals(
                     }
                 }
             }
+
+            // Daily View invalidation: a closed M15 beyond the plan's
+            // invalidation level exits early instead of waiting for the fixed
+            // zone SL. SL/TP checks above win on the same candle for
+            // conservatism; invalidation only runs while the signal is still
+            // active (or only the runner remains after TP1).
+            if matches!(status, SignalStatus::Active | SignalStatus::Target1Hit) {
+                if let Some(invalidation) = signal.invalidation_price {
+                    let invalidated = match signal.signal_type {
+                        SignalType::Buy => candle.close < invalidation,
+                        SignalType::Sell => candle.close > invalidation,
+                    };
+                    if invalidated {
+                        if status == SignalStatus::Target1Hit {
+                            status = SignalStatus::Target1Closed;
+                            signal.cancel_reason = Some(format!(
+                                "Invalidation: M15 close {:.2} vượt {:.2} — đóng runner sau TP1.",
+                                candle.close, invalidation
+                            ));
+                            signal.management_note = Some(format!(
+                                "TP1 đã chốt 50%; runner đóng tại invalidation {:.2}.",
+                                invalidation
+                            ));
+                        } else {
+                            status = SignalStatus::Cancelled;
+                            signal.exit_price = Some(candle.close);
+                            signal.cancel_reason = Some(format!(
+                                "Invalidation: M15 close {:.2} vượt {:.2} — thoát sớm, không chờ SL cố định.",
+                                candle.close, invalidation
+                            ));
+                            signal.management_note = Some(
+                                "Invalidation exit — bảo toàn vốn khi thesis của plan bị phá."
+                                    .to_string(),
+                            );
+                        }
+                        changed = true;
+                        break;
+                    }
+                }
+            }
         }
 
         if changed {
@@ -382,6 +449,12 @@ pub fn evaluate_active_signals(
                 signal.management_note = Some(format!(
                     "Dời SL về entry {:.2} (break-even) cho phần còn lại; cân nhắc chốt 50% tại TP1. Trail theo cấu trúc M15.",
                     signal.entry_price
+                ));
+            }
+            if status == SignalStatus::Target1Closed && signal.cancel_reason.is_none() {
+                signal.management_note = Some(format!(
+                    "TP1 đã chốt 50%; runner dừng BE+1 tại {:.2}.",
+                    runner_stop
                 ));
             }
             signal.status = status;
@@ -411,7 +484,7 @@ pub fn compute_stats(signals: &[Signal]) -> SignalStats {
         stats.live += 1;
         match signal.status {
             SignalStatus::Active => stats.active += 1,
-            SignalStatus::Target1Hit => {
+            SignalStatus::Target1Hit | SignalStatus::Target1Closed => {
                 stats.tp1_hits += 1;
                 stats.closed += 1;
             }
@@ -449,10 +522,18 @@ pub fn compute_stats(signals: &[Signal]) -> SignalStats {
         }
 
         let r = match signal.status {
-            SignalStatus::Target1Hit => (signal.take_profit_1 - signal.entry_price).abs() / risk,
+            SignalStatus::Target1Hit | SignalStatus::Target1Closed => {
+                (signal.take_profit_1 - signal.entry_price).abs() / risk
+            }
             SignalStatus::Target2Hit => (signal.take_profit_2 - signal.entry_price).abs() / risk,
             SignalStatus::StopLossHit => -1.0,
-            SignalStatus::Cancelled => 0.0,
+            SignalStatus::Cancelled => signal
+                .exit_price
+                .map(|exit| match signal.signal_type {
+                    SignalType::Buy => (exit - signal.entry_price) / risk,
+                    SignalType::Sell => (signal.entry_price - exit) / risk,
+                })
+                .unwrap_or(0.0),
             SignalStatus::Active => continue,
         };
 
@@ -528,6 +609,8 @@ mod tests {
             is_simulated: false,
             confluence_score: 90,
             outcome_at: None,
+            invalidation_price: None,
+            exit_price: None,
             entry_type: EntryType::Market,
             candle_close_price: entry,
             live_market_price: None,
@@ -680,6 +763,25 @@ mod tests {
         assert_eq!(updates.len(), 1);
         assert_eq!(signals[0].status, SignalStatus::Target2Hit);
         assert!(signals[0].outcome_at.is_some());
+    }
+
+    #[test]
+    fn buy_tp1_then_runner_be_stop_closes_as_target1_closed() {
+        let mut signals = vec![signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1)];
+        let candles = vec![
+            candle(2, 100.0, 111.0, 99.0, 110.5),
+            candle(3, 110.5, 111.0, 100.5, 101.0),
+        ];
+
+        evaluate_active_signals(&mut signals, &candles, PendingConfirmation::default());
+
+        assert_eq!(signals[0].status, SignalStatus::Target1Closed);
+        assert!(signals[0].outcome_at.is_some());
+        assert!(signals[0]
+            .management_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("BE+1"));
     }
 
     #[test]
@@ -921,5 +1023,51 @@ mod tests {
         assert_eq!(stats.avg_r, 0.5);
         assert_eq!(stats.net_r, 1.0);
         assert_eq!(stats.profit_factor, 2.0);
+    }
+
+    #[test]
+    fn daily_invalidation_cancels_before_fixed_sl() {
+        let mut signals = vec![signal(SignalType::Buy, 100.0, 80.0, 120.0, 140.0, 1)];
+        signals[0].invalidation_price = Some(95.0);
+
+        // Close 94 breaks invalidation 95, but low 90 is still above SL 80.
+        let candles = vec![candle(2, 100.0, 101.0, 90.0, 94.0)];
+
+        let updates =
+            evaluate_active_signals(&mut signals, &candles, PendingConfirmation::default());
+
+        assert_eq!(signals[0].status, SignalStatus::Cancelled);
+        assert_eq!(signals[0].exit_price, Some(94.0));
+        assert!(signals[0]
+            .cancel_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("Invalidation:")));
+        assert_eq!(updates.len(), 1);
+    }
+
+    #[test]
+    fn daily_invalidation_keeps_signal_active_when_close_stays_valid() {
+        let mut signals = vec![signal(SignalType::Sell, 100.0, 120.0, 80.0, 60.0, 1)];
+        signals[0].invalidation_price = Some(105.0);
+
+        let candles = vec![candle(2, 100.0, 104.0, 99.0, 103.0)];
+
+        evaluate_active_signals(&mut signals, &candles, PendingConfirmation::default());
+
+        assert_eq!(signals[0].status, SignalStatus::Active);
+        assert_eq!(signals[0].exit_price, None);
+    }
+
+    #[test]
+    fn invalidation_exit_contributes_negative_r_to_stats() {
+        let mut signal = signal(SignalType::Buy, 100.0, 80.0, 120.0, 140.0, 1);
+        signal.status = SignalStatus::Cancelled;
+        signal.exit_price = Some(94.0);
+
+        let stats = compute_stats(&[signal]);
+
+        assert_eq!(stats.closed, 1);
+        assert_eq!(stats.net_r, -0.3);
+        assert_eq!(stats.avg_r, -0.3);
     }
 }

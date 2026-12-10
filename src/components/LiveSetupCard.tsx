@@ -2,6 +2,7 @@
 
 import React from 'react';
 import { AiDecision, BotConfig, LiveViewResponse, MacroFlowAlignment } from '../types';
+import { formatDivergenceLabel } from '../lib/divergence';
 
 interface Props {
   config: BotConfig;
@@ -288,7 +289,7 @@ export const LiveSetupCard: React.FC<Props> = ({
                 typeof filters.rsi_value === 'number' ? filters.rsi_value.toFixed(1) : 'n/a'
               }${filters.rsi_state ? ` · ${filters.rsi_state}` : ''}${
                 filters.rsi_divergence && filters.rsi_divergence !== 'None'
-                  ? ` · ${filters.rsi_divergence} div`
+                  ? ` · ${formatDivergenceLabel(filters.rsi_divergence)} div`
                   : ''
               }`}
               reason={filters.rsi_reason}

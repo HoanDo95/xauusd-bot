@@ -19,8 +19,12 @@ pub(super) async fn get_scenarios(State(state): State<AppState>) -> impl IntoRes
 /// (persisted to `data/daily_plan.json`); later calls return the same levels.
 /// No Telegram/signal/quota side effects.
 pub(crate) async fn current_scenarios(state: &AppState) -> ScenarioResponse {
+    // Only one caller may freeze a slot. Concurrent first calls otherwise build
+    // two slightly different plans and race the atomic file write.
+    let _plan_guard = state.daily_plan_lock.lock().await;
+    let config = state.config.read().await.clone();
     let now = Utc::now();
-    let slot = crate::daily_plan::current_slot(now);
+    let slot = crate::daily_plan::current_slot_with_lead(now, config.session_alert_lead_minutes);
     let live_price = *state.live_price.read().await;
     let market_context = state.market_context.read().await.clone();
 
@@ -61,22 +65,43 @@ pub(crate) async fn current_scenarios(state: &AppState) -> ScenarioResponse {
         }
     }
 
-    let config = state.config.read().await.clone();
-    let candles = state.candles.read().await.clone();
+    let latest_candles = state.candles.read().await.clone();
     let macro_flow = state.macro_flow.read().await.clone();
     let active_data_source = state.active_data_source.read().await.clone();
     let active_volume_source = state.active_volume_source.read().await.clone();
-    let now_ms = now.timestamp_millis();
+
+    // Freeze the slot with the candles that were already closed at the slot
+    // time. This removes the scanner race at :00/:15/:30/:45 and keeps a late
+    // restart from anchoring a 14:00 plan to 14:30 prices.
+    let Some(candles) =
+        crate::daily_plan::candles_closed_by_slot(&latest_candles, slot.generated_at)
+    else {
+        let mut response = build_scenarios(
+            &[],
+            &config,
+            None,
+            market_context.as_ref(),
+            macro_flow.as_ref(),
+            &active_data_source,
+            &active_volume_source,
+            slot.generated_at.timestamp_millis(),
+        );
+        response
+            .warnings
+            .push(format!("Chờ nến M15 đóng tại slot {} VN.", slot.label));
+        return response;
+    };
+    let slot_price = candles.last().map(|candle| candle.close);
 
     let mut scenarios = build_scenarios(
         &candles,
         &config,
-        live_price,
+        slot_price,
         market_context.as_ref(),
         macro_flow.as_ref(),
         &active_data_source,
         &active_volume_source,
-        now_ms,
+        slot.generated_at.timestamp_millis(),
     );
 
     if scenarios.status == "ok" {
@@ -85,6 +110,7 @@ pub(crate) async fn current_scenarios(state: &AppState) -> ScenarioResponse {
             slot_key: slot.key.clone(),
             generated_at: slot.generated_at,
             valid_until: slot.valid_until,
+            session_label: slot.session_label.clone(),
             scenarios: scenarios.clone(),
         };
         if let Err(err) = state.daily_plan_store.save(&plan) {
@@ -94,6 +120,35 @@ pub(crate) async fn current_scenarios(state: &AppState) -> ScenarioResponse {
     }
 
     scenarios
+}
+
+/// Read-only latest-data scenario preview for stale carried plans. It never
+/// freezes/saves a plan, sends Telegram, inserts a signal or consumes quota.
+pub(crate) async fn preview_scenarios_from_latest(state: &AppState) -> ScenarioResponse {
+    let config = state.config.read().await.clone();
+    let candles = state.candles.read().await.clone();
+    let context = state.market_context.read().await.clone();
+    let macro_flow = state.macro_flow.read().await.clone();
+    let data_source = state.active_data_source.read().await.clone();
+    let volume_source = state.active_volume_source.read().await.clone();
+    let now = Utc::now();
+    let start = candles.len().saturating_sub(300);
+    let window = &candles[start..];
+    let mut response = build_scenarios(
+        window,
+        &config,
+        window.last().map(|candle| candle.close),
+        context.as_ref(),
+        macro_flow.as_ref(),
+        &data_source,
+        &volume_source,
+        now.timestamp_millis(),
+    );
+    response.generated_at = now.to_rfc3339();
+    response
+        .warnings
+        .push("PREVIEW_LATEST_DATA — không phải Daily View đã gửi.".to_string());
+    response
 }
 
 fn round2(value: f64) -> f64 {

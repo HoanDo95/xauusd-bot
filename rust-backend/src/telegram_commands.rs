@@ -159,20 +159,8 @@ async fn handle_update(
             let result = start_scanner_inner(state).await;
             let config_chat = config.telegram_chat_id.trim().parse::<i64>().ok();
             if !result.market_closed && (!result.telegram_sent || config_chat != Some(admin_chat)) {
-                // start_scanner_inner already mirrors an actionable scenario to
-                // the scalp channel when it sends. Only mirror this fallback
-                // copy when the primary send did not happen.
-                let extra_chat_ids = if result.telegram_sent {
-                    Vec::new()
-                } else {
-                    crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids)
-                };
                 if let Err(err) = notifier
-                    .send_scenario_summary_with_actionable_extra(
-                        &result.live_view,
-                        &result.scenarios,
-                        &extra_chat_ids,
-                    )
+                    .send_scenario_summary(&result.live_view, &result.scenarios)
                     .await
                 {
                     warn!("⚠️ Telegram /start không gửi được scenario view: {}", err);
@@ -216,15 +204,7 @@ async fn handle_update(
             }
             let live_view = current_live_view(state).await;
             let scenarios = current_scenarios(state).await;
-            let extra_chat_ids = crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
-            if let Err(err) = notifier
-                .send_scenario_summary_with_actionable_extra(
-                    &live_view,
-                    &scenarios,
-                    &extra_chat_ids,
-                )
-                .await
-            {
+            if let Err(err) = notifier.send_scenario_summary(&live_view, &scenarios).await {
                 warn!("⚠️ Telegram /view không gửi được scenario view: {}", err);
                 let _ = notifier
                     .send_html_message("⚠️ Không gửi được scenario view.")

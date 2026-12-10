@@ -29,7 +29,7 @@ Telegram delivery, a trader dashboard, and **unlimited signals/day by default**
   (`max_candle_age_secs`, default 120s); `FALLBACK_SEED` data is never analysed or
   tracked; simulated signals never consume the daily quota and are excluded from
   stats and outcome Telegram alerts.
-- **Session pre-alerts**: Telegram briefing 1h before London and New York opens
+- **Session pre-alerts**: Telegram briefing **30 minutes after the Daily View** (so Daily View always comes first); London 08:00 / New York 09:30 local open
   (DST-aware), no weekend alerts, persisted dedup so a restart does not resend.
 - **Daily Plan 07:00**: read-only Telegram summary with macro/news context and
   the PRIMARY/ALTERNATE/WATCHLIST view; never consumes quota or inserts a signal.
@@ -383,6 +383,12 @@ conclusion: keep RSI context/AI-only.** If a drawdown-reduction experiment is
 wanted, `htf_h4_d1_rsi_regime_50` / `_regime_cross_50` can be forward-tested with
 the explicit expectation of lower profit and lower PF.
 
+**2026-11-27 swing + RSI50 re-test:** the current swing baseline still wins on net R,
+OOS and 5/5 window consistency. `rsi_regime_50` improves PF/avg R and cuts drawdown but
+loses ~39% net R and is weaker OOS; the RSI50 divergence-pullback stream overlaps swing
+too little to be a confluence filter. See `docs/SWING_RSI50_COMBINE_2026-11-27.md`. No
+config, signal or Telegram change.
+
 ### Macro & Flow (Phase M1/M2, read-only/advisory)
 
 The dashboard has a **Macro & Flow** card that answers the top-down questions
@@ -530,6 +536,187 @@ Action: WAIT — chờ trigger của PRIMARY.
   `/api/health` exposes `dailyPlanEnabled`. With an empty Telegram token/chat the
   simulator returns `Ok(1001)` and logs that no message was sent.
 
+### Daily View signal (experiment, scalp-only)
+
+The Daily View is the primary live signal source in this phase. A separate
+RSI50 Swing view-only stream was added on 2026-11-27 (see below); it does not
+replace or modify Daily View:
+
+- **3 slots, DST-aware**: 07:00 VN morning + 60 minutes before London open +
+  60 minutes before New York open. Winter **07:00 / 14:00 / 20:30 VN**; summer
+  **07:00 / 13:00 / 19:30 VN**.
+- PRIMARY + ALTERNATE from the frozen plan are armed. WATCHLIST/reference-only
+  scenarios never signal.
+- A closed M15 candle must confirm the trigger. TOUCH scenarios also need the
+  close back in the bias direction.
+- Entry is the Daily View trigger; SL/TP use the same zone view as the Daily
+  View message: **SL 20 giá / TP1 20 giá / TP2 40–50 giá**. Signals are view-only
+  (zero lot/risk). The structural scenario SL/TP remain trigger/invalidation
+  context, not the displayed signal levels.
+- One active direction at a time. Opposite triggers are logged as blocked
+  references, never inserted. If the active signal hits SL/TP, the opposite
+  scenario may trigger later in the same slot only on a fresh M15 close.
+- If the next slot's PRIMARY+ALTERNATE match the previous plan (same ids and
+  direction, trigger within `max(0.25×H4 ATR, 10 points)`), the untriggered plan
+  carries; otherwise it expires.
+- A triggered signal stays active until SL/TP; no early close at session end or
+  on a warning candle.
+- Signals go to the **scalp channel only** with citation:
+  `Daily View 14:00 26/11/2026 (London brief) · PRIMARY · bearish_breakdown` plus
+  slot and trigger-close time. Daily View/Brief and the 07:00 plan stay on the
+  primary chat.
+- Legacy `SETUP ENGINE` + `SCANNER SCENARIO` signal insertion/Telegram are off;
+  the pinbar/volume scanner keeps running as reference only. Flags:
+  `daily_plan_signal_enabled=true`,
+  `scenario_auto_signal_enabled=false`,
+  `scenario_alert_telegram_enabled=false`,
+  `legacy_scanner_signal_enabled=false`.
+
+### RSI50 divergence-pullback shadow (research only)
+
+A separate forward-test journal evaluates:
+
+- **H4 RSI divergence only** in the forward variant (H1 fallback is disabled because H1 was negative in the 2022–2026 backtest).
+- M15 RSI pullback into **45–55**.
+- Rejection at EMA50 H1/H4 or a dynamic support/resistance level.
+- HTF D1/H4 not fully opposite and macro not `COUNTER`.
+- Entry at M15 close, SL beyond the zone/swing, TP1 2R / TP2 3R, max risk 35 points.
+- Expiry: 24 M15 bars to trigger; 48 M15 bars max trade; weekend/stale/news-window gates.
+
+This module is **journal-only**: no Signal, no Telegram, no quota, no Daily View
+change. It writes `data/rsi50_shadow.jsonl` + `data/rsi50_shadow_state.json`.
+Read-only API: `GET /api/rsi50-shadow`. The dashboard Advanced panel shows active
+setup, skip reason, outcomes, win rate, avg R and profit factor. Toggles:
+`rsi50_shadow_enabled` (default true) and `rsi50_shadow_h4_only` (default true). The 2022–2026 backtest is marginal
+(+0.044R avg at 0.05R cost; CI includes zero; negative at 0.10R), so it remains
+**shadow-only**. Do not promote until the forward sample is large enough and
+positive after costs. See `docs/RSI50_SHADOW_BACKTEST_2026-11-26.md`.
+
+**2026-11-27 structural-exit research:** replacing the RSI50 48-bar TP1-only exit with
+legacy swing structural SL/TP does not improve at 48 bars (+12.40R vs +24.13R baseline).
+With structural TP2 and no practical time cap, the journal-only research variant reaches
+169 trades, +76.58R, PF 1.71, DD 12.80R, all years positive; OOS 2025–2026 is +32.63R /
+PF 1.76, but the no-cap choice was post-hoc and live AI/news/risk gates are not replayed.
+The current RSI50 shadow stays unchanged; a separate `RSI50 → Swing Exit` shadow would be
+required. See `docs/RSI50_SWING_LEVELS_2026-11-27.md`.
+
+### RSI50 Swing — live view-only signal (2026-11-27)
+
+A second live stream runs alongside Daily View:
+
+- **Entry:** H4 RSI divergence → M15 RSI 45–55 pullback → EMA50/S-R rejection.
+- **Exit:** legacy swing structural SL (`trigger candle + nearest M15 S/R + 10`), TP1 2R,
+  TP2 nearest opposite S/R or 3R, **no time cap**.
+- **Title:** `⚡ RSI50 SWING SIGNAL — XAU/USD BUY/SELL` (separate from Daily View and GOLD SIGNAL).
+- **Trace:** ID `SIG-RSI50SWING-...`, dedup `RSI50SWING_...`; dashboard badge `RSI50-SWING`.
+- **Parallel safety:** one open RSI50 Swing trade; direction lock blocks it when an active
+  Daily View signal is opposite (`rsi50_swing_direction_lock=true`).
+- **View-only:** no lot/risk/account %, no auto-trade; scalp Telegram only.
+- **Flags:** `rsi50_swing_enabled`, `rsi50_swing_telegram_enabled`,
+  `rsi50_swing_direction_lock` (all default true).
+- **Outcome semantics:** TP1 books +2R; a later runner stop keeps TP1 (does not turn into -1R);
+  TP2 uses the structural target.
+- The existing RSI50 journal shadow stays unchanged (48-bar TP1-only) for comparison.
+- The **Signal Alerts** tab now has a dedicated **RSI50 Swing — Live View** card:
+  enabled/Telegram/direction-lock flags, active signal or waiting state with last skip
+  reason, summary stats and recent signals. The older RSI50 journal shadow remains in
+  Advanced for comparison. `GET /api/rsi50-swing` is read-only.
+
+Backtest basis: `docs/RSI50_SWING_LEVELS_2026-11-27.md`. This is a live pilot; forward
+evidence starts with the first live signal.
+
+### Signal Workflow tab (2026-11-27)
+
+The **Signal Alerts** tab now shows an operations-desk workflow above the signal
+history table:
+
+- Daily View pipeline: plan → arm PRIMARY/ALTERNATE → M15 trigger → gates → signal →
+  scalp Telegram → TP1 → TP2/outcome.
+- RSI50 Swing pipeline: H4 divergence → M15 RSI pullback → EMA/S-R rejection → gates →
+  structural SL/TP → signal + Telegram → TP1 2R → runner TP2/outcome.
+- Legacy/generic signals get a compact setup → signal → Telegram → tracking → outcome flow.
+- **Signal Queue** on the left with **Daily / RSI50 Swing / Swing Shadow / Other** filters.
+- Click a station to inspect its detail; the active station pulses. A **Signal snapshot**
+  shows status, Telegram message, trigger/outcome times and levels.
+- **Workflow History** below the stations; clicking a row in the signal history table has a
+  **Workflow** button that jumps to the matching signal.
+- **Status filters** in the queue: All / Active / TP1 / TP2 / SL-Cancelled.
+- **Keyboard navigation**: focus the station rail and use `←/→` or `↑/↓` to move between
+  stations; Home/End jumps to the first/last station.
+- Exact timestamps for Daily plan/trigger/signal/Telegram/outcome, RSI50
+  arm/pullback/trigger/levels/TP1/TP2/SL, and legacy/generic setup/signal/Telegram/outcome
+  are persisted in `data/workflow_events.jsonl` and served by
+  `GET /api/workflow-events?signal_id=...`. Legacy signals without events fall back to
+  inferred timestamps.
+- **SSE**: `GET /api/stream/signals` pushes a new signal snapshot as soon as the backend
+  signal list changes; the dashboard uses `EventSource` for near-instant node updates.
+  A 60s dashboard interval remains only for market/news data, not signal polling.
+
+### Legacy Gold Signal — Swing shadow (structural)
+
+The legacy strict scanner remains in the codebase but is shadow-only by default:
+
+- `legacy_scanner_signal_enabled=false` — no live signal/Telegram.
+- `legacy_swing_shadow_enabled=true` — writes a **simulated** Signal with structural SL/TP,
+  tagged `SWING_`, and no Telegram.
+- `legacy_swing_shadow_deterministic=true` (2026-11-30) — bypasses AI DECISION and uses the
+  deterministic HTF H4/D1 filters + analyzer levels (`htf_h4_d1` profile).
+- `legacy_swing_shadow_rsi_regime_50=false` — optional M15 RSI regime-50 gate; when true it
+  matches `htf_h4_d1_rsi_regime_50`.
+- `legacy_swing_shadow_deterministic=false` restores the previous AI DECISION shadow.
+- `legacy_swing_live_enabled=true` (2026-11-30) — emits **live view-only** `GOLD SIGNAL — SWING VIEW`
+  to the scalp channel, with ID `SIG-SWINGLIVE-...`; structural levels and no lot/risk. The
+  shadow record still exists for comparison but live takes precedence for the same candidate.
+  Direction lock blocks an opposite active Daily/RSI50 Swing/Swing Live signal.
+- It is intentionally separate from Daily Zone: separate IDs, stats, API and dashboard card.
+- `GET /api/swing-shadow` returns closed/open records, separate stats and `mode`
+  (`HTF_H4_D1`, `HTF_H4_D1_RSI50`, or `AI_DECISION`).
+- The Swing Shadow card shows the active record with **TP1 +2R booked / runner open**,
+  current price and remaining distance to TP2; status updates are pushed via the signal
+  SSE stream and the 60s shadow refresh. TP1 is **not** treated as a full close while
+  the runner is still open.
+- Backtest 2026-11-30 (cost 0.5): `htf_h4_d1` 251 trades, +130.6R, PF 1.85, DD 10.72R,
+  5/5 windows, OOS +42.2R/PF 2.47; `htf_h4_d1_rsi_regime_50` 120 trades, +80.3R,
+  PF 2.18, 4/5 windows. See `docs/SWING_STRICT_VARIANTS_2026-11-30.md`.
+- Only after a positive forward shadow should `legacy_scanner_signal_enabled` be enabled
+  for live scalp alerts, with a `GOLD SIGNAL — SWING VIEW` title and a shared direction lock
+  against Daily Zone.
+
+### News calendar refresh (07:00 / 13:00 / 20:00 VN)
+
+The **News & Webhook → News Cron** tab renders the ForexFactory USD calendar
+directly: next High-Impact event with countdown, upcoming events, and a
+**Đã qua** tab for recent past events. It shows `Cập nhật lúc ...` from the
+backend `updatedAt`, and the **Refresh** button calls
+`POST /api/news/refresh` to sync this week + next week (next week is merged from
+Friday evening when ForexFactory publishes it). If the source has no upcoming
+events, the tab says so instead of looking frozen. Calendar requests use a
+browser User-Agent and retry HTTP 429 up to 3 times; the 07/13/20 VN worker
+keeps the old calendar on source failure.
+
+The ForexFactory calendar refreshes at **07:00, 13:00 and 20:00 Vietnam time**.
+07:00 is the daily scheduler (calendar + macro report + daily plan). 13:00 and
+20:00 use `merge_event_details`, so forecast/previous/actual values already
+collected are not wiped. `/api/news-calendar` also returns `effectiveBias` and
+`ema50`, resolved with the same EMA50 rule as the signal engine when
+`macro_bias=AUTO`, so the dashboard shows BULLISH/BEARISH instead of a permanent
+`AUTO → NEUTRAL` fallback.
+
+### News Impact Telegram alert (High-USD red news)
+
+After a **High-Impact USD** event the bot sends an advisory alert to the scalp
+channel only (the primary chat stays for Daily View/Brief):
+
+- ~+15m: initial VÀNG / USD-DXY reaction with BULLISH/BEARISH/NEUTRAL labels.
+- ~+60m: an update only if the measured direction changed; if the initial send
+  was missed, the +60m final is sent instead.
+- Dedup keys persist in `bot_state.json`; events older than 6 hours are not
+  replayed after a restart.
+- No Entry/SL/TP, no BUY/SELL instruction, no signal/quota/kill-switch effect.
+- Toggle: `news_impact_alert_enabled` (default true) and
+  `news_impact_alert_to_scalp` (default true) in **Sniper Config**;
+  requires `news_reaction_enabled`.
+
 ### Weekend mode (Saturday/Sunday, Vietnam time)
 
 Gold is closed on Saturday/Sunday, so the bot applies a hard weekend gate
@@ -634,10 +821,13 @@ the toggle is on. Simulated signals never count toward the optional quota, and
 ### Session pre-alerts (dashboard config)
 
 When `session_alerts_enabled` is true, the engine sends a Telegram briefing
-`session_alert_lead_minutes` (15–120, default 60) before the 08:00 local open of
-London and New York. Session clocks use `Europe/London` and `America/New_York`, so
-DST is handled automatically. Alerts are skipped on weekends, and the dedup key is
-persisted in `data/bot_state.json` so restarting the API does not resend a briefing.
+**30 minutes after the Daily View slot** (so Daily View always arrives first).
+`session_alert_lead_minutes` (15–120, default 60) remains the Daily View lead;
+the brief uses `lead - 30` minutes and is therefore 30 minutes closer to the open.
+Session clocks use `Europe/London` (08:00 local) and `America/New_York` (09:30
+local, aligned with the Daily Plan), so DST is handled automatically. Alerts are
+skipped on weekends, and the dedup key is persisted in `data/bot_state.json` so
+restarting the API does not resend a briefing.
 
 ## Architecture
 
@@ -745,7 +935,15 @@ TAG=<old-sha> docker compose -f docker-compose.yml -f docker-compose.ghcr.yml up
 | `GET` | `/api/stats` | Win rate, avg R, net R, profit factor (real signals only) |
 | `GET/POST` | `/api/config` | Read/update bot config (secrets redacted; blank keeps current) |
 | `POST` | `/api/calculate-lot` | Lot size calculator; returns snake_case + camelCase fields |
-| `GET` | `/api/news-calendar` | ForexFactory events + kill switch |
+| `GET` | `/api/news-calendar` | ForexFactory events + kill switch + `effectiveBias`/`ema50` |
+| `GET` | `/api/news-impact` | Advisory gold + DXY reaction records and summary |
+| `GET` | `/api/news-impact/preview?limit=5` | Read-only Telegram previews for latest High-USD events |
+| `GET` | `/api/daily-signal/preview` | Read-only Daily View trigger status + hypothetical scalp message |
+| `GET` | `/api/rsi50-shadow` | Read-only RSI50 divergence-pullback shadow journal/summary |
+| `GET` | `/api/rsi50-swing` | Read-only RSI50 Swing live view-only status/journal |
+| `GET` | `/api/swing-shadow` | Legacy strict scanner structural/swing shadow records |
+| `GET` | `/api/workflow-events?signal_id=...` | Exact workflow timestamps for one signal |
+| `GET` | `/api/stream/signals` | SSE stream of the signal snapshot for realtime workflow updates |
 | `POST` | `/api/simulate-setup` | Simulated signal (never consumes live quota) |
 | `POST` | `/api/ai/review-signal` | Manual AI Risk Officer review (no Telegram, no quota) |
 | `POST` | `/api/ai/entry-check` | Manual AI decision + reference entry plan (no Telegram, no signal, no quota) |

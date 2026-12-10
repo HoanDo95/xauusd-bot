@@ -47,6 +47,80 @@ pub(super) struct CloseAllQuery {
     pub purge: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct ArchiveSignalRequest {
+    pub signal_id: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// POST /api/signals/archive — archive one signal out of the live list.
+///
+/// Used to retire stale legacy records without deleting the audit trail. The
+/// signal is appended to `data/archived_signals.jsonl` and removed from
+/// `bot_state.json`; no Telegram, no quota, no effect on other signals.
+pub(super) async fn archive_signal(
+    State(state): State<AppState>,
+    Json(request): Json<ArchiveSignalRequest>,
+) -> impl IntoResponse {
+    let signal_id = request.signal_id.trim();
+    if signal_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"status": "error", "message": "signal_id is required"})),
+        );
+    }
+    let _gate = state.signal_gate.lock().await;
+    let removed = {
+        let mut signals = state.signals.write().await;
+        let Some(index) = signals.iter().position(|signal| signal.id == signal_id) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(
+                    json!({"status": "error", "message": "signal not found", "signal_id": signal_id}),
+                ),
+            );
+        };
+        signals.remove(index)
+    };
+    let archive = json!({
+        "archived_at": Utc::now(),
+        "reason": request.reason.unwrap_or_else(|| "Admin archive".to_string()),
+        "signal": removed,
+    });
+    let path = std::env::var("ARCHIVED_SIGNALS_PATH")
+        .unwrap_or_else(|_| "data/archived_signals.jsonl".to_string());
+    let path = std::path::PathBuf::from(path);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{}", archive);
+    }
+    if let Err(err) = persist_state(&state).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"status": "error", "message": err})),
+        );
+    }
+    let remaining = state.signals.read().await.len();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "signal_id": signal_id,
+            "archived": true,
+            "remaining": remaining,
+            "archivePath": path.display().to_string(),
+        })),
+    )
+}
+
 /// POST /api/signals/close-all — close every Active signal as Cancelled.
 /// With `?purge=true`, remove all signals from the store instead.
 ///
@@ -137,6 +211,8 @@ mod tests {
             is_simulated: simulated,
             confluence_score: 0,
             outcome_at: None,
+            invalidation_price: None,
+            exit_price: None,
             entry_type: EntryType::Market,
             candle_close_price: 2000.0,
             live_market_price: None,

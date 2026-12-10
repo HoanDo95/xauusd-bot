@@ -9,7 +9,7 @@ use crate::market_context::MarketContext;
 use crate::market_strategist::StrategistView;
 use crate::scenarios::{is_reference_only_scenario, Scenario, ScenarioResponse};
 use crate::zone_plan;
-use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Three operating states. WATCHING is a sub-state of MARKET_VIEW.
@@ -88,7 +88,35 @@ pub struct MarketOutlook {
     pub bot_state: BotState,
     pub generated_at: String,
     pub valid_until: String,
-    /// ACTIVE | TRIGGERED | RETEST_WINDOW | INVALIDATED | NO_TRADE
+    /// First M15 close after the nominal slot (data cut actually used).
+    #[serde(default)]
+    pub data_as_of: Option<String>,
+    /// When this slot's Daily View was actually sent to Telegram.
+    #[serde(default)]
+    pub daily_view_sent_at: Option<String>,
+    /// True when the current plan is carried from an older slot and the
+    /// original plan is older than the carry cap.
+    #[serde(default)]
+    pub plan_stale: bool,
+    /// Slot key of the original plan when the current view is carried.
+    #[serde(default)]
+    pub plan_carried_from: Option<String>,
+    /// Original plan time when the current view is carried.
+    #[serde(default)]
+    pub plan_origin_generated_at: Option<String>,
+    /// True when the view levels are a fresh read-only preview, not the frozen
+    /// Daily View plan. Preview levels never create signals.
+    #[serde(default)]
+    pub plan_preview: bool,
+    /// True when the active Daily signal is running on a carried setup older
+    /// than the carry cap. The plan view may still be fresh.
+    #[serde(default)]
+    pub signal_stale: bool,
+    #[serde(default)]
+    pub signal_carried_from: Option<String>,
+    #[serde(default)]
+    pub signal_origin_generated_at: Option<String>,
+    /// ACTIVE | TRIGGERED | RETEST_WINDOW | INVALIDATED | NO_TRADE | STALE_PREVIEW
     #[serde(default)]
     pub plan_status: String,
     /// TREND_BULL | TREND_BEAR | TECHNICAL_PULLBACK | RANGE | REVERSAL_WATCH | MIXED | UNKNOWN
@@ -169,7 +197,8 @@ pub fn build_outlook(input: OutlookInput<'_>) -> MarketOutlook {
     }
     risk_notes.extend(input.news_notes);
     risk_notes.push(format!(
-        "Phiên 13:00–23:00 VN: {}.",
+        "Phiên {}: {}.",
+        crate::storage::PersistentStore::LIVE_SESSION_LABEL,
         if input.session_in { "IN" } else { "OUT" }
     ));
     if let Some(spread) = input.spread_proxy_atr {
@@ -181,6 +210,15 @@ pub fn build_outlook(input: OutlookInput<'_>) -> MarketOutlook {
         bot_state,
         generated_at: input.now.to_rfc3339(),
         valid_until: next_daily_slot(input.now).to_rfc3339(),
+        data_as_of: None,
+        daily_view_sent_at: None,
+        plan_stale: false,
+        plan_carried_from: None,
+        plan_origin_generated_at: None,
+        plan_preview: false,
+        signal_stale: false,
+        signal_carried_from: None,
+        signal_origin_generated_at: None,
         plan_status: input.plan_status,
         structure,
         market_view,
@@ -603,26 +641,9 @@ fn format_level(value: Option<f64>) -> String {
         .unwrap_or_else(|| "n/a".to_string())
 }
 
-/// Next Daily View slot in Vietnam time: 07:00, 13:00 or 19:00, weekdays.
+/// Next Daily View slot in Vietnam time (DST-aware, session-relative).
 fn next_daily_slot(now: DateTime<Utc>) -> DateTime<Utc> {
-    const HOURS: [u32; 3] = [7, 13, 19];
-    let vietnam_now = now + Duration::hours(7);
-    for day_offset in 0..8 {
-        let date = (vietnam_now + Duration::days(day_offset)).date_naive();
-        if matches!(date.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun) {
-            continue;
-        }
-        for hour in HOURS {
-            let Some(local) = date.and_hms_opt(hour, 0, 0) else {
-                continue;
-            };
-            let candidate = Utc.from_utc_datetime(&local) - Duration::hours(7);
-            if candidate > now {
-                return candidate;
-            }
-        }
-    }
-    now + Duration::hours(1)
+    crate::daily_plan::next_slot_with_lead(now, crate::daily_plan::DEFAULT_SESSION_LEAD_MINUTES)
 }
 
 fn round2(value: f64) -> f64 {
@@ -668,6 +689,7 @@ mod tests {
                 value: Some(50.0),
                 state: "Neutral".to_string(),
                 divergence: crate::rsi::RsiDivergence::None,
+                divergence_detail: None,
             }),
             rsi_h1: None,
             rsi_h4: None,
@@ -924,11 +946,11 @@ mod tests {
     fn valid_until_is_the_next_daily_slot() {
         let now = Utc.with_ymd_and_hms(2026, 11, 17, 10, 23, 0).unwrap(); // 17:23 VN
         let next = next_daily_slot(now);
-        assert_eq!(next.hour(), 12); // 19:00 VN = 12:00 UTC
+        assert_eq!(next.hour(), 14); // 21:00 VN = 14:00 UTC
         assert_eq!(next.minute(), 0);
         assert_eq!(next.second(), 0);
 
-        let late = Utc.with_ymd_and_hms(2026, 11, 17, 13, 0, 0).unwrap(); // 20:00 VN
+        let late = Utc.with_ymd_and_hms(2026, 11, 17, 14, 0, 0).unwrap(); // 21:00 VN
         let next = next_daily_slot(late);
         assert_eq!(next.hour(), 0); // next day 07:00 VN = 00:00 UTC
     }

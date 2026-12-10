@@ -117,6 +117,23 @@ pub enum RsiDivergence {
     None,
     Bullish,
     Bearish,
+    HiddenBullish,
+    HiddenBearish,
+}
+
+/// Pivot-level detail behind a detected divergence. Alert-only; the signal
+/// filter keeps using the regular `Bullish`/`Bearish` variants.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DivergenceDetail {
+    pub kind: RsiDivergence,
+    /// "high" for bearish/hidden-bearish, "low" for bullish/hidden-bullish.
+    pub leg: String,
+    pub price_first: f64,
+    pub price_second: f64,
+    pub rsi_first: f64,
+    pub rsi_second: f64,
+    pub pivot_first: usize,
+    pub pivot_second: usize,
 }
 
 /// Point-in-time RSI snapshot used by reporting or a future live gate.
@@ -125,6 +142,10 @@ pub struct RsiSnapshot {
     pub value: Option<f64>,
     pub state: String,
     pub divergence: RsiDivergence,
+    /// Pivot-level detail for the divergence alert; `None` when no divergence
+    /// or when the snapshot came from an older persisted payload.
+    #[serde(default)]
+    pub divergence_detail: Option<DivergenceDetail>,
 }
 
 /// Classify an RSI value against fixed thresholds.
@@ -154,10 +175,24 @@ pub fn detect_divergence(
     lookback: usize,
     pivot_k: usize,
 ) -> RsiDivergence {
+    detect_divergence_detail(candles, rsi, lookback, pivot_k)
+        .map(|detail| detail.kind)
+        .unwrap_or(RsiDivergence::None)
+}
+
+/// Detect regular and hidden RSI/price divergence with the pivot values that
+/// produced it. The latest confirmed pivot wins when a high and a low pattern
+/// coexist; regular wins a same-pivot tie.
+pub fn detect_divergence_detail(
+    candles: &[Candle],
+    rsi: &[Option<f64>],
+    lookback: usize,
+    pivot_k: usize,
+) -> Option<DivergenceDetail> {
     const MIN_PIVOT_SEPARATION: usize = 3;
 
     if lookback == 0 || pivot_k == 0 || candles.len() <= 2 * pivot_k || rsi.len() < candles.len() {
-        return RsiDivergence::None;
+        return None;
     }
 
     let start = candles.len().saturating_sub(lookback);
@@ -181,50 +216,72 @@ pub fn detect_divergence(
         }
     }
 
-    let bearish = if pivot_highs.len() >= 2 {
+    let mut candidates: Vec<DivergenceDetail> = Vec::new();
+
+    if pivot_highs.len() >= 2 {
         let first = pivot_highs[pivot_highs.len() - 2];
         let second = pivot_highs[pivot_highs.len() - 1];
-        match (rsi[first], rsi[second]) {
-            (Some(first_rsi), Some(second_rsi)) => {
-                second - first >= MIN_PIVOT_SEPARATION
-                    && candles[second].high > candles[first].high
-                    && second_rsi < first_rsi
+        if second - first >= MIN_PIVOT_SEPARATION {
+            if let (Some(first_rsi), Some(second_rsi)) = (rsi[first], rsi[second]) {
+                let first_price = candles[first].high;
+                let second_price = candles[second].high;
+                let kind = if second_price > first_price && second_rsi < first_rsi {
+                    Some(RsiDivergence::Bearish)
+                } else if second_price < first_price && second_rsi > first_rsi {
+                    Some(RsiDivergence::HiddenBearish)
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
+                    candidates.push(DivergenceDetail {
+                        kind,
+                        leg: "high".to_string(),
+                        price_first: first_price,
+                        price_second: second_price,
+                        rsi_first: first_rsi,
+                        rsi_second: second_rsi,
+                        pivot_first: first,
+                        pivot_second: second,
+                    });
+                }
             }
-            _ => false,
         }
-    } else {
-        false
-    };
+    }
 
-    let bullish = if pivot_lows.len() >= 2 {
+    if pivot_lows.len() >= 2 {
         let first = pivot_lows[pivot_lows.len() - 2];
         let second = pivot_lows[pivot_lows.len() - 1];
-        match (rsi[first], rsi[second]) {
-            (Some(first_rsi), Some(second_rsi)) => {
-                second - first >= MIN_PIVOT_SEPARATION
-                    && candles[second].low < candles[first].low
-                    && second_rsi > first_rsi
+        if second - first >= MIN_PIVOT_SEPARATION {
+            if let (Some(first_rsi), Some(second_rsi)) = (rsi[first], rsi[second]) {
+                let first_price = candles[first].low;
+                let second_price = candles[second].low;
+                let kind = if second_price < first_price && second_rsi > first_rsi {
+                    Some(RsiDivergence::Bullish)
+                } else if second_price > first_price && second_rsi < first_rsi {
+                    Some(RsiDivergence::HiddenBullish)
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
+                    candidates.push(DivergenceDetail {
+                        kind,
+                        leg: "low".to_string(),
+                        price_first: first_price,
+                        price_second: second_price,
+                        rsi_first: first_rsi,
+                        rsi_second: second_rsi,
+                        pivot_first: first,
+                        pivot_second: second,
+                    });
+                }
             }
-            _ => false,
         }
-    } else {
-        false
-    };
-
-    match (bearish, bullish) {
-        (true, true) => {
-            let bearish_pivot = pivot_highs[pivot_highs.len() - 1];
-            let bullish_pivot = pivot_lows[pivot_lows.len() - 1];
-            if bullish_pivot > bearish_pivot {
-                RsiDivergence::Bullish
-            } else {
-                RsiDivergence::Bearish
-            }
-        }
-        (true, false) => RsiDivergence::Bearish,
-        (false, true) => RsiDivergence::Bullish,
-        (false, false) => RsiDivergence::None,
     }
+
+    candidates.into_iter().max_by_key(|detail| {
+        let regular = matches!(detail.kind, RsiDivergence::Bullish | RsiDivergence::Bearish);
+        (detail.pivot_second, u8::from(regular))
+    })
 }
 
 /// Compute the latest RSI value, its state, and the current divergence.
@@ -241,12 +298,17 @@ pub fn rsi_snapshot(
     let state = value
         .map(|value| rsi_state(value, overbought, oversold))
         .unwrap_or_else(|| "Neutral".to_string());
-    let divergence = detect_divergence(candles, &series, lookback, pivot_k);
+    let divergence_detail = detect_divergence_detail(candles, &series, lookback, pivot_k);
+    let divergence = divergence_detail
+        .as_ref()
+        .map(|detail| detail.kind)
+        .unwrap_or(RsiDivergence::None);
 
     RsiSnapshot {
         value,
         state,
         divergence,
+        divergence_detail,
     }
 }
 
@@ -256,6 +318,28 @@ pub fn divergence_label(divergence: RsiDivergence) -> String {
         RsiDivergence::None => "None",
         RsiDivergence::Bullish => "Bullish",
         RsiDivergence::Bearish => "Bearish",
+        RsiDivergence::HiddenBullish => "HiddenBullish",
+        RsiDivergence::HiddenBearish => "HiddenBearish",
+    }
+    .to_string()
+}
+
+/// Bias label used by alerts (`HiddenBullish` -> `Bullish`).
+pub fn divergence_bias_label(divergence: RsiDivergence) -> String {
+    match divergence {
+        RsiDivergence::None => "None",
+        RsiDivergence::Bullish | RsiDivergence::HiddenBullish => "Bullish",
+        RsiDivergence::Bearish | RsiDivergence::HiddenBearish => "Bearish",
+    }
+    .to_string()
+}
+
+/// Regular vs hidden label used by alert context and UI.
+pub fn divergence_kind_label(divergence: RsiDivergence) -> String {
+    match divergence {
+        RsiDivergence::None => "None",
+        RsiDivergence::Bullish | RsiDivergence::Bearish => "Regular",
+        RsiDivergence::HiddenBullish | RsiDivergence::HiddenBearish => "Hidden",
     }
     .to_string()
 }
@@ -481,6 +565,73 @@ mod tests {
     }
 
     #[test]
+    fn detect_divergence_finds_hidden_bearish_lower_high_higher_rsi_high() {
+        let candles = pivot_candles(&[(5, 115.0), (12, 110.0)], &[]);
+        let mut rsi = vec![Some(50.0); candles.len()];
+        rsi[5] = Some(60.0);
+        rsi[12] = Some(70.0);
+
+        let detail = detect_divergence_detail(&candles, &rsi, 20, 2).expect("hidden bearish");
+        assert_eq!(detail.kind, RsiDivergence::HiddenBearish);
+        assert_eq!(detail.leg, "high");
+        assert_eq!(detail.price_first, 115.0);
+        assert_eq!(detail.price_second, 110.0);
+        assert_eq!(detail.rsi_first, 60.0);
+        assert_eq!(detail.rsi_second, 70.0);
+        assert_eq!(
+            detect_divergence(&candles, &rsi, 20, 2),
+            RsiDivergence::HiddenBearish
+        );
+    }
+
+    #[test]
+    fn detect_divergence_finds_hidden_bullish_higher_low_lower_rsi_low() {
+        let candles = pivot_candles(&[], &[(5, 75.0), (12, 80.0)]);
+        let mut rsi = vec![Some(50.0); candles.len()];
+        rsi[5] = Some(30.0);
+        rsi[12] = Some(25.0);
+
+        assert_eq!(
+            detect_divergence(&candles, &rsi, 20, 2),
+            RsiDivergence::HiddenBullish
+        );
+    }
+
+    #[test]
+    fn detect_divergence_prefers_latest_confirmed_pivot() {
+        // Regular bearish at high pivots 5/12; hidden bullish at low pivots 8/15.
+        let candles = pivot_candles(&[(5, 110.0), (12, 115.0)], &[(8, 75.0), (15, 80.0)]);
+        let mut rsi = vec![Some(50.0); candles.len()];
+        rsi[5] = Some(70.0);
+        rsi[12] = Some(60.0);
+        rsi[8] = Some(30.0);
+        rsi[15] = Some(25.0);
+
+        assert_eq!(
+            detect_divergence(&candles, &rsi, 20, 2),
+            RsiDivergence::HiddenBullish
+        );
+    }
+
+    #[test]
+    fn divergence_labels_cover_regular_and_hidden() {
+        assert_eq!(divergence_label(RsiDivergence::Bullish), "Bullish");
+        assert_eq!(
+            divergence_label(RsiDivergence::HiddenBearish),
+            "HiddenBearish"
+        );
+        assert_eq!(
+            divergence_bias_label(RsiDivergence::HiddenBullish),
+            "Bullish"
+        );
+        assert_eq!(
+            divergence_kind_label(RsiDivergence::HiddenBearish),
+            "Hidden"
+        );
+        assert_eq!(divergence_kind_label(RsiDivergence::Bearish), "Regular");
+    }
+
+    #[test]
     fn detect_divergence_requires_price_and_rsi_disagreement() {
         // Price higher high and RSI higher high: no bearish divergence.
         let candles = pivot_candles(&[(5, 110.0), (12, 115.0)], &[]);
@@ -532,6 +683,7 @@ mod tests {
             value,
             state: state.to_string(),
             divergence,
+            divergence_detail: None,
         }
     }
 
@@ -595,6 +747,18 @@ mod tests {
         assert!(!rsi_allows_signal("BUY", &bearish, &config).0);
         assert!(!rsi_allows_signal("SELL", &bullish, &config).0);
         assert!(!rsi_allows_signal("BUY", &none, &config).0);
+    }
+
+    #[test]
+    fn hidden_divergence_never_satisfies_signal_filter() {
+        let config = rsi_config("DIVERGENCE");
+        let hidden_bullish = snapshot(Some(50.0), "Neutral", RsiDivergence::HiddenBullish);
+        let hidden_bearish = snapshot(Some(50.0), "Neutral", RsiDivergence::HiddenBearish);
+
+        assert!(!rsi_allows_signal("BUY", &hidden_bullish, &config).0);
+        assert!(!rsi_allows_signal("SELL", &hidden_bearish, &config).0);
+        assert!(!rsi_allows_signal("SELL", &hidden_bullish, &config).0);
+        assert!(!rsi_allows_signal("BUY", &hidden_bearish, &config).0);
     }
 
     #[test]

@@ -6,7 +6,11 @@
 //! and are kept in memory (not persisted to disk).
 
 use crate::api::AppState;
-use crate::rsi::{divergence_label, rsi_snapshot, RsiDivergence};
+use crate::models::Timeframe;
+use crate::rsi::{
+    divergence_bias_label, divergence_kind_label, divergence_label, rsi_snapshot, DivergenceDetail,
+    RsiDivergence,
+};
 use crate::storage::PersistentStore;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -25,21 +29,77 @@ pub struct DivergenceAlert {
     pub symbol: String,
     /// "M15" | "H1" | "H4"
     pub timeframe: String,
-    /// "Bullish" | "Bearish"
+    /// Regular bias: "Bullish" | "Bearish" (kept for color and compatibility).
     pub direction: String,
+    /// "Regular" | "Hidden"
+    #[serde(default)]
+    pub kind: String,
+    /// "Bullish" | "Bearish" | "HiddenBullish" | "HiddenBearish"
+    #[serde(default)]
+    pub variant: String,
     pub price: f64,
     pub rsi: f64,
     pub candle_timestamp: i64,
     pub detected_at: DateTime<Utc>,
-    /// Short Vietnamese explanation.
+    /// Short Vietnamese explanation (kept for older clients).
     pub note: String,
+    /// Plain-language meaning of this divergence type.
+    #[serde(default)]
+    pub meaning: String,
+    /// D1/H4/H1 bias + same/opposite timeframe context.
+    #[serde(default)]
+    pub mtf_context: String,
+    /// "Canh BUY" / "Canh SELL" / "Chờ xác nhận" etc.
+    #[serde(default)]
+    pub action_bias: String,
+    /// What still needs to happen; never an entry instruction.
+    #[serde(default)]
+    pub confirmation: String,
+    #[serde(default)]
+    pub price_first: Option<f64>,
+    #[serde(default)]
+    pub price_second: Option<f64>,
+    #[serde(default)]
+    pub rsi_first: Option<f64>,
+    #[serde(default)]
+    pub rsi_second: Option<f64>,
+    /// "high" | "low" — which pivot leg produced the divergence.
+    #[serde(default)]
+    pub leg: String,
+}
+
+/// Bias context for the alert. `other` carries the directions already detected
+/// on the other timeframes in the same evaluation.
+#[derive(Debug, Clone)]
+pub struct MtfContext {
+    pub d1_bias: String,
+    pub h4_bias: String,
+    pub h1_bias: String,
+    pub other: Vec<(String, RsiDivergence)>,
+}
+
+impl Default for MtfContext {
+    fn default() -> Self {
+        Self {
+            d1_bias: "UNKNOWN".to_string(),
+            h4_bias: "UNKNOWN".to_string(),
+            h1_bias: "UNKNOWN".to_string(),
+            other: Vec::new(),
+        }
+    }
 }
 
 /// Short Vietnamese explanation for a divergence direction.
 pub fn divergence_note(direction: &str) -> &'static str {
     match direction.trim().to_uppercase().as_str() {
-        "BEARISH" => "Giá tạo đỉnh cao hơn nhưng RSI tạo đỉnh thấp hơn.",
-        "BULLISH" => "Giá tạo đáy thấp hơn nhưng RSI tạo đáy cao hơn.",
+        "BEARISH" => "Giá tạo đỉnh cao hơn nhưng RSI tạo đỉnh thấp hơn — cảnh báo đảo chiều giảm.",
+        "BULLISH" => "Giá tạo đáy thấp hơn nhưng RSI tạo đáy cao hơn — cảnh báo đảo chiều tăng.",
+        "HIDDENBEARISH" | "HIDDEN_BEARISH" => {
+            "Giá tạo đỉnh thấp hơn nhưng RSI tạo đỉnh cao hơn — cảnh báo tiếp diễn giảm."
+        }
+        "HIDDENBULLISH" | "HIDDEN_BULLISH" => {
+            "Giá tạo đáy cao hơn nhưng RSI tạo đáy thấp hơn — cảnh báo tiếp diễn tăng."
+        }
         _ => "Phân kỳ RSI so với giá — chỉ là cảnh báo động lượng.",
     }
 }
@@ -65,15 +125,99 @@ pub fn should_alert(
     }
 }
 
-/// Build an alert from a detected divergence. Returns `None` for no divergence
-/// or invalid price/RSI values so malformed snapshots never reach Telegram.
-pub fn build_alert(
+fn build_mtf_context(
+    timeframe: &str,
+    direction: RsiDivergence,
+    mtf: &MtfContext,
+) -> (String, String) {
+    let bias = divergence_bias_label(direction);
+    let hidden = matches!(
+        direction,
+        RsiDivergence::HiddenBullish | RsiDivergence::HiddenBearish
+    );
+    let d1 = mtf.d1_bias.to_uppercase();
+    let h4 = mtf.h4_bias.to_uppercase();
+    let h1 = mtf.h1_bias.to_uppercase();
+    let role = match timeframe {
+        "H4" => "H4 định hướng",
+        "H1" => "H1 cầu nối",
+        "M15" => "M15 kích hoạt",
+        _ => "khung phụ",
+    };
+
+    let same: Vec<String> = mtf
+        .other
+        .iter()
+        .filter(|(tf, other)| {
+            tf != timeframe
+                && *other != RsiDivergence::None
+                && divergence_bias_label(*other) == bias
+        })
+        .map(|(tf, other)| format!("{tf} {} (cùng hướng)", divergence_bias_label(*other)))
+        .collect();
+    let opposite: Vec<String> = mtf
+        .other
+        .iter()
+        .filter(|(tf, other)| {
+            tf != timeframe
+                && *other != RsiDivergence::None
+                && divergence_bias_label(*other) != bias
+        })
+        .map(|(tf, other)| format!("{tf} {} (xung đột)", divergence_bias_label(*other)))
+        .collect();
+
+    let divergence_line = if same.is_empty() && opposite.is_empty() {
+        "không có".to_string()
+    } else {
+        same.into_iter()
+            .chain(opposite)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    let context = format!(
+        "Vai trò: {role} · Bias: D1 {d1} · H4 {h4} · H1 {h1}\nDivergence cùng lúc: {divergence_line}"
+    );
+
+    let action = match (hidden, bias.as_str()) {
+        (false, "Bearish") if h4 == "BEARISH" => "Canh SELL thuận H4; chờ M15 CHoCH.",
+        (false, "Bearish") if h4 == "BULLISH" => {
+            "Canh SELL đảo chiều; cần xác nhận mạnh vì ngược H4."
+        }
+        (false, "Bearish") => "H4 chưa xác nhận giảm — chờ H4 trend; chưa phải SELL.",
+        (false, "Bullish") if h4 == "BULLISH" => "Canh BUY thuận H4; chờ M15 CHoCH.",
+        (false, "Bullish") if h4 == "BEARISH" => {
+            "Canh BUY đảo chiều; cần xác nhận mạnh vì ngược H4."
+        }
+        (false, "Bullish") => "H4 chưa xác nhận tăng — chờ H4 trend; chưa phải BUY.",
+        (true, "Bearish") if h4 == "BEARISH" => {
+            "Canh SELL thuận trend giảm; hidden bearish tiếp diễn."
+        }
+        (true, "Bullish") if h4 == "BULLISH" => {
+            "Canh BUY thuận trend tăng; hidden bullish tiếp diễn."
+        }
+        (true, "Bearish") if h4 == "BULLISH" => {
+            "Chờ xác nhận — hidden bearish ngược H4 tăng, chỉ là cảnh báo điều chỉnh."
+        }
+        (true, "Bearish") => "Chờ H4 trend xác nhận — hidden bearish cần trend giảm.",
+        (true, "Bullish") if h4 == "BEARISH" => {
+            "Chờ xác nhận — hidden bullish ngược H4 giảm, chỉ là cảnh báo hồi."
+        }
+        (true, "Bullish") => "Chờ H4 trend xác nhận — hidden bullish cần trend tăng.",
+        _ => "Chờ H4 trend xác nhận.",
+    };
+    (context, action.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_alert_inner(
     symbol: &str,
     timeframe: &str,
     direction: RsiDivergence,
+    detail: Option<&DivergenceDetail>,
     price: f64,
     rsi: f64,
     candle_timestamp: i64,
+    mtf: &MtfContext,
     now: DateTime<Utc>,
 ) -> Option<DivergenceAlert> {
     if direction == RsiDivergence::None {
@@ -86,12 +230,16 @@ pub fn build_alert(
         return None;
     }
 
-    let direction = divergence_label(direction);
+    let variant = divergence_label(direction);
+    let kind = divergence_kind_label(direction);
+    let bias = divergence_bias_label(direction);
     let timeframe = timeframe.trim().to_uppercase();
+    let meaning = divergence_note(&variant).to_string();
+    let (mtf_context, action_bias) = build_mtf_context(&timeframe, direction, mtf);
     let id = format!(
         "DIV-{}-{}-{}-{}",
         timeframe,
-        direction,
+        variant,
         candle_timestamp,
         now.timestamp_millis()
     );
@@ -100,13 +248,87 @@ pub fn build_alert(
         id,
         symbol: symbol.to_string(),
         timeframe,
-        direction: direction.clone(),
+        direction: bias,
+        kind,
+        variant,
         price,
         rsi,
         candle_timestamp,
         detected_at: now,
-        note: divergence_note(&direction).to_string(),
+        note: meaning.clone(),
+        meaning,
+        mtf_context,
+        action_bias,
+        confirmation: "Chờ M15 CHoCH + FVG/EMA retest.".to_string(),
+        price_first: detail.map(|detail| detail.price_first),
+        price_second: detail.map(|detail| detail.price_second),
+        rsi_first: detail.map(|detail| detail.rsi_first),
+        rsi_second: detail.map(|detail| detail.rsi_second),
+        leg: detail.map(|detail| detail.leg.clone()).unwrap_or_default(),
     })
+}
+
+/// Build an alert from a detected divergence without pivot detail.
+pub fn build_alert(
+    symbol: &str,
+    timeframe: &str,
+    direction: RsiDivergence,
+    price: f64,
+    rsi: f64,
+    candle_timestamp: i64,
+    now: DateTime<Utc>,
+) -> Option<DivergenceAlert> {
+    build_alert_inner(
+        symbol,
+        timeframe,
+        direction,
+        None,
+        price,
+        rsi,
+        candle_timestamp,
+        &MtfContext::default(),
+        now,
+    )
+}
+
+/// Build an alert from the pivot-level detector output plus MTF context.
+#[allow(clippy::too_many_arguments)]
+pub fn build_alert_from_detail(
+    symbol: &str,
+    timeframe: &str,
+    detail: &DivergenceDetail,
+    price: f64,
+    rsi: f64,
+    candle_timestamp: i64,
+    mtf: &MtfContext,
+    now: DateTime<Utc>,
+) -> Option<DivergenceAlert> {
+    build_alert_inner(
+        symbol,
+        timeframe,
+        detail.kind,
+        Some(detail),
+        price,
+        rsi,
+        candle_timestamp,
+        mtf,
+        now,
+    )
+}
+
+/// HTF context is refreshed every 15 minutes; allow one extra refresh window
+/// on top of the bar duration before treating it as stale.
+fn context_candle_is_fresh(
+    candle_timestamp: i64,
+    timeframe: Timeframe,
+    now: DateTime<Utc>,
+) -> bool {
+    if candle_timestamp <= 0 {
+        return false;
+    }
+    let close_at = candle_timestamp + timeframe.duration_millis();
+    let age_ms = now.timestamp_millis() - close_at;
+    age_ms >= 0 && age_ms <= timeframe.duration_millis() + 15 * 60 * 1000
 }
 
 /// Spawn the standalone divergence alert worker (60-second cadence).
@@ -127,7 +349,8 @@ pub fn spawn_divergence_worker(state: AppState) {
             if !config.divergence_alert_enabled {
                 continue;
             }
-            if PersistentStore::is_market_closed_weekend(Utc::now()) {
+            let now = Utc::now();
+            if PersistentStore::is_market_closed_weekend(now) {
                 continue;
             }
 
@@ -139,21 +362,28 @@ pub fn spawn_divergence_worker(state: AppState) {
                 continue;
             }
 
-            // (timeframe, direction, price, rsi, candle_timestamp)
-            let mut candidates: Vec<(String, RsiDivergence, f64, f64, i64)> = Vec::new();
+            // (timeframe, divergence detail, price, rsi, candle_timestamp)
+            let mut candidates: Vec<(String, DivergenceDetail, f64, f64, i64)> = Vec::new();
 
             {
                 let candles = state.candles.read().await;
                 if let Some(last) = candles.last() {
-                    let snapshot = rsi_snapshot(&candles, 14, 70.0, 30.0, 40, 2);
-                    if let Some(value) = snapshot.value {
-                        candidates.push((
-                            "M15".to_string(),
-                            snapshot.divergence,
-                            last.close,
-                            value,
-                            last.timestamp,
-                        ));
+                    let close_at = last.timestamp + last.timeframe.duration_millis();
+                    let age_ms = now.timestamp_millis() - close_at;
+                    let fresh = crate::daily_plan::candles_include_last_closed_m15(&candles, now)
+                        && age_ms >= 0
+                        && age_ms <= config.max_candle_age_secs.max(1) * 1000;
+                    if fresh {
+                        let snapshot = rsi_snapshot(&candles, 14, 70.0, 30.0, 40, 2);
+                        if let Some(detail) = snapshot.divergence_detail {
+                            candidates.push((
+                                "M15".to_string(),
+                                detail,
+                                last.close,
+                                snapshot.value.unwrap_or(0.0),
+                                last.timestamp,
+                            ));
+                        }
                     }
                 }
             }
@@ -162,23 +392,35 @@ pub fn spawn_divergence_worker(state: AppState) {
                 let context = state.market_context.read().await;
                 if let Some(context) = context.as_ref() {
                     if let Some(snapshot) = context.rsi_h1.as_ref() {
-                        if let Some(value) = snapshot.value {
+                        if let Some(detail) = snapshot.divergence_detail.as_ref().filter(|_| {
+                            context_candle_is_fresh(
+                                context.h1.last_candle_timestamp,
+                                Timeframe::H1,
+                                now,
+                            )
+                        }) {
                             candidates.push((
                                 "H1".to_string(),
-                                snapshot.divergence,
+                                detail.clone(),
                                 context.h1.close,
-                                value,
+                                snapshot.value.unwrap_or(0.0),
                                 context.h1.last_candle_timestamp,
                             ));
                         }
                     }
                     if let Some(snapshot) = context.rsi_h4.as_ref() {
-                        if let Some(value) = snapshot.value {
+                        if let Some(detail) = snapshot.divergence_detail.as_ref().filter(|_| {
+                            context_candle_is_fresh(
+                                context.h4.last_candle_timestamp,
+                                Timeframe::H4,
+                                now,
+                            )
+                        }) {
                             candidates.push((
                                 "H4".to_string(),
-                                snapshot.divergence,
+                                detail.clone(),
                                 context.h4.close,
-                                value,
+                                snapshot.value.unwrap_or(0.0),
                                 context.h4.last_candle_timestamp,
                             ));
                         }
@@ -186,9 +428,38 @@ pub fn spawn_divergence_worker(state: AppState) {
                 }
             }
 
-            let now = Utc::now();
-            for (timeframe, direction, price, rsi, candle_timestamp) in candidates {
-                if direction == RsiDivergence::None {
+            let (d1_bias, h4_bias, h1_bias) = {
+                let context = state.market_context.read().await;
+                context
+                    .as_ref()
+                    .map(|context| {
+                        (
+                            context.d1.bias.clone(),
+                            context.h4.bias.clone(),
+                            context.h1.bias.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            "UNKNOWN".to_string(),
+                            "UNKNOWN".to_string(),
+                            "UNKNOWN".to_string(),
+                        )
+                    })
+            };
+            let directions: Vec<(String, RsiDivergence)> = candidates
+                .iter()
+                .map(|(timeframe, detail, _, _, _)| (timeframe.clone(), detail.kind))
+                .collect();
+            let mtf = MtfContext {
+                d1_bias,
+                h4_bias,
+                h1_bias,
+                other: directions,
+            };
+
+            for (timeframe, detail, price, rsi, candle_timestamp) in candidates {
+                if detail.kind == RsiDivergence::None {
                     continue;
                 }
 
@@ -198,7 +469,7 @@ pub fn spawn_divergence_worker(state: AppState) {
                     "H4" => config.divergence_alert_h4,
                     _ => false,
                 };
-                let key = format!("{}:{}", timeframe, divergence_label(direction));
+                let key = format!("{}:{}", timeframe, divergence_label(detail.kind));
                 let last_sent = state.divergence_last_sent.read().await.get(&key).copied();
 
                 if !should_alert(
@@ -211,13 +482,14 @@ pub fn spawn_divergence_worker(state: AppState) {
                     continue;
                 }
 
-                let Some(alert) = build_alert(
+                let Some(alert) = build_alert_from_detail(
                     &config.symbol,
                     &timeframe,
-                    direction,
+                    &detail,
                     price,
                     rsi,
                     candle_timestamp,
+                    &mtf,
                     now,
                 ) else {
                     continue;
@@ -228,7 +500,7 @@ pub fn spawn_divergence_worker(state: AppState) {
                     Ok(msg_id) => {
                         info!(
                             "🔔 [Divergence] {} {} · RSI {:.1} · giá {:.2} · msg_id={}",
-                            alert.timeframe, alert.direction, alert.rsi, alert.price, msg_id
+                            alert.timeframe, alert.variant, alert.rsi, alert.price, msg_id
                         );
                         state
                             .divergence_last_sent
@@ -242,7 +514,7 @@ pub fn spawn_divergence_worker(state: AppState) {
                     Err(err) => {
                         warn!(
                             "⚠️ [Divergence] Không gửi được cảnh báo {} {}: {}",
-                            alert.timeframe, alert.direction, err
+                            alert.timeframe, alert.variant, err
                         );
                     }
                 }
@@ -263,14 +535,22 @@ mod tests {
     }
 
     #[test]
-    fn divergence_note_matches_both_directions() {
+    fn divergence_note_matches_regular_and_hidden_directions() {
         assert_eq!(
             divergence_note("Bearish"),
-            "Giá tạo đỉnh cao hơn nhưng RSI tạo đỉnh thấp hơn."
+            "Giá tạo đỉnh cao hơn nhưng RSI tạo đỉnh thấp hơn — cảnh báo đảo chiều giảm."
         );
         assert_eq!(
             divergence_note("bullish"),
-            "Giá tạo đáy thấp hơn nhưng RSI tạo đáy cao hơn."
+            "Giá tạo đáy thấp hơn nhưng RSI tạo đáy cao hơn — cảnh báo đảo chiều tăng."
+        );
+        assert_eq!(
+            divergence_note("HiddenBearish"),
+            "Giá tạo đỉnh thấp hơn nhưng RSI tạo đỉnh cao hơn — cảnh báo tiếp diễn giảm."
+        );
+        assert_eq!(
+            divergence_note("hiddenbullish"),
+            "Giá tạo đáy cao hơn nhưng RSI tạo đáy thấp hơn — cảnh báo tiếp diễn tăng."
         );
         assert!(divergence_note("unknown").contains("cảnh báo động lượng"));
     }
@@ -389,14 +669,18 @@ mod tests {
         assert_eq!(alert.symbol, "XAU/USD");
         assert_eq!(alert.timeframe, "H4");
         assert_eq!(alert.direction, "Bearish");
+        assert_eq!(alert.kind, "Regular");
+        assert_eq!(alert.variant, "Bearish");
         assert_eq!(alert.price, 2412.34);
         assert_eq!(alert.rsi, 68.2);
         assert_eq!(alert.candle_timestamp, 1_700_000_000_000);
         assert_eq!(alert.detected_at, now);
         assert_eq!(
             alert.note,
-            "Giá tạo đỉnh cao hơn nhưng RSI tạo đỉnh thấp hơn."
+            "Giá tạo đỉnh cao hơn nhưng RSI tạo đỉnh thấp hơn — cảnh báo đảo chiều giảm."
         );
+        assert_eq!(alert.meaning, alert.note);
+        assert!(alert.action_bias.contains("chưa phải SELL"));
     }
 
     #[test]
@@ -413,9 +697,123 @@ mod tests {
         .expect("valid bullish alert");
 
         assert_eq!(alert.direction, "Bullish");
+        assert_eq!(alert.kind, "Regular");
+        assert_eq!(alert.variant, "Bullish");
         assert_eq!(
             alert.note,
-            "Giá tạo đáy thấp hơn nhưng RSI tạo đáy cao hơn."
+            "Giá tạo đáy thấp hơn nhưng RSI tạo đáy cao hơn — cảnh báo đảo chiều tăng."
         );
+    }
+
+    #[test]
+    fn build_alert_from_detail_carries_mtf_context_and_hidden_label() {
+        let now = fixed_now();
+        let detail = DivergenceDetail {
+            kind: RsiDivergence::HiddenBearish,
+            leg: "high".to_string(),
+            price_first: 3760.0,
+            price_second: 3750.0,
+            rsi_first: 52.0,
+            rsi_second: 61.0,
+            pivot_first: 8,
+            pivot_second: 20,
+        };
+        let mtf = MtfContext {
+            d1_bias: "BEARISH".to_string(),
+            h4_bias: "BEARISH".to_string(),
+            h1_bias: "BEARISH".to_string(),
+            other: vec![
+                ("H4".to_string(), RsiDivergence::HiddenBearish),
+                ("M15".to_string(), RsiDivergence::Bearish),
+            ],
+        };
+
+        let alert = build_alert_from_detail("XAU/USD", "H1", &detail, 3755.0, 58.0, 123, &mtf, now)
+            .expect("hidden bearish alert");
+
+        assert_eq!(alert.kind, "Hidden");
+        assert_eq!(alert.variant, "HiddenBearish");
+        assert_eq!(alert.direction, "Bearish");
+        assert!(alert.mtf_context.contains("H4 BEARISH"));
+        assert!(alert.mtf_context.contains("H4 Bearish (cùng hướng)"));
+        assert!(alert.action_bias.contains("Canh SELL thuận trend"));
+        assert_eq!(alert.price_first, Some(3760.0));
+        assert_eq!(alert.price_second, Some(3750.0));
+        assert_eq!(alert.rsi_first, Some(52.0));
+        assert_eq!(alert.rsi_second, Some(61.0));
+        assert!(alert.confirmation.contains("CHoCH"));
+    }
+
+    #[test]
+    fn alert_serializes_context_fields_for_api_and_ui() {
+        let now = fixed_now();
+        let detail = DivergenceDetail {
+            kind: RsiDivergence::HiddenBearish,
+            leg: "high".to_string(),
+            price_first: 3760.0,
+            price_second: 3750.0,
+            rsi_first: 52.0,
+            rsi_second: 61.0,
+            pivot_first: 8,
+            pivot_second: 20,
+        };
+        let mtf = MtfContext {
+            d1_bias: "BEARISH".to_string(),
+            h4_bias: "BEARISH".to_string(),
+            h1_bias: "BEARISH".to_string(),
+            other: vec![("M15".to_string(), RsiDivergence::Bearish)],
+        };
+        let alert = build_alert_from_detail("XAU/USD", "H4", &detail, 3755.0, 58.0, 123, &mtf, now)
+            .expect("alert");
+
+        let value = serde_json::to_value(&alert).expect("serialize alert");
+        assert_eq!(value["kind"], "Hidden");
+        assert_eq!(value["variant"], "HiddenBearish");
+        assert_eq!(value["direction"], "Bearish");
+        assert_eq!(value["price_first"], 3760.0);
+        assert_eq!(value["rsi_second"], 61.0);
+        assert_eq!(value["leg"], "high");
+        assert!(value["mtf_context"]
+            .as_str()
+            .expect("mtf context")
+            .contains("H4 BEARISH"));
+        assert!(value["action_bias"]
+            .as_str()
+            .expect("action")
+            .contains("Canh SELL"));
+    }
+
+    #[test]
+    fn build_mtf_context_separates_reversal_continuation_and_conflict() {
+        let reversal = MtfContext {
+            d1_bias: "BULLISH".to_string(),
+            h4_bias: "BULLISH".to_string(),
+            h1_bias: "BULLISH".to_string(),
+            other: vec![("M15".to_string(), RsiDivergence::Bearish)],
+        };
+        let (context, action) = build_mtf_context("H4", RsiDivergence::Bearish, &reversal);
+        assert!(action.contains("Canh SELL đảo chiều"));
+        assert!(context.contains("M15 Bearish (cùng hướng)"));
+
+        let continuation = MtfContext {
+            d1_bias: "BEARISH".to_string(),
+            h4_bias: "BEARISH".to_string(),
+            h1_bias: "BEARISH".to_string(),
+            other: vec![("M15".to_string(), RsiDivergence::Bearish)],
+        };
+        let (context, action) =
+            build_mtf_context("H1", RsiDivergence::HiddenBearish, &continuation);
+        assert!(action.contains("Canh SELL thuận trend giảm"));
+        assert!(context.contains("H4 BEARISH"));
+
+        let conflict = MtfContext {
+            d1_bias: "BEARISH".to_string(),
+            h4_bias: "BULLISH".to_string(),
+            h1_bias: "BULLISH".to_string(),
+            other: vec![("M15".to_string(), RsiDivergence::Bullish)],
+        };
+        let (context, action) = build_mtf_context("H1", RsiDivergence::HiddenBearish, &conflict);
+        assert!(action.contains("hidden bearish ngược H4 tăng"));
+        assert!(context.contains("M15 Bullish (xung đột)"));
     }
 }

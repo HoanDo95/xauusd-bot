@@ -15,9 +15,12 @@ use chrono::{DateTime, Days, FixedOffset, NaiveDate, SecondsFormat, Timelike, Ut
 use gold_signal_bot::analyzer::GoldMarketAnalyzer;
 use gold_signal_bot::decision_trace::zone_quality;
 use gold_signal_bot::macro_flow::{MacroFlowScorecard, MacroFlowSnapshot};
-use gold_signal_bot::market_context::{build_market_context, htf_allows_signal};
+use gold_signal_bot::macro_history::{MacroHistory, MacroPointInTime};
+use gold_signal_bot::market_context::{build_market_context, htf_allows_signal, MarketContext};
 use gold_signal_bot::models::{BotConfig, Candle, MacroBias, SignalType, Timeframe};
-use gold_signal_bot::scenarios::{build_scenarios, scenario_triggered, Scenario, ScenarioResponse};
+use gold_signal_bot::scenarios::{
+    build_scenarios, is_reference_only_scenario, scenario_triggered, Scenario, ScenarioResponse,
+};
 use gold_signal_bot::trigger_journal::regime_label;
 use serde::Serialize;
 use serde_json::Value;
@@ -127,6 +130,38 @@ impl From<&str> for AppError {
 
 type Result<T> = std::result::Result<T, AppError>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RankingMode {
+    MacroFirst,
+    HtfFirst,
+    HtfRequire,
+    HtfConflict,
+    FlowDiscount,
+}
+
+impl RankingMode {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "macro_first" | "macro-first" | "r0" => Some(Self::MacroFirst),
+            "htf_first" | "htf-first" | "r1" => Some(Self::HtfFirst),
+            "htf_require" | "htf-require" | "r3" => Some(Self::HtfRequire),
+            "htf_conflict" | "htf-conflict" | "r4" => Some(Self::HtfConflict),
+            "flow_discount" | "flow-discount" | "r2" => Some(Self::FlowDiscount),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::MacroFirst => "macro_first",
+            Self::HtfFirst => "htf_first",
+            Self::HtfRequire => "htf_require",
+            Self::HtfConflict => "htf_conflict",
+            Self::FlowDiscount => "flow_discount",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Args {
     symbol: String,
@@ -138,6 +173,8 @@ struct Args {
     cost_r: f64,
     quantum_volume_ratio: f64,
     confirmation_mode: ConfirmationMode,
+    ranking_mode: RankingMode,
+    macro_history_dir: Option<PathBuf>,
     out_json: PathBuf,
     out_md: PathBuf,
     dump_triggers: PathBuf,
@@ -156,6 +193,8 @@ impl Default for Args {
             cost_r: 0.0,
             quantum_volume_ratio: 1.2,
             confirmation_mode: ConfirmationMode::Directional,
+            ranking_mode: RankingMode::MacroFirst,
+            macro_history_dir: None,
             out_json: manifest_dir.join("report_scenarios.json"),
             out_md: manifest_dir.join("report_scenarios.md"),
             dump_triggers: manifest_dir.join("data/backtest/exness_raw_triggers.jsonl"),
@@ -177,6 +216,8 @@ fn print_usage() {
            --cost-r <R>            Subtract R cost per trade (default: 0.0)\n\
            --quantum-volume-ratio <R>  Trigger confirmation volume threshold (default: 1.2)\n\
            --confirmation-mode <MODE>  volume | directional | directional_close | directional_body (default: directional)\n\
+           --ranking <MODE>        macro_first | htf_first | htf_require | htf_conflict | flow_discount (default: macro_first)\n\
+           --macro-history <DIR>   Use point-in-time FRED history (DFII10.csv, DTWEXBGS.csv) instead of D1 EMA\n\
            --out-json <PATH>       JSON report path (default: rust-backend/report_scenarios.json)\n\
            --out-md <PATH>         Markdown report path (default: rust-backend/report_scenarios.md)\n\
            --help                  Show this help\n\
@@ -261,6 +302,14 @@ fn parse_args() -> Result<Args> {
                 args.confirmation_mode = ConfirmationMode::parse(&value).ok_or_else(|| {
                     AppError::Message(format!("invalid --confirmation-mode: {value}"))
                 })?;
+            }
+            "--ranking" => {
+                let value = require_value(&mut iter, &flag)?;
+                args.ranking_mode = RankingMode::parse(&value)
+                    .ok_or_else(|| AppError::Message(format!("invalid --ranking: {value}")))?;
+            }
+            "--macro-history" => {
+                args.macro_history_dir = Some(PathBuf::from(require_value(&mut iter, &flag)?));
             }
             "--out-json" => {
                 args.out_json = PathBuf::from(require_value(&mut iter, &flag)?);
@@ -879,6 +928,191 @@ fn macro_flow_for(d1: &[Candle], now_ms: i64) -> MacroFlowSnapshot {
         warnings: Vec::new(),
         sources: Vec::new(),
     }
+}
+
+/// Point-in-time FRED macro snapshot for research. This is deliberately a
+/// proxy: it uses real-yield and broad-dollar 5-day changes with a 1-day
+/// publication lag, not the live multi-source scorecard.
+fn macro_flow_from_history(history: &MacroHistory, as_of_ms: i64) -> MacroFlowSnapshot {
+    let point = history.at(as_of_ms, "BUY");
+    let macro_bias = point.bias.clone();
+    let direction = match macro_bias.as_str() {
+        "BULLISH" => "UP",
+        "BEARISH" => "DOWN",
+        _ => "MIXED",
+    };
+    let confidence = if macro_bias == "BULLISH" || macro_bias == "BEARISH" {
+        80
+    } else {
+        50
+    };
+    MacroFlowSnapshot {
+        updated_at: format_ts(as_of_ms),
+        fred_ok: true,
+        yahoo_ok: false,
+        cot_ok: false,
+        metrics: Vec::new(),
+        cot: None,
+        scorecard: MacroFlowScorecard {
+            macro_bias,
+            confidence,
+            score: 0,
+            direction: direction.to_string(),
+            driver: "BACKTEST_FRED".to_string(),
+            flow_quality: flow_quality_for(&point),
+            risk_regime: "NEUTRAL".to_string(),
+            rate_regime: "NEUTRAL".to_string(),
+            usd_regime: "NEUTRAL".to_string(),
+            vol_regime: "NORMAL".to_string(),
+            notes: Vec::new(),
+        },
+        warnings: Vec::new(),
+        sources: Vec::new(),
+    }
+}
+
+fn flow_quality_for(point: &MacroPointInTime) -> String {
+    let (Some(real_yield), Some(dollar)) = (point.real_yield_change_5d, point.dollar_change_5d_pct)
+    else {
+        return "UNKNOWN".to_string();
+    };
+    let yields_up = real_yield > 0.03;
+    let yields_down = real_yield < -0.03;
+    let dollar_up = dollar > 0.15;
+    let dollar_down = dollar < -0.15;
+    match point.bias.as_str() {
+        "BULLISH" if yields_down && dollar_down => "CONFIRMING",
+        "BEARISH" if yields_up && dollar_up => "CONFIRMING",
+        "BULLISH" | "BEARISH" => "DIVERGING",
+        _ => "MIXED",
+    }
+    .to_string()
+}
+
+/// Research-only ranking replayer for R1–R4. It never runs in production.
+fn apply_ranking_mode(
+    response: &mut ScenarioResponse,
+    mode: RankingMode,
+    context: &MarketContext,
+    macro_flow: &MacroFlowSnapshot,
+) {
+    if mode == RankingMode::MacroFirst {
+        return;
+    }
+    let d1 = context.d1.bias.trim().to_uppercase();
+    let h4 = context.h4.bias.trim().to_uppercase();
+    let macro_bias = macro_flow.scorecard.macro_bias.trim().to_uppercase();
+    let flow_quality = macro_flow.scorecard.flow_quality.trim().to_uppercase();
+    let conflict = d1 == h4
+        && ((macro_bias == "BULLISH" && d1 == "BEARISH")
+            || (macro_bias == "BEARISH" && d1 == "BULLISH"));
+    if mode == RankingMode::HtfConflict && !conflict {
+        return;
+    }
+
+    for scenario in &mut response.scenarios {
+        let bias = scenario.bias.trim().to_uppercase();
+        let current_macro = match scenario.macro_alignment.trim().to_uppercase().as_str() {
+            "ALIGNED" => 30,
+            "COUNTER" => -30,
+            _ => 0,
+        };
+        let mut score = scenario.priority - current_macro;
+        let macro_weight = if mode == RankingMode::FlowDiscount {
+            if flow_quality == "CONFIRMING" {
+                30
+            } else {
+                0
+            }
+        } else {
+            10
+        };
+        score += match scenario.macro_alignment.trim().to_uppercase().as_str() {
+            "ALIGNED" => macro_weight,
+            "COUNTER" => -macro_weight,
+            _ => 0,
+        };
+        if bias == d1 {
+            score += 30;
+        }
+        scenario.priority = score;
+        if mode == RankingMode::HtfRequire && !(bias == d1 && bias == h4) {
+            scenario.valid = false;
+            scenario
+                .notes
+                .push("R3: D1/H4 chưa đồng thuận — không đủ điều kiện PRIMARY.".to_string());
+        }
+    }
+
+    response.scenarios.sort_by(|left, right| {
+        research_rank(right)
+            .cmp(&research_rank(left))
+            .then_with(|| right.priority.cmp(&left.priority))
+            .then_with(|| right.confidence.cmp(&left.confidence))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+
+    if response.scenarios.is_empty() || is_reference_only_scenario(&response.scenarios[0].id) {
+        for scenario in &mut response.scenarios {
+            scenario.role = "WATCHLIST".to_string();
+        }
+        return;
+    }
+
+    let primary_bias = response.scenarios[0].bias.clone();
+    let alternate_index = response
+        .scenarios
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, scenario)| {
+            !is_reference_only_scenario(&scenario.id)
+                && biases_are_opposite(&primary_bias, &scenario.bias)
+        })
+        .map(|(index, _)| index)
+        .or_else(|| {
+            response
+                .scenarios
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, scenario)| !is_reference_only_scenario(&scenario.id))
+                .map(|(index, _)| index)
+        });
+
+    for (index, scenario) in response.scenarios.iter_mut().enumerate() {
+        scenario.role = if index == 0 {
+            "PRIMARY"
+        } else if Some(index) == alternate_index {
+            "ALTERNATE"
+        } else {
+            "WATCHLIST"
+        }
+        .to_string();
+    }
+    if let Some(index) = alternate_index {
+        let alternate = response.scenarios.remove(index);
+        response.scenarios.insert(1, alternate);
+    }
+}
+
+fn research_rank(scenario: &Scenario) -> u8 {
+    match (is_reference_only_scenario(&scenario.id), scenario.valid) {
+        (false, true) => 4,
+        (false, false) => 3,
+        (true, true) => 2,
+        (true, false) => 1,
+    }
+}
+
+fn biases_are_opposite(left: &str, right: &str) -> bool {
+    matches!(
+        (
+            left.trim().to_uppercase().as_str(),
+            right.trim().to_uppercase().as_str()
+        ),
+        ("BULLISH", "BEARISH") | ("BEARISH", "BULLISH")
+    )
 }
 
 fn primary_scenario(response: &ScenarioResponse) -> Option<&Scenario> {
@@ -1530,6 +1764,8 @@ struct TradeRecord {
     stop_loss: f64,
     take_profit_1: f64,
     take_profit_2: f64,
+    invalidation: String,
+    invalidation_price: Option<f64>,
     risk: f64,
     risk_reward: f64,
     exit_reason: ExitReason,
@@ -2515,6 +2751,7 @@ struct RunOptions {
     confirmation_mode: ConfirmationMode,
     cost_r: f64,
     dump_triggers: bool,
+    ranking_mode: RankingMode,
 }
 
 struct RunResult {
@@ -2525,6 +2762,7 @@ struct RunResult {
     triggers: Vec<TriggerRecord>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_variant(
     m15: &[Candle],
     h1_all: &[Candle],
@@ -2532,6 +2770,7 @@ fn run_variant(
     d1_all: &[Candle],
     start_idx: usize,
     end_idx: usize,
+    macro_history: Option<&MacroHistory>,
     options: RunOptions,
 ) -> RunResult {
     let config = BotConfig {
@@ -2576,9 +2815,12 @@ fn run_variant(
         let h4 = closed_slice(h4_all, H4_MS, as_of_ms, CONTEXT_CANDLES);
         let h1 = closed_slice(h1_all, H1_MS, as_of_ms, CONTEXT_CANDLES);
         let context = build_market_context(d1, h4, h1, "BACKTEST", None);
-        let macro_flow = macro_flow_for(d1, as_of_ms);
+        let macro_flow = match macro_history {
+            Some(history) => macro_flow_from_history(history, as_of_ms),
+            None => macro_flow_for(d1, as_of_ms),
+        };
 
-        let response = build_scenarios(
+        let mut response = build_scenarios(
             window,
             &config,
             Some(m15[i].close),
@@ -2588,6 +2830,7 @@ fn run_variant(
             "NONE",
             as_of_ms,
         );
+        apply_ranking_mode(&mut response, options.ranking_mode, &context, &macro_flow);
 
         let Some(scenario) = primary_scenario(&response) else {
             continue;
@@ -2837,6 +3080,8 @@ fn run_variant(
             stop_loss: round2(levels.stop_loss),
             take_profit_1: round2(levels.take_profit_1),
             take_profit_2: round2(levels.take_profit_2),
+            invalidation: scenario.invalidation.clone(),
+            invalidation_price: scenario.invalidation_price(),
             risk: round2(fill_risk),
             risk_reward: round4(risk_reward),
             exit_reason: sim.exit_reason,
@@ -2873,10 +3118,22 @@ async fn run() -> Result<()> {
     let args = parse_args()?;
     let start_ms = date_start_ms(args.start);
     let end_ms = date_end_ms(args.end);
+    let macro_history = match args.macro_history_dir.as_ref() {
+        Some(dir) => Some(MacroHistory::load(dir).map_err(AppError::Message)?),
+        None => None,
+    };
 
     println!(
-        "Scenario backtest {} .. {} UTC · {} M15",
-        args.start, args.end, args.symbol
+        "Scenario backtest {} .. {} UTC · {} M15 · ranking={} · macro={}",
+        args.start,
+        args.end,
+        args.symbol,
+        args.ranking_mode.as_str(),
+        if macro_history.is_some() {
+            "FRED"
+        } else {
+            "D1_EMA"
+        }
     );
 
     let (candles, fetch_requests) = if let Some(csv_path) = &args.csv_path {
@@ -3019,6 +3276,7 @@ async fn run() -> Result<()> {
             &d1_all,
             start_idx,
             end_idx,
+            macro_history.as_ref(),
             RunOptions {
                 anti_chase_filter_enabled: anti_chase,
                 aligned_only,
@@ -3033,6 +3291,7 @@ async fn run() -> Result<()> {
                 quantum_volume_confirm_ratio: args.quantum_volume_ratio,
                 confirmation_mode: args.confirmation_mode,
                 cost_r: args.cost_r,
+                ranking_mode: args.ranking_mode,
                 dump_triggers: false,
             },
         );
@@ -3071,6 +3330,7 @@ async fn run() -> Result<()> {
         &d1_all,
         start_idx,
         end_idx,
+        macro_history.as_ref(),
         RunOptions {
             anti_chase_filter_enabled: true,
             aligned_only: false,
@@ -3085,6 +3345,7 @@ async fn run() -> Result<()> {
             quantum_volume_confirm_ratio: args.quantum_volume_ratio,
             confirmation_mode: args.confirmation_mode,
             cost_r: args.cost_r,
+            ranking_mode: args.ranking_mode,
             dump_triggers: false,
         },
     );
@@ -3124,6 +3385,7 @@ async fn run() -> Result<()> {
         &d1_all,
         start_idx,
         end_idx,
+        macro_history.as_ref(),
         RunOptions {
             anti_chase_filter_enabled: true,
             aligned_only: false,
@@ -3138,6 +3400,7 @@ async fn run() -> Result<()> {
             quantum_volume_confirm_ratio: args.quantum_volume_ratio,
             confirmation_mode: args.confirmation_mode,
             cost_r: args.cost_r,
+            ranking_mode: args.ranking_mode,
             dump_triggers: false,
         },
     );
@@ -3177,6 +3440,7 @@ async fn run() -> Result<()> {
         &d1_all,
         start_idx,
         end_idx,
+        macro_history.as_ref(),
         RunOptions {
             anti_chase_filter_enabled: true,
             aligned_only: false,
@@ -3191,6 +3455,7 @@ async fn run() -> Result<()> {
             quantum_volume_confirm_ratio: args.quantum_volume_ratio,
             confirmation_mode: args.confirmation_mode,
             cost_r: args.cost_r,
+            ranking_mode: args.ranking_mode,
             dump_triggers: false,
         },
     );
@@ -3229,6 +3494,7 @@ async fn run() -> Result<()> {
         &d1_all,
         start_idx,
         end_idx,
+        macro_history.as_ref(),
         RunOptions {
             anti_chase_filter_enabled: true,
             aligned_only: false,
@@ -3243,6 +3509,7 @@ async fn run() -> Result<()> {
             quantum_volume_confirm_ratio: args.quantum_volume_ratio,
             confirmation_mode: args.confirmation_mode,
             cost_r: args.cost_r,
+            ranking_mode: args.ranking_mode,
             dump_triggers: true,
         },
     );
@@ -3285,6 +3552,7 @@ async fn run() -> Result<()> {
         &d1_all,
         start_idx,
         end_idx,
+        macro_history.as_ref(),
         RunOptions {
             anti_chase_filter_enabled: false,
             aligned_only: false,
@@ -3299,6 +3567,7 @@ async fn run() -> Result<()> {
             quantum_volume_confirm_ratio: args.quantum_volume_ratio,
             confirmation_mode: args.confirmation_mode,
             cost_r: args.cost_r,
+            ranking_mode: args.ranking_mode,
             dump_triggers: true,
         },
     );
@@ -3358,8 +3627,11 @@ async fn run() -> Result<()> {
     })
     .collect();
 
+    let cache_label = args.cache_path.to_string_lossy();
     let data_source = if args.csv_path.is_some() {
-        "Dukascopy XAUUSD M15 bid (tick volume)"
+        "CSV OHLC (research)"
+    } else if cache_label.contains("XAUUSDm") {
+        "Exness XAUUSDm M15 research cache"
     } else {
         "Binance public klines (PAXGUSDT XAU/USD proxy)"
     };

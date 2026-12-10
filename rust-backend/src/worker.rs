@@ -21,11 +21,10 @@ use crate::market_feed::{
 use crate::market_view::{score_market, score_scenario, MarketScore};
 use crate::models::{BotConfig, Candle, Signal, Timeframe};
 use crate::news_filter::EconomicEvent;
-use crate::news_filter::ImpactLevel;
 use crate::risk_guardrails::{
     buy_rsi_h1_block_reason, counter_macro_block_reason, evaluate_risk_guardrails,
 };
-use crate::rsi::{divergence_label, rsi_allows_signal, rsi_snapshot};
+use crate::rsi::{divergence_label, rsi_allows_signal, rsi_series, rsi_snapshot};
 use crate::scenario_signal::best_confirmed_scenario;
 use crate::scenarios::WATCH_SETUP_MAX_BARS;
 use crate::scenarios::{
@@ -687,7 +686,7 @@ async fn record_scanner_gate(
     );
 }
 
-/// Background Scanner 24/7 — quét mỗi 60 giây.
+/// Background Scanner 24/7 — quét mỗi 15 giây để bám sát nến M15 vừa đóng.
 ///
 /// `initial_spot_cache` giữ lại kết quả spot/basis vừa fetch lúc bootstrap để
 /// tick đầu tiên không gọi thêm TwelveData ngoài cửa sổ cache 300s.
@@ -695,10 +694,10 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
     tokio::spawn(async move {
         let profile = std::env::var("BOT_PROFILE").unwrap_or_else(|_| "swing".to_string());
         info!(
-            "⏱️ Scanner 24/7 đã khởi chạy (profile={}, chu kỳ 60 giây)...",
+            "⏱️ Scanner 24/7 đã khởi chạy (profile={}, chu kỳ 15 giây)...",
             profile
         );
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
         let mut cached_spot = initial_spot_cache;
         let mut recorded_gates: HashSet<(i64, String)> = HashSet::new();
         let mut gate_candle: Option<i64> = None;
@@ -802,9 +801,44 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                 *state.active_data_source.write().await = snapshot.source.clone();
                 if !updates.is_empty() {
                     info!("📈 Đã cập nhật {} tín hiệu theo TP/SL", updates.len());
+                    let extra_chat_ids =
+                        crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
+                    for update in updates.iter() {
+                        if update.dedup_key.starts_with("RSI50SWING_") {
+                            continue;
+                        }
+                        let stage = match update.status {
+                            crate::models::SignalStatus::Target1Hit => "TP1",
+                            crate::models::SignalStatus::Target1Closed => "",
+                            crate::models::SignalStatus::Target2Hit => "TP2",
+                            crate::models::SignalStatus::StopLossHit => "SL",
+                            crate::models::SignalStatus::Cancelled => "CANCELLED",
+                            crate::models::SignalStatus::Active => "",
+                        };
+                        if !stage.is_empty() {
+                            crate::workflow_events::record_at(
+                                &update.id,
+                                stage,
+                                update.outcome_at.unwrap_or_else(chrono::Utc::now),
+                                "done",
+                                format!("{:?} · outcome", update.status),
+                            );
+                        }
+                    }
                     for update in updates.iter().filter(|signal| !signal.is_simulated) {
                         let telegram = state.telegram.read().await.clone();
-                        if let Err(err) = telegram.send_outcome_alert(update).await {
+                        let scalp_outcome = update.dedup_key.starts_with("DAILY_")
+                            || update.dedup_key.starts_with("RSI50SWING_")
+                            || update.dedup_key.starts_with("SWINGLIVE_");
+                        let result = if scalp_outcome {
+                            telegram
+                                .send_outcome_alert_to_chats(update, &extra_chat_ids)
+                                .await
+                                .map(|_| ())
+                        } else {
+                            telegram.send_outcome_alert(update).await.map(|_| ())
+                        };
+                        if let Err(err) = result {
                             warn!("⚠️ Không gửi được Telegram outcome: {}", err);
                         }
                     }
@@ -866,7 +900,7 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                 continue;
             }
 
-            // 6.4 Chỉ quét trong split session 07:00–20:00 + 22:00–05:00 VN.
+            // 6.4 Chỉ quét trong split session 07:00–05:00 VN (off 05:00–07:00).
             if !PersistentStore::is_within_split_session(now, config.session_filter_enabled) {
                 record_scanner_gate(
                     &state,
@@ -923,7 +957,13 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
             // AI có thể review candidate; hard risk vẫn do code kiểm tra.
             let live_price = *state.live_price.read().await;
             let active_volume_source = state.active_volume_source.read().await.clone();
-            let decision_mode = ai_decision_enabled(&config);
+            // Deterministic swing shadow intentionally bypasses AI DECISION:
+            // it must match the htf_h4_d1 / htf_h4_d1_rsi_regime_50 backtests.
+            let deterministic_swing_shadow_enabled = (config.legacy_swing_shadow_enabled
+                || config.legacy_swing_live_enabled)
+                && !config.legacy_scanner_signal_enabled
+                && config.legacy_swing_shadow_deterministic;
+            let decision_mode = ai_decision_enabled(&config) && !deterministic_swing_shadow_enabled;
             let candidate_config = if decision_mode {
                 relaxed_candidate_config(&config)
             } else {
@@ -975,17 +1015,64 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                 )
             };
             let mut confirmed_candidate: Option<ConfirmedCandidate> = None;
-            if candidate.is_none() && decision_mode {
+            let mut candidate_source = "LEGACY_SCANNER";
+            if candidate.is_none() && decision_mode && config.scenario_auto_signal_enabled {
                 if let Some(confirmed) =
                     build_confirmed_scenario_signal(&state, &candles, &config, live_price).await
                 {
                     candidate = Some(confirmed.signal.clone());
+                    candidate_source = "SCANNER_SCENARIO";
                     confirmed_candidate = Some(confirmed);
                 }
             }
 
             if let Some(mut signal) = candidate {
                 if PersistentStore::is_duplicate_candle(&signals_snapshot, &signal.dedup_key) {
+                    continue;
+                }
+                let source_enabled = match candidate_source {
+                    "SCANNER_SCENARIO" => config.scenario_auto_signal_enabled,
+                    _ => config.legacy_scanner_signal_enabled,
+                };
+                let swing_shadow = candidate_source == "LEGACY_SCANNER"
+                    && !config.legacy_scanner_signal_enabled
+                    && config.legacy_swing_shadow_enabled;
+                let swing_live = candidate_source == "LEGACY_SCANNER"
+                    && !config.legacy_scanner_signal_enabled
+                    && config.legacy_swing_live_enabled
+                    && config.legacy_swing_shadow_deterministic;
+                if !source_enabled && !swing_shadow && !swing_live {
+                    info!(
+                        "📝 [Scanner] {} {} candidate {} — reference only (live signal tắt).",
+                        candidate_source, signal.signal_type, signal.symbol
+                    );
+                    continue;
+                }
+                // A shadow record for this candle is already stored; do not
+                // re-run the AI/risk gates every 60 seconds on the same candle.
+                if swing_shadow
+                    && PersistentStore::has_swing_shadow_for_candle(
+                        &signals_snapshot,
+                        latest_timestamp,
+                    )
+                {
+                    continue;
+                }
+
+                // Optional RSI regime-50 gate for the deterministic shadow
+                // (same rule as the htf_h4_d1_rsi_regime_50 backtest).
+                if swing_shadow
+                    && config.legacy_swing_shadow_rsi_regime_50
+                    && !legacy_swing_rsi_regime_allows(
+                        signal.signal_type,
+                        &candles,
+                        config.rsi_period,
+                    )
+                {
+                    info!(
+                        "📝 [Swing Shadow] Bỏ qua {} — RSI regime 50 không thuận.",
+                        signal.signal_type
+                    );
                     continue;
                 }
 
@@ -1243,7 +1330,10 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
 
                     // 6.7f AI Chief Risk Officer VETO_ONLY (hành vi cũ).
                     // AI chỉ được veto/standby; không bao giờ sửa SL/TP live.
-                    if config.ai_signal_review_enabled {
+                    if config.ai_signal_review_enabled
+                        && !((swing_shadow || swing_live)
+                            && config.legacy_swing_shadow_deterministic)
+                    {
                         let mut context = state.market_context.read().await.clone();
                         if let Some(context) = context.as_mut() {
                             context.rsi_m15 = Some(rsi.clone());
@@ -1379,12 +1469,156 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                     signal.confluence_score
                 );
 
+                if swing_live {
+                    // Shared direction lock with the other live streams.
+                    let opposite_live = {
+                        let signals = state.signals.read().await;
+                        signals.iter().any(|existing| {
+                            !existing.is_simulated
+                                && matches!(
+                                    existing.status,
+                                    crate::models::SignalStatus::Active
+                                        | crate::models::SignalStatus::Target1Hit
+                                )
+                                && existing.signal_type != signal.signal_type
+                                && (existing.dedup_key.starts_with("DAILY_")
+                                    || existing.dedup_key.starts_with("RSI50SWING_")
+                                    || existing.dedup_key.starts_with("SWINGLIVE_"))
+                        })
+                    };
+                    if opposite_live {
+                        warn!(
+                            "🛑 [Swing Live] Bỏ qua {} {} — có live signal ngược chiều đang active.",
+                            signal.signal_type, signal.symbol
+                        );
+                        continue;
+                    }
+                    signal.id = format!("SIG-SWINGLIVE-{}", signal.id.trim_start_matches("SIG-"));
+                    signal.dedup_key = format!("SWINGLIVE_{}", signal.dedup_key);
+                    signal.is_simulated = false;
+                    signal.telegram_message_id = None;
+                    signal.price_action_notes =
+                        format!("[SWING LIVE] {}", signal.price_action_notes);
+                    signal.management_note = Some(
+                        "GOLD SIGNAL — SWING VIEW: structural SL/TP, view-only; no lot/risk/auto-trade."
+                            .to_string(),
+                    );
+                    let chat_ids = crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
+                    if !chat_ids.is_empty() {
+                        let telegram = state.telegram.read().await.clone();
+                        match telegram
+                            .send_swing_view_signal_alert(&signal, &chat_ids)
+                            .await
+                        {
+                            Ok(sent) => {
+                                signal.telegram_message_id = sent.first().map(|(_, id)| *id);
+                            }
+                            Err(err) => {
+                                warn!("⚠️ [Swing Live] Không gửi được Telegram: {}", err)
+                            }
+                        }
+                    } else {
+                        warn!("⚠️ [Swing Live] telegram_alert_chat_ids rỗng — chỉ lên dashboard.");
+                    }
+                    state.signals.write().await.insert(0, signal);
+                    if let Err(err) = persist_state(&state).await {
+                        warn!("⚠️ [Swing Live] Không lưu được signal: {}", err);
+                    }
+                    info!("⚡ [Swing Live] Đã ghi live signal GOLD SIGNAL — SWING VIEW.");
+                    continue;
+                }
+
+                if swing_shadow {
+                    signal.id = format!("SIG-SWING-{}", signal.id.trim_start_matches("SIG-"));
+                    signal.dedup_key = format!("SWING_{}", signal.dedup_key);
+                    signal.is_simulated = true;
+                    signal.telegram_message_id = None;
+                    signal.price_action_notes =
+                        format!("[SWING SHADOW] {}", signal.price_action_notes);
+                    signal.management_note = Some(
+                        "Swing shadow: structural SL/TP; journal-only, no Telegram/lot/risk."
+                            .to_string(),
+                    );
+                    let duplicate = {
+                        let signals = state.signals.read().await;
+                        signals
+                            .iter()
+                            .any(|existing| existing.dedup_key == signal.dedup_key)
+                    };
+                    if !duplicate {
+                        crate::workflow_events::record(
+                            &signal.id,
+                            "SETUP",
+                            "done",
+                            format!(
+                                "Legacy strict scanner setup · {} · zone/S-R rejection",
+                                signal.signal_type
+                            ),
+                        );
+                        crate::workflow_events::record(
+                            &signal.id,
+                            "SIGNAL",
+                            "simulated",
+                            format!(
+                                "Swing shadow E {:.2} · SL {:.2} · TP1 {:.2} · TP2 {:.2}",
+                                signal.entry_price,
+                                signal.stop_loss,
+                                signal.take_profit_1,
+                                signal.take_profit_2
+                            ),
+                        );
+                        crate::workflow_events::record(
+                            &signal.id,
+                            "TELEGRAM",
+                            "skipped",
+                            "Swing shadow — journal-only, no Telegram",
+                        );
+                        state.signals.write().await.insert(0, signal);
+                        if let Err(err) = persist_state(&state).await {
+                            warn!("⚠️ Không lưu được swing shadow signal: {}", err);
+                        }
+                        info!("🧪 [Swing Shadow] Ghi simulated signal (structural SL/TP).");
+                    }
+                    continue;
+                }
+
                 let telegram = state.telegram.read().await.clone();
                 if let Ok(msg_id) = telegram.send_signal_alert(&signal).await {
                     signal.telegram_message_id = Some(msg_id);
                 }
 
                 signal.is_simulated = false;
+                crate::workflow_events::record(
+                    &signal.id,
+                    "SETUP",
+                    "done",
+                    format!(
+                        "Legacy scanner setup · {} · source {}",
+                        signal.signal_type, candidate_source
+                    ),
+                );
+                crate::workflow_events::record(
+                    &signal.id,
+                    "SIGNAL",
+                    "done",
+                    format!(
+                        "E {:.2} · SL {:.2} · TP1 {:.2} · TP2 {:.2}",
+                        signal.entry_price,
+                        signal.stop_loss,
+                        signal.take_profit_1,
+                        signal.take_profit_2
+                    ),
+                );
+                crate::workflow_events::record(
+                    &signal.id,
+                    "TELEGRAM",
+                    if signal.telegram_message_id.is_some() {
+                        "done"
+                    } else {
+                        "skipped"
+                    },
+                    format!("scalp/primary message {:?}", signal.telegram_message_id),
+                );
                 state.signals.write().await.insert(0, signal);
 
                 if let Err(err) = persist_state(&state).await {
@@ -1399,14 +1633,16 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
 pub fn spawn_htf_context(state: AppState) {
     tokio::spawn(async move {
         info!("🧭 [HTF Context] Worker làm mới D1/H4/H1 mỗi 15 phút...");
+        // Fetch immediately after bootstrap instead of leaving H4/D1 context
+        // empty for the first 15 minutes of a restart.
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(15 * 60)).await;
             let config = state.config.read().await.clone();
             state
                 .market_feed
                 .set_yahoo_futures_volume_enabled(config.yahoo_futures_volume_enabled);
             let spot_basis = *state.spot_basis.read().await;
-            if let Some((context, h4, d1)) = fetch_market_context(
+            let refreshed = if let Some((context, h4, d1)) = fetch_market_context(
                 &state.market_feed,
                 &config.data_source,
                 spot_basis,
@@ -1418,7 +1654,13 @@ pub fn spawn_htf_context(state: AppState) {
                 *state.htf_h4_candles.write().await = h4;
                 *state.htf_d1_candles.write().await = d1;
                 info!("✅ [HTF Context] Đã cập nhật bối cảnh D1/H4/H1.");
-            }
+                true
+            } else {
+                warn!("⚠️ [HTF Context] Chưa lấy được D1/H4/H1 — thử lại sau 60s.");
+                false
+            };
+            let delay = if refreshed { 15 * 60 } else { 60 };
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
         }
     });
 }
@@ -1455,25 +1697,18 @@ pub fn spawn_daily_scheduler(state: AppState, scheduler: DailyScheduler) {
             };
             let live_price = *state.live_price.read().await;
             let macro_flow = state.macro_flow.read().await.clone();
+            let market_context = state.market_context.read().await.clone();
             let mut report = scheduler
                 .fetch_daily_macro_bias_from_context(
                     &report_candles,
                     live_price,
                     macro_flow.as_ref(),
+                    market_context.as_ref(),
                 )
                 .await;
-            report.high_impact_events_today = events
-                .iter()
-                .filter(|event| event.impact == ImpactLevel::High)
-                .take(6)
-                .map(|event| {
-                    format!(
-                        "{} ({})",
-                        event.title,
-                        event.scheduled_time.format("%d/%m %H:%M UTC")
-                    )
-                })
-                .collect();
+            let calendar = state.news_filter.read().await.calendar_events.clone();
+            report.high_impact_events_today =
+                DailyScheduler::upcoming_high_impact_labels(&calendar, Utc::now(), 6);
 
             // Bias của báo cáo chỉ mang tính tham khảo. KHÔNG ghi đè config.macro_bias:
             // giữ nguyên BULLISH/BEARISH/NEUTRAL do user chọn, và giữ AUTO để EMA50/200
@@ -1513,16 +1748,8 @@ pub fn spawn_daily_scheduler(state: AppState, scheduler: DailyScheduler) {
                     info!("🌙 [Weekend Brief 07:00] Weekend brief đang tắt.");
                 }
             } else if config.daily_plan_enabled {
-                let extra_chat_ids =
-                    crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
                 match telegram
-                    .send_daily_plan_with_actionable_extra(
-                        &live_view,
-                        &scenarios,
-                        &events,
-                        &report,
-                        &extra_chat_ids,
-                    )
+                    .send_daily_plan(&live_view, &scenarios, &events, &report)
                     .await
                 {
                     Ok(message_id) => info!(
@@ -1539,20 +1766,66 @@ pub fn spawn_daily_scheduler(state: AppState, scheduler: DailyScheduler) {
     });
 }
 
-/// Session Pre-Alert Worker — briefing thông tin trước phiên Âu/Mỹ, mỗi 30 giây.
+/// Session Briefing Worker — briefing thông tin sau mỗi Daily View (Sáng/Âu/Mỹ), mỗi 30 giây.
 pub fn spawn_session_alerts(state: AppState) {
     tokio::spawn(async move {
-        info!("🌍 [Session Alerts] Worker briefing trước phiên đã khởi chạy (chu kỳ 30 giây)...");
+        info!(
+            "🌍 [Session Alerts] Worker briefing theo Daily View đã khởi chạy (chu kỳ 30 giây)..."
+        );
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
 
         loop {
             interval.tick().await;
             let sent = evaluate_and_dispatch(&state).await;
             if sent > 0 {
-                info!("✅ [Session Alerts] Đã gửi {} briefing trước phiên.", sent);
+                info!(
+                    "✅ [Session Alerts] Đã gửi {} briefing theo Daily View.",
+                    sent
+                );
             }
         }
     });
+}
+
+fn legacy_swing_rsi_regime_allows(
+    signal_type: crate::models::SignalType,
+    candles: &[crate::models::Candle],
+    period: usize,
+) -> bool {
+    let series = rsi_series(candles, period);
+    let Some(index) = candles.len().checked_sub(1) else {
+        return false;
+    };
+    rsi_regime_series_allows(
+        matches!(signal_type, crate::models::SignalType::Buy),
+        &series,
+        index,
+        3,
+        50.0,
+    )
+}
+
+fn rsi_regime_series_allows(
+    is_buy: bool,
+    rsi: &[Option<f64>],
+    index: usize,
+    lookback: usize,
+    threshold: f64,
+) -> bool {
+    let Some(current) = rsi.get(index).and_then(|value| *value) else {
+        return false;
+    };
+    let Some(prior) = index
+        .checked_sub(lookback)
+        .and_then(|prior_index| rsi.get(prior_index).and_then(|value| *value))
+    else {
+        return false;
+    };
+    if is_buy {
+        current > threshold && current > prior
+    } else {
+        current < threshold && current < prior
+    }
 }
 
 #[cfg(test)]
@@ -1702,5 +1975,23 @@ mod tests {
         };
         normalize_data_source(&mut empty);
         assert_eq!(empty.data_source, "BINANCE_PAXG");
+    }
+
+    #[test]
+    fn rsi_regime_50_requires_direction_and_slope() {
+        let mut rsi = vec![None; 6];
+        rsi[2] = Some(50.0);
+        rsi[5] = Some(55.0);
+        assert!(rsi_regime_series_allows(true, &rsi, 5, 3, 50.0));
+        assert!(!rsi_regime_series_allows(false, &rsi, 5, 3, 50.0));
+
+        rsi[2] = Some(60.0);
+        rsi[5] = Some(45.0);
+        assert!(rsi_regime_series_allows(false, &rsi, 5, 3, 50.0));
+        assert!(!rsi_regime_series_allows(true, &rsi, 5, 3, 50.0));
+
+        rsi[2] = Some(50.0);
+        rsi[5] = Some(50.0);
+        assert!(!rsi_regime_series_allows(true, &rsi, 5, 3, 50.0));
     }
 }

@@ -16,7 +16,7 @@ use crate::signal_review::{
     resolve_review_settings, review_min_confidence, review_session_id, truncate_chars,
 };
 use crate::volume_delta::DeltaSnapshot;
-use chrono::{DateTime, Duration, Timelike, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
@@ -383,10 +383,13 @@ pub(crate) fn build_decision_prompt(
     config: &BotConfig,
 ) -> String {
     let vn_now = now + Duration::hours(7);
-    let session_label = if (13..=23).contains(&vn_now.hour()) {
-        "IN golden session 13:00-23:00 VN"
+    let session_label = if crate::storage::PersistentStore::is_within_split_session(
+        now,
+        config.session_filter_enabled,
+    ) {
+        "IN live session 07:00–05:00 VN"
     } else {
-        "OUTSIDE golden session 13:00-23:00 VN"
+        "OUTSIDE live session 07:00–05:00 VN"
     };
     let price = format_optional_price(current_price(candidate, context, scenarios));
     let price_source = context_price_source(context, candidate);
@@ -670,6 +673,8 @@ mod tests {
             is_simulated: false,
             confluence_score: 90,
             outcome_at: None,
+            invalidation_price: None,
+            exit_price: None,
             entry_type: EntryType::Market,
             candle_close_price: 2684.50,
             live_market_price: Some(2684.80),
@@ -881,6 +886,7 @@ mod tests {
             value: Some(76.4),
             state: "Overbought".to_string(),
             divergence: crate::rsi::RsiDivergence::Bearish,
+            divergence_detail: None,
         };
         let delta = DeltaSnapshot {
             buy_volume: 1200.0,
@@ -921,7 +927,7 @@ mod tests {
         assert!(prompt.contains("Candidate technical setup"));
         assert!(prompt.contains("side=BUY"));
         assert!(prompt.contains("US Core CPI m/m"));
-        assert!(prompt.contains("IN golden session 13:00-23:00 VN"));
+        assert!(prompt.contains("IN live session 07:00–05:00 VN"));
         assert!(prompt.contains("Hard rules enforced by code"));
         assert!(prompt.contains("Early entry before the M15 trigger is DISABLED"));
         assert!(prompt.contains("entry gate is a closed M15 candle"));
@@ -983,8 +989,9 @@ mod tests {
 
     #[test]
     fn prompt_handles_missing_candidate_and_data() {
+        // 23:30 UTC = 06:30 VN, inside the 05:00–07:00 session gap.
         let now = Utc
-            .with_ymd_and_hms(2026, 11, 12, 2, 0, 0)
+            .with_ymd_and_hms(2026, 11, 12, 23, 30, 0)
             .single()
             .expect("valid timestamp");
         let prompt = build_decision_prompt(
@@ -1006,7 +1013,7 @@ mod tests {
         assert!(prompt.contains("Volume Delta/CVD: unavailable"));
         assert!(prompt.contains("Scenario view unavailable"));
         assert!(prompt.contains("No deterministic candidate"));
-        assert!(prompt.contains("OUTSIDE golden session 13:00-23:00 VN"));
+        assert!(prompt.contains("OUTSIDE live session 07:00–05:00 VN"));
     }
 
     #[test]
@@ -1154,6 +1161,7 @@ mod tests {
             value: Some(28.0),
             state: "Oversold".to_string(),
             divergence: crate::rsi::RsiDivergence::Bullish,
+            divergence_detail: None,
         };
         assert_eq!(
             format_rsi_value(&snapshot),

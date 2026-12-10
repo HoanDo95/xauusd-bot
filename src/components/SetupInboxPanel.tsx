@@ -60,6 +60,8 @@ function statusStyle(status: string): string {
 
 function sourceStyle(source: string): string {
   switch (source) {
+    case 'DAILY_VIEW':
+      return 'bg-amber-500/15 text-amber-300 border-amber-500/30';
     case 'SETUP_ENGINE':
       return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30';
     case 'SCANNER_SCENARIO':
@@ -76,6 +78,7 @@ function signalStatusStyle(status: string): string {
     case 'Active':
       return 'text-sky-300';
     case 'Target1Hit':
+    case 'Target1Closed':
     case 'Target2Hit':
       return 'text-emerald-300';
     case 'StopLossHit':
@@ -318,7 +321,13 @@ export function SetupInboxPanel() {
     [data?.setups]
   );
   const confirmedCount = useMemo(
-    () => data?.signals?.filter((signal) => signal.source === 'SETUP_ENGINE').length ?? 0,
+    () =>
+      data?.signals?.filter(
+        (signal) =>
+          signal.source === 'DAILY_VIEW' ||
+          signal.source === 'SETUP_ENGINE' ||
+          signal.source === 'SCANNER_SCENARIO'
+      ).length ?? 0,
     [data?.signals]
   );
 

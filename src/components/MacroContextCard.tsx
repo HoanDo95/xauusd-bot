@@ -2,6 +2,11 @@
 
 import React from 'react';
 import { MarketContext, RsiSnapshot, TimeframeContext, VolumeDeltaSnapshot } from '../types';
+import {
+  formatDivergenceLabel,
+  isBearishDivergence,
+  isBullishDivergence,
+} from '../lib/divergence';
 
 interface Props {
   context: MarketContext | null;
@@ -85,14 +90,13 @@ function rsiStateClass(state: string | null | undefined): string {
 }
 
 function rsiDivergenceClass(divergence: string | null | undefined): string {
-  switch ((divergence || '').toUpperCase()) {
-    case 'BULLISH':
-      return 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30';
-    case 'BEARISH':
-      return 'bg-rose-500/10 text-rose-300 border-rose-500/30';
-    default:
-      return 'bg-neutral-900 text-neutral-500 border-neutral-800';
+  if (isBullishDivergence(divergence)) {
+    return 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30';
   }
+  if (isBearishDivergence(divergence)) {
+    return 'bg-rose-500/10 text-rose-300 border-rose-500/30';
+  }
+  return 'bg-neutral-900 text-neutral-500 border-neutral-800';
 }
 
 const RsiCell: React.FC<{ label: string; snapshot?: RsiSnapshot | null }> = ({
@@ -122,9 +126,9 @@ const RsiCell: React.FC<{ label: string; snapshot?: RsiSnapshot | null }> = ({
         className={`px-1.5 py-0.5 rounded text-[9px] font-mono border text-center truncate ${rsiDivergenceClass(
           divergence
         )}`}
-        title={hasDivergence ? `${divergence} divergence` : 'No divergence'}
+        title={hasDivergence ? `${formatDivergenceLabel(divergence)} divergence` : 'No divergence'}
       >
-        {hasDivergence ? `${divergence} Divergence` : 'No divergence'}
+        {hasDivergence ? `${formatDivergenceLabel(divergence)} Divergence` : 'No divergence'}
       </span>
     </div>
   );

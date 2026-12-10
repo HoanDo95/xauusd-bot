@@ -5,13 +5,14 @@ use crate::market_panorama::{HtfLevelView, MarketPanorama, PanoramaScenario, Zon
 use crate::market_view::{MarketOutlook, OutlookScenario};
 use crate::models::{
     DailyMacroReport, EconomicEvent, EntryType, ImpactLevel, Signal, SignalStatus, SignalType,
-    SupportResistanceZone,
 };
+use crate::news_impact::{NewsImpactRecord, Reaction};
 use crate::retest_shadow::RetestLevels;
 use crate::scenarios::{is_reference_only_scenario, Scenario, ScenarioResponse};
-use crate::session_alerts::SessionBriefing;
+use crate::session_alerts::{BriefZone, SessionBriefing, TradingSession};
 use crate::signal_review::truncate_sentences;
 use crate::zone_plan;
+use chrono::Duration;
 use reqwest::Client;
 use serde_json::json;
 use tracing::{error, info};
@@ -297,6 +298,113 @@ impl TelegramNotifier {
         self.send_html_message_to_chats(text, &targets).await
     }
 
+    /// Plain-language direction for a measured reaction.
+    fn reaction_label(reaction: Reaction) -> &'static str {
+        match reaction {
+            Reaction::Up => "BULLISH",
+            Reaction::Down => "BEARISH",
+            Reaction::Flat => "NEUTRAL",
+            Reaction::Unknown => "CHƯA ĐO",
+        }
+    }
+
+    fn format_pct_points(value: Option<f64>) -> String {
+        value
+            .filter(|value| value.is_finite())
+            .map(|value| format!("{value:+.2}%"))
+            .unwrap_or_else(|| "n/a".to_string())
+    }
+
+    fn format_reaction_points(value: Option<f64>) -> String {
+        value
+            .filter(|value| value.is_finite())
+            .map(|value| format!("{value:+.2}"))
+            .unwrap_or_else(|| "n/a".to_string())
+    }
+
+    fn format_reaction_pct(value: Option<f64>) -> String {
+        value
+            .filter(|value| value.is_finite())
+            .map(|value| format!("{value:+.2}%"))
+            .unwrap_or_else(|| "n/a".to_string())
+    }
+
+    /// Advisory Telegram alert after a High-Impact USD event.
+    ///
+    /// `stage` is `"15m"` (initial) or `"60m"` (update). The message never
+    /// contains Entry/SL/TP or a BUY/SELL instruction.
+    pub fn format_news_impact_message(record: &NewsImpactRecord, stage: &str) -> String {
+        let title = Self::escape_html(&record.title);
+        let time_vn = (record.scheduled_time + Duration::hours(7)).format("%d/%m %H:%M");
+        let actual = Self::escape_html(record.actual.as_deref().unwrap_or("n/a"));
+        let forecast = Self::escape_html(record.forecast.as_deref().unwrap_or("n/a"));
+        let gold_label = Self::reaction_label(record.reaction);
+        let usd_label = record
+            .usd
+            .as_ref()
+            .map(|usd| Self::reaction_label(usd.reaction))
+            .unwrap_or("CHƯA ĐO");
+        let is_update = stage.eq_ignore_ascii_case("60m");
+        let stage_label = if is_update {
+            "CẬP NHẬT +60m"
+        } else {
+            "SƠ BỘ +15m"
+        };
+
+        let gold_detail = if is_update {
+            format!(
+                "+15m {} pts ({}) · +60m {} pts ({})",
+                Self::format_reaction_points(record.return_15m),
+                Self::format_reaction_pct(record.return_15m_pct),
+                Self::format_reaction_points(record.return_60m),
+                Self::format_reaction_pct(record.return_60m_pct),
+            )
+        } else {
+            format!(
+                "+15m {} pts ({})",
+                Self::format_reaction_points(record.return_15m),
+                Self::format_reaction_pct(record.return_15m_pct),
+            )
+        };
+        let usd_detail = match record.usd.as_ref() {
+            Some(usd) if is_update => format!(
+                "+15m {} · +60m {}",
+                Self::format_pct_points(usd.return_15m_pct),
+                Self::format_pct_points(usd.return_60m_pct),
+            ),
+            Some(usd) => format!("+15m {}", Self::format_pct_points(usd.return_15m_pct)),
+            None => "chưa có dữ liệu DXY".to_string(),
+        };
+
+        format!(
+            "🔴 <b>TIN ĐỎ USD — NEWS IMPACT</b>\n<b>{title}</b>\n{time_vn} VN · High · USD · Thực tế {actual} / Dự báo {forecast}\n⏱ <b>{stage_label}</b>\n\n📊 <b>VÀNG:</b> {gold_label} · {gold_detail}\n💵 <b>USD/DXY:</b> {usd_label} · {usd_detail}\n\n⚠️ Advisory — đo phản ứng sau tin, không phải Entry/SL/TP; không ảnh hưởng tín hiệu."
+        )
+    }
+
+    /// Send the advisory News Impact alert to the primary chat.
+    pub async fn send_news_impact_alert(
+        &self,
+        record: &NewsImpactRecord,
+        stage: &str,
+    ) -> Result<i64, String> {
+        let text = Self::format_news_impact_message(record, stage);
+        self.send_html_message(&text).await
+    }
+
+    /// Send the advisory News Impact alert to an explicit chat list (scalp).
+    pub async fn send_news_impact_alert_to_chats(
+        &self,
+        record: &NewsImpactRecord,
+        stage: &str,
+        chat_ids: &[String],
+    ) -> Result<Vec<(String, i64)>, String> {
+        if chat_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text = Self::format_news_impact_message(record, stage);
+        self.send_html_message_to_chats(&text, chat_ids).await
+    }
+
     /// Escape các ký tự đặc biệt của Telegram HTML parse mode.
     /// Bắt buộc với mọi dữ liệu động (ticker, comment webhook, ghi chú phân tích),
     /// nếu không Telegram sẽ trả `400 Bad Request: can't parse entities`.
@@ -562,18 +670,68 @@ impl TelegramNotifier {
 
     /// Định dạng cảnh báo phân kỳ RSI — advisory, không chứa entry/SL/TP.
     pub fn format_divergence_message(alert: &DivergenceAlert) -> String {
-        let direction = Self::escape_html(&alert.direction.trim().to_uppercase());
         let timeframe = Self::escape_html(&alert.timeframe);
         let symbol = Self::escape_html(&alert.symbol);
-        let note = Self::escape_html(&alert.note);
+        let bias = if alert.direction.trim().eq_ignore_ascii_case("BEARISH") {
+            "GIẢM"
+        } else {
+            "TĂNG"
+        };
+        let hidden = alert.kind.trim().eq_ignore_ascii_case("HIDDEN");
+        let kind = if hidden { "ẨN " } else { "" };
+        let note = Self::escape_html(if alert.meaning.trim().is_empty() {
+            &alert.note
+        } else {
+            &alert.meaning
+        });
+        let mtf = Self::escape_html(&alert.mtf_context);
+        let action = Self::escape_html(&alert.action_bias);
+        let confirmation = Self::escape_html(&alert.confirmation);
+
+        let legs = match (
+            alert.price_first,
+            alert.price_second,
+            alert.rsi_first,
+            alert.rsi_second,
+        ) {
+            (Some(price_first), Some(price_second), Some(rsi_first), Some(rsi_second)) => {
+                let leg_label = match alert.leg.trim().to_lowercase().as_str() {
+                    "high" => "Giá (đỉnh):",
+                    "low" => "Giá (đáy):",
+                    _ => "Giá:",
+                };
+                format!(
+                    "{leg_label} {:.2} → {:.2}\nRSI: {:.1} → {:.1}\n",
+                    price_first, price_second, rsi_first, rsi_second
+                )
+            }
+            _ => String::new(),
+        };
+
+        let context_line = if mtf.trim().is_empty() {
+            String::new()
+        } else {
+            format!("{mtf}\n")
+        };
+        let action_line = if action.trim().is_empty() {
+            String::new()
+        } else {
+            format!("Ưu tiên: {action}\n")
+        };
+        let confirmation_line = if confirmation.trim().is_empty() {
+            String::new()
+        } else {
+            format!("{confirmation}\n")
+        };
 
         format!(
-            "⚠️ <b>CẢNH BÁO PHÂN KỲ {}</b> · {}\n\
-             {} · Giá {:.2}\n\
+            "⚠️ <b>PHÂN KỲ {kind}{bias}</b> · {timeframe}\n\
+             {symbol} · Giá {:.2}\n\
              RSI(14): {:.1}\n\
-             {}\n\
-             Đây là cảnh báo động lượng, KHÔNG phải điểm entry.",
-            direction, timeframe, symbol, alert.price, alert.rsi, note
+             {legs}{note}\n\
+             {context_line}{action_line}{confirmation_line}\
+             Cảnh báo động lượng — không phải điểm entry.",
+            alert.price, alert.rsi
         )
     }
 
@@ -997,8 +1155,20 @@ impl TelegramNotifier {
     /// Daily View header + full Market View. AI is mandatory for daily slots;
     /// when the provider is unavailable, the deterministic plan is still sent
     /// with an explicit warning.
-    pub fn format_daily_view_message(outlook: &MarketOutlook, slot: u32) -> String {
-        let mut message = format!("📅 <b>DAILY VIEW — {slot:02}:00 VN</b>\n");
+    pub fn format_daily_view_message(
+        outlook: &MarketOutlook,
+        slot: &str,
+        data_as_of: &str,
+        carry_note: Option<&str>,
+    ) -> String {
+        let mut message = format!(
+            "📅 <b>DAILY VIEW — {slot} VN</b>\n\
+             📊 <b>Nến M15 đến:</b> <code>{}</code>\n",
+            Self::escape_html(data_as_of)
+        );
+        if let Some(note) = carry_note.filter(|note| !note.trim().is_empty()) {
+            message.push_str(&format!("🔁 <b>Carry:</b> {}\n", Self::escape_html(note)));
+        }
         message.push_str(&Self::format_market_view_message(outlook));
         if outlook.strategist.is_none() {
             message.push_str("\n🧠 <b>AI Strategist</b>: unavailable — deterministic view only.");
@@ -1008,13 +1178,25 @@ impl TelegramNotifier {
 
     /// Compact no-plan message for a daily slot where PRIMARY is missing,
     /// invalid, or below the 60% confidence threshold. Contains no levels.
-    pub fn format_daily_view_no_plan(slot: u32, reason: &str) -> String {
+    pub fn format_daily_view_no_plan(
+        slot: &str,
+        reason: &str,
+        data_as_of: &str,
+        carry_note: Option<&str>,
+    ) -> String {
+        let carry_line = carry_note
+            .filter(|note| !note.trim().is_empty())
+            .map(|note| format!("🔁 <b>Carry:</b> {}\n", Self::escape_html(note)))
+            .unwrap_or_default();
         format!(
-            "📅 <b>DAILY VIEW — {slot:02}:00 VN</b>\n\
+            "📅 <b>DAILY VIEW — {slot} VN</b>\n\
+             📊 <b>Nến M15 đến:</b> <code>{}</code>\n\
+             {carry_line}\
              ⛔ <b>NO QUALIFIED PLAN</b>\n\
              Lý do: {}\n\
              Không có Entry/SL/TP. Bot tiếp tục theo dõi.\n\
              ⚠️ DISCRETIONARY; KHÔNG PHẢI SNIPER SIGNAL.",
+            Self::escape_html(data_as_of),
             Self::escape_html(&truncate_chars(reason, 300))
         )
     }
@@ -1149,8 +1331,14 @@ impl TelegramNotifier {
         self.send_html_message(&message_text).await
     }
 
-    pub async fn send_daily_view(&self, outlook: &MarketOutlook, slot: u32) -> Result<i64, String> {
-        let message_text = Self::format_daily_view_message(outlook, slot);
+    pub async fn send_daily_view(
+        &self,
+        outlook: &MarketOutlook,
+        slot: &str,
+        data_as_of: &str,
+        carry_note: Option<&str>,
+    ) -> Result<i64, String> {
+        let message_text = Self::format_daily_view_message(outlook, slot, data_as_of, carry_note);
         self.send_html_message(&message_text).await
     }
 
@@ -1159,10 +1347,12 @@ impl TelegramNotifier {
     pub async fn send_daily_view_with_actionable_extra(
         &self,
         outlook: &MarketOutlook,
-        slot: u32,
+        slot: &str,
+        data_as_of: &str,
+        carry_note: Option<&str>,
         extra_chat_ids: &[String],
     ) -> Result<i64, String> {
-        let message_text = Self::format_daily_view_message(outlook, slot);
+        let message_text = Self::format_daily_view_message(outlook, slot, data_as_of, carry_note);
         let primary = self.send_html_message(&message_text).await?;
         if daily_view_is_actionable(outlook) && !extra_chat_ids.is_empty() {
             if let Err(err) = self
@@ -1175,8 +1365,14 @@ impl TelegramNotifier {
         Ok(primary)
     }
 
-    pub async fn send_daily_view_no_plan(&self, slot: u32, reason: &str) -> Result<i64, String> {
-        let message_text = Self::format_daily_view_no_plan(slot, reason);
+    pub async fn send_daily_view_no_plan(
+        &self,
+        slot: &str,
+        reason: &str,
+        data_as_of: &str,
+        carry_note: Option<&str>,
+    ) -> Result<i64, String> {
+        let message_text = Self::format_daily_view_no_plan(slot, reason, data_as_of, carry_note);
         self.send_html_message(&message_text).await
     }
 
@@ -2179,7 +2375,9 @@ impl TelegramNotifier {
             Self::escape_html(&panorama.structure.state),
             Self::escape_html(&panorama.session)
         ));
-        lines.push("⏱ <b>Session rule:</b> split 07:00–20:00 + 22:00–05:00 VN (20:00–22:00 OUT by design).".to_string());
+        lines.push(
+            "⏱ <b>Session rule:</b> split 07:00–05:00 VN (05:00–07:00 OUT by design).".to_string(),
+        );
         lines.push(
             "⚡ <b>Setup alerts:</b> rebuild trên nến M15 đã đóng; Daily View levels có thể freeze theo slot."
                 .to_string(),
@@ -2456,6 +2654,19 @@ impl TelegramNotifier {
             None => String::new(),
         };
 
+        let conflict_block = if result.conflicts.is_empty() {
+            String::new()
+        } else {
+            let mut block = "⚠️ <b>CONFLICTS / ADVISORIES</b>".to_string();
+            for line in &result.conflicts {
+                block.push_str(&format!(
+                    "\n• {}",
+                    Self::escape_html(&truncate_chars(line, 300))
+                ));
+            }
+            block
+        };
+
         let panorama_block = result
             .panorama
             .as_ref()
@@ -2477,8 +2688,9 @@ impl TelegramNotifier {
              Action: <b>{action}</b> · confidence {confidence_text}\n\
              Selected scenario: {}\n\
              Reason: {reason}\n\
-             {panorama_block}\n\
              {plan_block}\n\
+             {conflict_block}\n\
+             {panorama_block}\n\
              {macro_line}\n\
              {volume_line}\n\
              {strategist_block}",
@@ -2615,7 +2827,7 @@ impl TelegramNotifier {
         Ok(primary)
     }
 
-    /// Định dạng briefing thông tin trước phiên Âu/Mỹ (không phải tín hiệu vào lệnh).
+    /// Định dạng briefing thông tin theo Daily View (không phải tín hiệu vào lệnh).
     pub fn format_session_alert(briefing: &SessionBriefing) -> String {
         let session_name = Self::escape_html(briefing.session.display_name());
         let lead_label = if briefing.lead_minutes == 60 {
@@ -2623,10 +2835,31 @@ impl TelegramNotifier {
         } else {
             format!("{} PHÚT", briefing.lead_minutes)
         };
+        let title = match briefing.session {
+            TradingSession::Morning => "🌅 <b>[MORNING BRIEFING] PHIÊN SÁNG (ASIA)</b>".to_string(),
+            TradingSession::NewYork => {
+                format!("🌍 <b>[PRE-SESSION BRIEFING] {} TRƯỚC NYSE</b>", lead_label)
+            }
+            _ => format!(
+                "🌍 <b>[PRE-SESSION BRIEFING] {} TRƯỚC {}</b>",
+                lead_label, session_name
+            ),
+        };
 
         let data_source = Self::escape_html(&briefing.data_source);
         let open_local = Self::escape_html(&briefing.open_local_label);
         let open_vn = Self::escape_html(&briefing.open_vn_label);
+        let data_as_of = Self::escape_html(&briefing.data_as_of_label);
+        let timing_line = briefing
+            .session_timing_note
+            .as_deref()
+            .map(|note| {
+                format!(
+                    "🏦 <b>Mốc phiên Mỹ:</b> <code>{}</code>",
+                    Self::escape_html(note)
+                )
+            })
+            .unwrap_or_default();
         let trend = Self::escape_html(&briefing.trend_bias.to_string());
 
         let support = Self::format_session_zone(briefing.nearest_support.as_ref());
@@ -2656,10 +2889,12 @@ impl TelegramNotifier {
         );
 
         format!(
-            "🌍 <b>[PRE-SESSION BRIEFING] {} TRƯỚC {}</b>\n\
+            "{}\n\
             ━━━━━━━━━━━━━━━━━━━━━━\n\
             🕒 <b>Mở phiên (local):</b> <code>{}</code>\n\
             🇻🇳 <b>Giờ Việt Nam:</b> <code>{}</code>\n\
+            {}\n\
+            📊 <b>Nến M15 đến:</b> <code>{}</code>\n\
             💵 <b>Giá hiện tại:</b> <code>${:.2}</code> | 📡 <code>{}</code>\n\
             📈 <b>EMA50:</b> <code>${:.2}</code> | <b>EMA200:</b> <code>${:.2}</code>\n\
             🧭 <b>Xu hướng:</b> {}\n\
@@ -2669,12 +2904,13 @@ impl TelegramNotifier {
             {}\n\
             {}\n\
             ━━━━━━━━━━━━━━━━━━━━━━\n\
-            ⚠️ <i>Đây chỉ là briefing tham khảo trước phiên, KHÔNG phải lệnh vào trực tiếp. Hãy chờ tín hiệu Sniper từ bot.</i>\n\
+            ⚠️ <i>Đây chỉ là briefing tham khảo, KHÔNG phải lệnh vào trực tiếp. Hãy chờ tín hiệu Sniper từ bot.</i>\n\
             ⚡ <i>Engine: Rust Gold Signal Bot v1.0 (Tokio/Axum)</i>",
-            lead_label,
-            session_name,
+            title,
             open_local,
             open_vn,
+            timing_line,
+            data_as_of,
             briefing.current_price,
             data_source,
             briefing.ema50,
@@ -2687,9 +2923,33 @@ impl TelegramNotifier {
         )
     }
 
-    fn format_session_zone(zone: Option<&SupportResistanceZone>) -> String {
+    fn format_session_zone(zone: Option<&BriefZone>) -> String {
         match zone {
-            Some(zone) => format!("${:.2} ({} lần chạm)", zone.price, zone.touch_count),
+            Some(zone) => {
+                let last_touch = zone
+                    .last_touch
+                    .map(|at| {
+                        format!(
+                            " · lần cuối {}",
+                            (at + Duration::hours(7)).format("%d/%m %H:%M")
+                        )
+                    })
+                    .unwrap_or_default();
+                let testing = if zone.testing_now {
+                    " · đang test"
+                } else {
+                    ""
+                };
+                format!(
+                    "${:.2}–${:.2} ({} lần chạm · {}{}{})",
+                    zone.min_price,
+                    zone.max_price,
+                    zone.touch_count,
+                    zone.timeframe,
+                    last_touch,
+                    testing
+                )
+            }
             None => "Chưa xác định".to_string(),
         }
     }
@@ -2743,10 +3003,17 @@ impl TelegramNotifier {
 
     /// Định dạng tin nhắn cập nhật kết quả TP1/TP2/SL.
     pub fn format_outcome_message(signal: &Signal) -> String {
+        let invalidated = signal
+            .cancel_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("Invalidation:"));
         let (icon, label) = match signal.status {
             SignalStatus::Target1Hit => ("✅", "TP1 HIT"),
+            SignalStatus::Target1Closed if invalidated => ("✅", "TP1 CLOSED (runner invalidated)"),
+            SignalStatus::Target1Closed => ("✅", "TP1 CLOSED (runner BE+1)"),
             SignalStatus::Target2Hit => ("🚀", "TP2 HIT"),
             SignalStatus::StopLossHit => ("🛑", "STOP LOSS HIT"),
+            SignalStatus::Cancelled if invalidated => ("⚠️", "INVALIDATED"),
             SignalStatus::Cancelled => ("⚪", "CANCELLED"),
             SignalStatus::Active => ("ℹ️", "UPDATE"),
         };
@@ -2754,13 +3021,20 @@ impl TelegramNotifier {
         let risk = (signal.entry_price - signal.stop_loss).abs();
         let r = if risk > f64::EPSILON {
             match signal.status {
-                SignalStatus::Target1Hit => {
+                SignalStatus::Target1Hit | SignalStatus::Target1Closed => {
                     (signal.take_profit_1 - signal.entry_price).abs() / risk
                 }
                 SignalStatus::Target2Hit => {
                     (signal.take_profit_2 - signal.entry_price).abs() / risk
                 }
                 SignalStatus::StopLossHit => -1.0,
+                SignalStatus::Cancelled => signal
+                    .exit_price
+                    .map(|exit| match signal.signal_type {
+                        SignalType::Buy => (exit - signal.entry_price) / risk,
+                        SignalType::Sell => (signal.entry_price - exit) / risk,
+                    })
+                    .unwrap_or(0.0),
                 _ => 0.0,
             }
         } else {
@@ -2793,11 +3067,33 @@ impl TelegramNotifier {
                 )
             })
             .unwrap_or_default();
+        let strategy_label = if signal.dedup_key.starts_with("RSI50SWING_") {
+            "RSI50 SWING · "
+        } else if signal.dedup_key.starts_with("SWINGLIVE_") {
+            "SWING VIEW · "
+        } else {
+            ""
+        };
+        let source_line = if signal.dedup_key.starts_with("DAILY_")
+            || signal.dedup_key.starts_with("RSI50SWING_")
+            || signal.dedup_key.starts_with("SWINGLIVE_")
+        {
+            signal
+                .price_action_notes
+                .lines()
+                .next()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| format!("📌 {}\n", Self::escape_html(&truncate_chars(line, 220))))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
 
         format!(
-            "{} <b>{} | {} {}</b>\n\
+            "{} <b>{}{} | {} {}</b>\n\
              ━━━━━━━━━━━━━━━━━━━━━━\n\
              🆔 <code>{}</code>\n\
+             {source_line}\
              💵 Entry: <code>${:.2}</code>\n\
              🎯 TP1: <code>${:.2}</code> | 🚀 TP2: <code>${:.2}</code> | 🛑 SL: <code>${:.2}</code>\n\
              📊 Kết quả: <b>{:+.2}R</b>\n\
@@ -2807,6 +3103,7 @@ impl TelegramNotifier {
              ━━━━━━━━━━━━━━━━━━━━━━\n\
              ⚠️ <i>Quản lý rủi ro kỷ luật. Đây không phải lời khuyên đầu tư.</i>",
             icon,
+            strategy_label,
             label,
             Self::escape_html(&signal.symbol),
             signal.signal_type,
@@ -2845,6 +3142,127 @@ impl TelegramNotifier {
         let msg_id = self.send_message_with_retry(&payload, "outcome").await?;
         info!("✅ Đã gửi outcome Telegram! Message ID: {}", msg_id);
         Ok(msg_id)
+    }
+
+    /// Daily View signal message, scalp-only. `citation` must state exactly
+    /// which Daily View/slot/scenario produced the signal.
+    pub fn format_daily_signal_message(signal: &Signal, citation: &str) -> String {
+        let symbol = Self::escape_html(&signal.symbol);
+        let side = signal.signal_type.as_str();
+        let citation = Self::escape_html(citation);
+        let levels = format!(
+            "Entry <code>{:.2}</code> · SL <code>{:.2}</code> · TP1 <code>{:.2}</code> · TP2 <code>{:.2}</code>",
+            signal.entry_price,
+            signal.stop_loss,
+            signal.take_profit_1,
+            signal.take_profit_2
+        );
+        format!(
+            "🎯 <b>DAILY VIEW SIGNAL — {symbol} {side}</b>\n{citation}\n\n{levels}\nR:R TP2 <b>1:{:.2}</b> · Confluence {}%\n\n⚠️ View-only: không lot/risk/account %, không auto-trade; không phải lệnh tự động.",
+            signal.risk_reward_ratio,
+            signal.confluence_score
+        )
+    }
+
+    /// RSI50 Swing live view-only signal. Separate title from Daily View and
+    /// from the legacy GOLD SIGNAL stream.
+    pub fn format_rsi50_swing_signal_message(signal: &Signal, citation: &str) -> String {
+        let symbol = Self::escape_html(&signal.symbol);
+        let side = signal.signal_type.as_str();
+        let citation = Self::escape_html(citation);
+        format!(
+            "⚡ <b>RSI50 SWING SIGNAL — {symbol} {side}</b>\n{citation}\n\n\
+             Entry <code>{:.2}</code> · SL <code>{:.2}</code> · TP1 <code>{:.2}</code> · TP2 <code>{:.2}</code>\n\
+             R:R TP2 <b>1:{:.2}</b> · Structural swing SL/TP · no time cap\n\n\
+             ⚠️ View-only: không lot/risk/account %, không auto-trade; stream song song Daily View.",
+            signal.entry_price,
+            signal.stop_loss,
+            signal.take_profit_1,
+            signal.take_profit_2,
+            signal.risk_reward_ratio
+        )
+    }
+
+    /// GOLD SIGNAL — SWING VIEW: live view-only legacy scanner signal.
+    pub fn format_swing_view_signal_message(signal: &Signal) -> String {
+        let icon = match signal.signal_type {
+            SignalType::Buy => "🟢",
+            SignalType::Sell => "🔴",
+        };
+        let symbol = Self::escape_html(&signal.symbol);
+        let side = signal.signal_type.as_str();
+        let note = Self::escape_html(&signal.price_action_notes);
+        format!(
+            "💥 <b>GOLD SIGNAL — SWING VIEW | {symbol}</b>\n\
+             ━━━━━━━━━━━━━━━━━━━━━━\n\
+             {icon} <b>{side}</b> · <code>{}</code>\n\
+             Entry <code>{:.2}</code> · SL <code>{:.2}</code> · TP1 <code>{:.2}</code> · TP2 <code>{:.2}</code>\n\
+             R:R TP2 <b>1:{:.2}</b> · Structural swing SL/TP\n\
+             • {}\n\
+             ━━━━━━━━━━━━━━━━━━━━━━\n\
+             ⚠️ View-only: không lot/risk/account %, không auto-trade.",
+            signal.timeframe,
+            signal.entry_price,
+            signal.stop_loss,
+            signal.take_profit_1,
+            signal.take_profit_2,
+            signal.risk_reward_ratio,
+            note
+        )
+    }
+
+    /// Send GOLD SIGNAL — SWING VIEW to the scalp channel only.
+    pub async fn send_swing_view_signal_alert(
+        &self,
+        signal: &Signal,
+        chat_ids: &[String],
+    ) -> Result<Vec<(String, i64)>, String> {
+        if chat_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text = Self::format_swing_view_signal_message(signal);
+        self.send_html_message_to_chats(&text, chat_ids).await
+    }
+
+    /// Send an RSI50 Swing signal to the scalp channel only.
+    pub async fn send_rsi50_swing_signal_alert(
+        &self,
+        signal: &Signal,
+        citation: &str,
+        chat_ids: &[String],
+    ) -> Result<Vec<(String, i64)>, String> {
+        if chat_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text = Self::format_rsi50_swing_signal_message(signal, citation);
+        self.send_html_message_to_chats(&text, chat_ids).await
+    }
+
+    /// Send a Daily View signal to the scalp channel only.
+    pub async fn send_daily_signal_alert(
+        &self,
+        signal: &Signal,
+        citation: &str,
+        chat_ids: &[String],
+    ) -> Result<Vec<(String, i64)>, String> {
+        if chat_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text = Self::format_daily_signal_message(signal, citation);
+        self.send_html_message_to_chats(&text, chat_ids).await
+    }
+
+    /// Send a Daily View outcome to the scalp channel only.
+    pub async fn send_outcome_alert_to_chats(
+        &self,
+        signal: &Signal,
+        chat_ids: &[String],
+    ) -> Result<Vec<(String, i64)>, String> {
+        if signal.status == SignalStatus::Active || chat_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let text = Self::format_outcome_message(signal);
+        self.send_html_message_to_chats(&text, chat_ids).await
     }
 
     /// Gửi tin nhắn kiểm tra kết nối (Test Connection)
@@ -3065,7 +3483,7 @@ mod tests {
     use crate::news_filter::ImpactLevel;
     use crate::scenarios::ScenarioMarket;
     use crate::session_alerts::TradingSession;
-    use chrono::{Duration, Utc};
+    use chrono::{Duration, TimeZone, Utc};
 
     fn sample_signal() -> Signal {
         Signal {
@@ -3097,6 +3515,8 @@ mod tests {
             is_simulated: false,
             confluence_score: 90,
             outcome_at: None,
+            invalidation_price: None,
+            exit_price: None,
             entry_type: EntryType::Market,
             candle_close_price: 2684.50,
             live_market_price: Some(2684.50),
@@ -3141,6 +3561,19 @@ mod tests {
     }
 
     #[test]
+    fn daily_outcome_keeps_the_daily_view_citation() {
+        let mut signal = sample_signal();
+        signal.dedup_key = "DAILY_XAUUSD_M15_2026-11-26_1400_bearish_breakdown".to_string();
+        signal.price_action_notes =
+            "Nguồn: Daily View 14:00 26/11/2026 (London brief) · PRIMARY · bearish_breakdown"
+                .to_string();
+        signal.status = SignalStatus::Target1Hit;
+        signal.outcome_at = Some(Utc::now());
+        let message = TelegramNotifier::format_outcome_message(&signal);
+        assert!(message.contains("📌 Nguồn: Daily View 14:00"));
+    }
+
+    #[test]
     fn format_outcome_message_includes_cancel_reason() {
         let mut signal = sample_signal();
         signal.status = SignalStatus::Cancelled;
@@ -3152,6 +3585,52 @@ mod tests {
         assert!(message.contains("CANCELLED"));
         assert!(message.contains("Max overshoot"));
         assert!(message.contains("Lý do:"));
+    }
+
+    #[test]
+    fn swing_view_signal_has_its_own_title() {
+        let mut signal = sample_signal();
+        signal.dedup_key = "SWINGLIVE_1_SELL".to_string();
+        signal.signal_type = SignalType::Sell;
+        let text = TelegramNotifier::format_swing_view_signal_message(&signal);
+        assert!(text.contains("GOLD SIGNAL — SWING VIEW"));
+        assert!(text.contains("Structural swing SL/TP"));
+        assert!(text.contains("View-only"));
+        assert!(!text.contains("RSI50 SWING"));
+    }
+
+    #[test]
+    fn swing_view_outcome_has_its_own_prefix() {
+        let mut signal = sample_signal();
+        signal.dedup_key = "SWINGLIVE_1_SELL".to_string();
+        signal.status = SignalStatus::Target2Hit;
+        signal.outcome_at = Some(Utc::now());
+        let text = TelegramNotifier::format_outcome_message(&signal);
+        assert!(text.contains("SWING VIEW · TP2 HIT"));
+    }
+
+    #[test]
+    fn rsi50_swing_signal_has_its_own_title() {
+        let mut signal = sample_signal();
+        signal.dedup_key = "RSI50SWING_1_BUY".to_string();
+        let text = TelegramNotifier::format_rsi50_swing_signal_message(
+            &signal,
+            "Nguồn: RSI50 Swing · H4 divergence",
+        );
+        assert!(text.contains("RSI50 SWING SIGNAL — XAU/USD BUY"));
+        assert!(text.contains("Structural swing SL/TP"));
+        assert!(!text.contains("DAILY VIEW SIGNAL"));
+        assert!(!text.contains("GOLD SIGNAL ALERT"));
+    }
+
+    #[test]
+    fn rsi50_swing_outcome_has_its_own_prefix() {
+        let mut signal = sample_signal();
+        signal.dedup_key = "RSI50SWING_1_BUY".to_string();
+        signal.status = SignalStatus::Target1Hit;
+        signal.outcome_at = Some(Utc::now());
+        let text = TelegramNotifier::format_outcome_message(&signal);
+        assert!(text.contains("RSI50 SWING · TP1 HIT"));
     }
 
     #[test]
@@ -3349,29 +3828,41 @@ mod tests {
             dedup_key: "SESSION_LONDON_2026-11-09".to_string(),
             open_local_label: "08:00 Europe/London (GMT)".to_string(),
             open_vn_label: "15:00 VN (UTC+7)".to_string(),
-            lead_minutes: 60,
+            lead_minutes: 5,
             current_price: 2684.50,
             data_source: "SRC<&>".to_string(),
+            data_as_of_label: "14:45 VN (07:45 UTC)".to_string(),
+            session_timing_note: None,
             ema50: 2678.20,
             ema200: 2650.90,
             trend_bias: MacroBias::Bullish,
-            nearest_support: Some(SupportResistanceZone {
+            nearest_support: Some(BriefZone {
                 level_type: ZoneType::Support,
                 price: 2670.00,
                 min_price: 2668.00,
                 max_price: 2672.00,
                 touch_count: 3,
                 timeframe: Timeframe::M15,
-                strength_score: 0.75,
+                last_touch: Some(
+                    Utc.with_ymd_and_hms(2026, 11, 30, 6, 15, 0)
+                        .single()
+                        .unwrap(),
+                ),
+                testing_now: false,
             }),
-            nearest_resistance: Some(SupportResistanceZone {
+            nearest_resistance: Some(BriefZone {
                 level_type: ZoneType::Resistance,
                 price: 2695.00,
                 min_price: 2693.00,
                 max_price: 2697.00,
                 touch_count: 2,
                 timeframe: Timeframe::M15,
-                strength_score: 0.5,
+                last_touch: Some(
+                    Utc.with_ymd_and_hms(2026, 11, 29, 22, 45, 0)
+                        .single()
+                        .unwrap(),
+                ),
+                testing_now: false,
             }),
             upcoming_events: vec![EconomicEvent {
                 id: "EVT-CPI".to_string(),
@@ -3392,9 +3883,12 @@ mod tests {
         let briefing = sample_session_briefing();
         let message = TelegramNotifier::format_session_alert(&briefing);
 
-        assert!(message.contains("PRE-SESSION BRIEFING] 1 GIỜ TRƯỚC PHIÊN ÂU (LONDON)"));
+        assert!(message.contains("PRE-SESSION BRIEFING] 5 PHÚT TRƯỚC PHIÊN ÂU (LONDON)"));
         assert!(message.contains("08:00 Europe/London (GMT)"));
         assert!(message.contains("15:00 VN (UTC+7)"));
+        assert!(message.contains("Nến M15 đến:</b> <code>14:45 VN (07:45 UTC)</code>"));
+        assert!(message.contains("$2668.00–$2672.00 (3 lần chạm · M15 · lần cuối 30/11 13:15)"));
+        assert!(message.contains("$2693.00–$2697.00 (2 lần chạm · M15 · lần cuối 30/11 05:45)"));
         assert!(message.contains("$2684.50"));
         assert!(message.contains("SRC&lt;&amp;&gt;"));
         assert!(message.contains("US &lt;CPI&gt; &amp; &lt;script&gt;"));
@@ -3422,17 +3916,61 @@ mod tests {
         assert!(message.contains("Không có tin đỏ trong 12h tới"));
     }
 
+    #[test]
+    fn format_morning_session_alert_uses_morning_title() {
+        let mut briefing = sample_session_briefing();
+        briefing.session = TradingSession::Morning;
+        briefing.dedup_key = "SESSION_MORNING_2026-11-09".to_string();
+        briefing.open_local_label = "07:00 Asia/Ho_Chi_Minh (+07)".to_string();
+        briefing.open_vn_label = "07:00 VN (UTC+7)".to_string();
+
+        let message = TelegramNotifier::format_session_alert(&briefing);
+        assert!(message.contains("[MORNING BRIEFING] PHIÊN SÁNG (ASIA)"));
+        assert!(!message.contains("PRE-SESSION BRIEFING"));
+        assert!(message.contains("07:00 Asia/Ho_Chi_Minh"));
+    }
+
+    #[test]
+    fn format_new_york_session_alert_shows_fx_data_and_nyse() {
+        let mut briefing = sample_session_briefing();
+        briefing.session = TradingSession::NewYork;
+        briefing.dedup_key = "SESSION_NEW_YORK_2026-11-09".to_string();
+        briefing.open_local_label = "09:30 America/New_York (EST)".to_string();
+        briefing.open_vn_label = "21:30 VN (UTC+7)".to_string();
+        briefing.session_timing_note =
+            Some("FX NY mở 20:00 · Tin Mỹ 20:30 · NYSE 21:30".to_string());
+
+        let message = TelegramNotifier::format_session_alert(&briefing);
+        assert!(message.contains("PRE-SESSION BRIEFING] 5 PHÚT TRƯỚC NYSE"));
+        assert!(message
+            .contains("Mốc phiên Mỹ:</b> <code>FX NY mở 20:00 · Tin Mỹ 20:30 · NYSE 21:30</code>"));
+    }
+
     fn sample_divergence_alert() -> DivergenceAlert {
         DivergenceAlert {
             id: "DIV-H4-Bearish-1".to_string(),
             symbol: "XAU/USD".to_string(),
             timeframe: "H4".to_string(),
             direction: "Bearish".to_string(),
+            kind: "Regular".to_string(),
+            variant: "Bearish".to_string(),
             price: 2412.34,
             rsi: 68.2,
             candle_timestamp: 1_700_000_000_000,
             detected_at: Utc::now(),
-            note: "Giá tạo đỉnh cao hơn nhưng RSI tạo đỉnh thấp hơn.".to_string(),
+            note: "Giá tạo đỉnh cao hơn nhưng RSI tạo đỉnh thấp hơn — cảnh báo đảo chiều giảm."
+                .to_string(),
+            meaning: "Giá tạo đỉnh cao hơn nhưng RSI tạo đỉnh thấp hơn — cảnh báo đảo chiều giảm."
+                .to_string(),
+            mtf_context: "Vai trò: H4 định hướng · Bias: D1 BEARISH · H4 BEARISH · H1 BEARISH\nDivergence cùng lúc: M15 Bearish (cùng hướng)"
+                .to_string(),
+            action_bias: "Canh SELL thuận H4; chờ M15 CHoCH.".to_string(),
+            confirmation: "Chờ M15 CHoCH + FVG/EMA retest.".to_string(),
+            price_first: Some(2410.0),
+            price_second: Some(2412.34),
+            rsi_first: Some(72.0),
+            rsi_second: Some(68.2),
+            leg: "high".to_string(),
         }
     }
 
@@ -3440,15 +3978,36 @@ mod tests {
     fn format_divergence_message_is_advisory_and_has_no_entry_levels() {
         let message = TelegramNotifier::format_divergence_message(&sample_divergence_alert());
 
-        assert!(message.contains("CẢNH BÁO PHÂN KỲ BEARISH"));
+        assert!(message.contains("PHÂN KỲ GIẢM"));
         assert!(message.contains("· H4"));
         assert!(message.contains("XAU/USD · Giá 2412.34"));
         assert!(message.contains("RSI(14): 68.2"));
-        assert!(message.contains("Giá tạo đỉnh cao hơn nhưng RSI tạo đỉnh thấp hơn."));
-        assert!(message.contains("KHÔNG phải điểm entry"));
+        assert!(message.contains("Giá (đỉnh): 2410.00 → 2412.34"));
+        assert!(message.contains("RSI: 72.0 → 68.2"));
+        assert!(message.contains("Giá tạo đỉnh cao hơn nhưng RSI tạo đỉnh thấp hơn"));
+        assert!(message.contains("Vai trò: H4 định hướng"));
+        assert!(message.contains("Ưu tiên: Canh SELL thuận H4"));
+        assert!(message.contains("không phải điểm entry"));
         assert!(!message.contains("Entry ("));
         assert!(!message.contains("Stop Loss"));
         assert!(!message.contains("Take Profit"));
+    }
+
+    #[test]
+    fn format_divergence_message_marks_hidden_continuation() {
+        let mut alert = sample_divergence_alert();
+        alert.kind = "Hidden".to_string();
+        alert.variant = "HiddenBearish".to_string();
+        alert.meaning =
+            "Giá tạo đỉnh thấp hơn nhưng RSI tạo đỉnh cao hơn — cảnh báo tiếp diễn giảm."
+                .to_string();
+        alert.action_bias = "Canh SELL thuận trend giảm; hidden bearish tiếp diễn.".to_string();
+
+        let message = TelegramNotifier::format_divergence_message(&alert);
+
+        assert!(message.contains("PHÂN KỲ ẨN GIẢM"));
+        assert!(message.contains("tiếp diễn giảm"));
+        assert!(message.contains("Canh SELL thuận trend giảm"));
     }
 
     #[test]
@@ -3456,17 +4015,20 @@ mod tests {
         let mut alert = sample_divergence_alert();
         alert.symbol = "XAU<USD>&".to_string();
         alert.timeframe = "H4<script>".to_string();
-        alert.direction = "Bear<ish>".to_string();
-        alert.note = "a < b & c > d".to_string();
+        alert.meaning = "a < b & c > d".to_string();
+        alert.mtf_context = "H4 <bearish> & D1 > neutral".to_string();
+        alert.action_bias = "Canh <SELL> & chờ".to_string();
+        alert.confirmation = "a < b & c > d".to_string();
 
         let message = TelegramNotifier::format_divergence_message(&alert);
 
-        assert!(message.contains("BEAR&lt;ISH&gt;"));
         assert!(message.contains("H4&lt;script&gt;"));
         assert!(message.contains("XAU&lt;USD&gt;&amp;"));
         assert!(message.contains("a &lt; b &amp; c &gt; d"));
+        assert!(message.contains("H4 &lt;bearish&gt; &amp; D1 &gt; neutral"));
+        assert!(message.contains("Canh &lt;SELL&gt; &amp; chờ"));
         assert!(!message.contains("<script>"));
-        assert!(!message.contains("Bear<ish>"));
+        assert!(!message.contains("XAU<USD>"));
     }
 
     #[test]
@@ -3635,6 +4197,15 @@ mod tests {
             bot_state: BotState::MarketView,
             generated_at: "2026-11-17T03:00:00Z".to_string(),
             valid_until: "2026-11-17T04:00:00Z".to_string(),
+            data_as_of: None,
+            daily_view_sent_at: None,
+            plan_stale: false,
+            plan_carried_from: None,
+            plan_origin_generated_at: None,
+            plan_preview: false,
+            signal_stale: false,
+            signal_carried_from: None,
+            signal_origin_generated_at: None,
             plan_status: "ACTIVE".to_string(),
             structure: "TECHNICAL_PULLBACK".to_string(),
             market_view: "H4/H1 bearish, M15 hồi lên kháng cự.".to_string(),
@@ -3699,9 +4270,14 @@ mod tests {
 
     #[test]
     fn format_daily_view_no_plan_has_no_levels() {
-        let message =
-            TelegramNotifier::format_daily_view_no_plan(7, "PRIMARY confidence 55% < 60%.");
-        assert!(message.contains("DAILY VIEW — 07:00 VN"));
+        let message = TelegramNotifier::format_daily_view_no_plan(
+            "07:15",
+            "PRIMARY confidence 55% < 60%.",
+            "07:15 VN",
+            None,
+        );
+        assert!(message.contains("DAILY VIEW — 07:15 VN"));
+        assert!(message.contains("Nến M15 đến:</b> <code>07:15 VN</code>"));
         assert!(message.contains("NO QUALIFIED PLAN"));
         assert!(message.contains("55%"));
         assert!(message.contains("60%"));
@@ -3716,6 +4292,15 @@ mod tests {
             bot_state: BotState::NoTrade,
             generated_at: "2026-11-18T06:00:00Z".to_string(),
             valid_until: "2026-11-18T07:00:00Z".to_string(),
+            data_as_of: None,
+            daily_view_sent_at: None,
+            plan_stale: false,
+            plan_carried_from: None,
+            plan_origin_generated_at: None,
+            plan_preview: false,
+            signal_stale: false,
+            signal_carried_from: None,
+            signal_origin_generated_at: None,
             plan_status: "ACTIVE".to_string(),
             structure: "UNKNOWN".to_string(),
             market_view: "test".to_string(),
@@ -3733,8 +4318,15 @@ mod tests {
             strategist: None,
             score: None,
         };
-        let message = TelegramNotifier::format_daily_view_message(&outlook, 13);
-        assert!(message.contains("DAILY VIEW — 13:00 VN"));
+        let message = TelegramNotifier::format_daily_view_message(
+            &outlook,
+            "14:15",
+            "14:15 VN",
+            Some("Plan carry từ 2026-12-01:0700 — levels gốc; M15 close chỉ xác nhận."),
+        );
+        assert!(message.contains("DAILY VIEW — 14:15 VN"));
+        assert!(message.contains("Nến M15 đến:</b> <code>14:15 VN</code>"));
+        assert!(message.contains("Carry:</b> Plan carry từ 2026-12-01:0700"));
         assert!(message.contains("MARKET VIEW"));
         assert!(message.contains("AI Strategist"));
     }
@@ -3999,6 +4591,7 @@ mod tests {
             generated_at: "2026-11-12T00:00:00Z".to_string(),
             market_strategist: None,
             panorama: None,
+            conflicts: Vec::new(),
         }
     }
 
@@ -4023,6 +4616,23 @@ mod tests {
                 "missing message text: {expected}"
             );
         }
+    }
+
+    #[test]
+    fn format_entry_check_renders_conflict_block() {
+        let mut result = sample_entry_check_result();
+        result.conflicts = vec![
+            "CONFLICT: PRIMARY deterministic bullish_breakout vs AI Strategist bearish_breakdown."
+                .to_string(),
+            "SL reference sát support <3636.43>.".to_string(),
+        ];
+
+        let message = TelegramNotifier::format_entry_check(&result);
+
+        assert!(message.contains("⚠️ <b>CONFLICTS / ADVISORIES</b>"));
+        assert!(message.contains("CONFLICT: PRIMARY deterministic bullish_breakout"));
+        assert!(message.contains("SL reference sát support &lt;3636.43&gt;."));
+        assert!(!message.contains("<3636.43>"));
     }
 
     #[test]
@@ -4340,6 +4950,7 @@ mod tests {
             high_impact_events_today: vec!["CPI 20:30 UTC".to_string()],
             recommended_action: "Ưu tiên SELL tại kháng cự.".to_string(),
             updated_at: Utc::now(),
+            suggestion: None,
         }
     }
 
@@ -4531,5 +5142,90 @@ mod tests {
                 .expect("simulator"),
             1001
         );
+    }
+
+    fn sample_news_impact() -> NewsImpactRecord {
+        NewsImpactRecord {
+            event_id: "FF-20261125T1330-41".to_string(),
+            title: "Core CPI m/m".to_string(),
+            currency: "USD".to_string(),
+            impact: ImpactLevel::High,
+            scheduled_time: Utc
+                .with_ymd_and_hms(2026, 11, 25, 13, 30, 0)
+                .single()
+                .expect("valid time"),
+            actual: Some("0.4%".to_string()),
+            forecast: Some("0.3%".to_string()),
+            return_15m: Some(-32.087),
+            return_15m_pct: Some(-0.9145),
+            return_60m: Some(-37.932),
+            return_60m_pct: Some(-1.0811),
+            reaction: Reaction::Down,
+            usd: Some(crate::news_impact::UsdReaction {
+                symbol: "DX-Y.NYB".to_string(),
+                source: "YAHOO:DX-Y.NYB".to_string(),
+                return_15m_pct: Some(0.12),
+                return_60m_pct: Some(0.31),
+                reaction: Reaction::Up,
+                ..crate::news_impact::UsdReaction::default()
+            }),
+            ..NewsImpactRecord::default()
+        }
+    }
+
+    #[test]
+    fn daily_signal_message_cites_source_and_shows_view_only_levels() {
+        let mut signal = sample_signal();
+        signal.signal_type = SignalType::Sell;
+        signal.entry_price = 3489.45;
+        signal.stop_loss = 3509.45;
+        signal.take_profit_1 = 3469.45;
+        signal.take_profit_2 = 3439.45;
+        signal.risk_reward_ratio = 1.5;
+        signal.confluence_score = 80;
+        let citation = "Nguồn: Daily View 14:00 26/11/2026 (London brief) · PRIMARY · bearish_breakdown\nSlot: 14:00–20:30 VN · Trigger: M15 close 15:15 VN";
+        let message = TelegramNotifier::format_daily_signal_message(&signal, citation);
+        assert!(message.contains("DAILY VIEW SIGNAL — XAU/USD SELL"));
+        assert!(message.contains("Daily View 14:00 26/11/2026 (London brief)"));
+        assert!(message.contains("PRIMARY · bearish_breakdown"));
+        assert!(message.contains("3489.45"));
+        assert!(message.contains("3509.45"));
+        assert!(message.contains("View-only"));
+        assert!(message.contains("không auto-trade"));
+        assert!(
+            !message.contains("\n "),
+            "message lines must not keep source indentation"
+        );
+    }
+
+    #[test]
+    fn news_impact_message_labels_gold_and_usd_without_trade_levels() {
+        let record = sample_news_impact();
+        let message = TelegramNotifier::format_news_impact_message(&record, "60m");
+        assert!(message.contains("NEWS IMPACT"));
+        assert!(message.contains("Core CPI m/m"));
+        assert!(message.contains("CẬP NHẬT +60m"));
+        assert!(message.contains("VÀNG:</b> BEARISH"));
+        assert!(message.contains("USD/DXY:</b> BULLISH"));
+        assert!(message.contains("-32.09"));
+        assert!(message.contains("-0.91%"));
+        assert!(message.contains("+60m"));
+        assert!(message.contains("không phải Entry/SL/TP"));
+        assert!(!message.contains("Entry <code>"));
+        assert!(!message.contains("BUY / LONG"));
+        assert!(!message.contains("SELL / SHORT"));
+        assert!(
+            !message.contains("\n "),
+            "message lines must not keep source indentation"
+        );
+    }
+
+    #[test]
+    fn news_impact_message_escapes_event_title() {
+        let mut record = sample_news_impact();
+        record.title = "Core CPI <m/m> & revisions".to_string();
+        let message = TelegramNotifier::format_news_impact_message(&record, "15m");
+        assert!(message.contains("Core CPI &lt;m/m&gt; &amp; revisions"));
+        assert!(message.contains("SƠ BỘ +15m"));
     }
 }

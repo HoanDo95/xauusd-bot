@@ -82,6 +82,10 @@ pub struct EntryCheckResult {
     /// news. Present even when AI is disabled/unavailable.
     #[serde(default)]
     pub panorama: Option<MarketPanorama>,
+    /// Read-only conflict/advisory lines for this manual view. They never
+    /// change levels, scoring, signals or Telegram trade alerts.
+    #[serde(default)]
+    pub conflicts: Vec<String>,
 }
 
 fn action_signal_type(action: &str) -> Option<SignalType> {
@@ -358,6 +362,159 @@ pub(crate) fn select_entry_plan(
     }
 }
 
+/// Read-only conflict lines for `/start-entry` and the dashboard.
+///
+/// Exposes disagreements between the deterministic macro-first ranking, the
+/// advisory AI pick and the HTF structure. It never changes selection, levels,
+/// scoring or any trade signal.
+pub(crate) fn build_entry_conflicts(
+    panorama: Option<&MarketPanorama>,
+    scenarios: &ScenarioResponse,
+    strategist: Option<&StrategistView>,
+    plan: Option<&EntryPlan>,
+) -> Vec<String> {
+    let mut conflicts = Vec::new();
+
+    let deterministic_primary = scenarios
+        .scenarios
+        .iter()
+        .find(|scenario| scenario.role.eq_ignore_ascii_case("PRIMARY"));
+    if let (Some(primary), Some(view)) = (deterministic_primary, strategist) {
+        if let Some(ai_primary) = view
+            .primary_scenario_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            if !primary.id.eq_ignore_ascii_case(ai_primary) {
+                conflicts.push(format!(
+                    "CONFLICT: PRIMARY deterministic {} vs AI Strategist {} — AI chỉ advisory, không đổi levels.",
+                    primary.id, ai_primary
+                ));
+            }
+        }
+    }
+
+    let Some(panorama) = panorama else {
+        return conflicts;
+    };
+
+    let macro_bias = panorama
+        .macro_block
+        .as_ref()
+        .map(|block| block.bias.trim().to_uppercase())
+        .unwrap_or_default();
+    let d1 = panorama.structure.d1_bias.trim().to_uppercase();
+    let h4 = panorama.structure.h4_bias.trim().to_uppercase();
+    let macro_opposes_htf = (macro_bias == "BULLISH" && d1 == "BEARISH" && h4 == "BEARISH")
+        || (macro_bias == "BEARISH" && d1 == "BULLISH" && h4 == "BULLISH");
+    if macro_opposes_htf {
+        conflicts.push(format!(
+            "MACRO vs HTF: macro {macro_bias} nhưng D1 {d1} / H4 {h4} — ưu tiên cấu trúc HTF, không chase ngược trend."
+        ));
+        conflicts.push(
+            "RANKING: macro-first (ALIGNED +30 · H4 +20 · D1 0) — PRIMARY có thể ngược D1/H4; đổi ranking cần backtest."
+                .to_string(),
+        );
+        let htf_bias = d1.as_str();
+        if let Some(htf_scenario) = panorama
+            .scenarios
+            .iter()
+            .filter(|scenario| {
+                scenario.enabled && scenario.valid && scenario.bias.eq_ignore_ascii_case(htf_bias)
+            })
+            .min_by_key(|scenario| {
+                if scenario
+                    .scenario_id
+                    .eq_ignore_ascii_case("bearish_breakdown")
+                    || scenario
+                        .scenario_id
+                        .eq_ignore_ascii_case("bullish_breakout")
+                {
+                    0
+                } else {
+                    1
+                }
+            })
+        {
+            conflicts.push(format!(
+                "HTF REFERENCE: {} ({}) — thuận D1/H4; chỉ để canh, không phải signal.",
+                htf_scenario.scenario_id, htf_scenario.role
+            ));
+        }
+    }
+    if let Some(block) = panorama.macro_block.as_ref() {
+        if block.flow_quality.eq_ignore_ascii_case("DIVERGING") {
+            conflicts.push(format!(
+                "MACRO FLOW: DIVERGING — confidence {}% chỉ là context, không xác nhận hướng.",
+                block.confidence
+            ));
+        }
+    }
+
+    let h4_atr = panorama
+        .volatility
+        .h4_atr
+        .filter(|value| value.is_finite() && *value > 0.0);
+    let buffer = h4_atr.map(|atr| (atr * 0.25).max(1.5)).unwrap_or(1.5);
+
+    if let Some(plan) = plan {
+        let side = plan.side.trim().to_uppercase();
+        let zone = match side.as_str() {
+            "BUY" => nearest_zone(&panorama.zones.supports, plan.stop_loss, buffer)
+                .map(|price| ("support", price)),
+            "SELL" => nearest_zone(&panorama.zones.resistances, plan.stop_loss, buffer)
+                .map(|price| ("resistance", price)),
+            _ => None,
+        };
+        if let Some((label, level)) = zone {
+            conflicts.push(format!(
+                "SL reference {:.2} sát {label} {:.2} ({:.2} USD) — dễ bị sweep; đây là SL20 cố định, không phải structural SL.",
+                plan.stop_loss,
+                level,
+                (plan.stop_loss - level).abs()
+            ));
+        }
+    }
+
+    // Keep the intentionally disabled rejection scenario visible as context,
+    // but only when price is actually near its zone — otherwise this is noise.
+    if let Some(price) = panorama.price.filter(|value| value.is_finite()) {
+        if let Some(scenario) = panorama.scenarios.iter().find(|scenario| {
+            scenario
+                .scenario_id
+                .eq_ignore_ascii_case("bearish_rejection")
+                && !scenario.enabled
+        }) {
+            let low = scenario.zone_low.min(scenario.zone_high);
+            let high = scenario.zone_low.max(scenario.zone_high);
+            if price >= low - buffer && price <= high + buffer {
+                conflicts.push(format!(
+                    "REFERENCE: bearish_rejection tại {low:.2}–{high:.2} đang DISABLED (backtest âm) — chỉ tham khảo, không signal."
+                ));
+            }
+        }
+    }
+
+    conflicts
+}
+
+fn nearest_zone(
+    zones: &[crate::market_panorama::ZoneView],
+    price: f64,
+    buffer: f64,
+) -> Option<f64> {
+    zones
+        .iter()
+        .filter(|zone| zone.price.is_finite() && (price - zone.price).abs() <= buffer)
+        .min_by(|left, right| {
+            (price - left.price)
+                .abs()
+                .total_cmp(&(price - right.price).abs())
+        })
+        .map(|zone| zone.price)
+}
+
 /// Build the full AI brief, ask for one decision, and derive a reference plan.
 ///
 /// Read-only by design: no signal is inserted or persisted, the scanner's
@@ -529,6 +686,12 @@ pub(crate) async fn run_entry_check(state: &AppState) -> Result<EntryCheckResult
     } else {
         None
     };
+    let conflicts = build_entry_conflicts(
+        panorama.as_ref(),
+        &scenarios,
+        market_strategist.as_ref(),
+        entry_plan.as_ref(),
+    );
 
     Ok(EntryCheckResult {
         decision,
@@ -538,6 +701,7 @@ pub(crate) async fn run_entry_check(state: &AppState) -> Result<EntryCheckResult
         generated_at: now.to_rfc3339(),
         market_strategist,
         panorama,
+        conflicts,
     })
 }
 
@@ -569,6 +733,9 @@ pub(super) async fn entry_check(State(state): State<AppState>) -> impl IntoRespo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::market_panorama::{
+        MacroBlock, PanoramaScenario, StructureBlock, VolatilityBlock, ZoneView, ZonesBlock,
+    };
     use crate::models::{EntryType, SignalStatus, Timeframe};
     use crate::scenarios::ScenarioMarket;
 
@@ -620,6 +787,8 @@ mod tests {
             is_simulated: false,
             confluence_score: 90,
             outcome_at: None,
+            invalidation_price: None,
+            exit_price: None,
             entry_type: EntryType::Market,
             candle_close_price: entry,
             live_market_price: Some(entry),
@@ -711,6 +880,161 @@ mod tests {
             scenarios,
             warnings: Vec::new(),
         }
+    }
+
+    fn strategist_view(primary: Option<&str>) -> StrategistView {
+        StrategistView {
+            generated_at: "2026-12-01T00:00:00Z".to_string(),
+            model: "test-model".to_string(),
+            prompt_version: "v1".to_string(),
+            market_view: "test view".to_string(),
+            structure: "TREND_BEAR".to_string(),
+            primary_scenario_id: primary.map(str::to_string),
+            primary_action: Some("WATCH_SELL".to_string()),
+            alternative_scenario_id: None,
+            risk_notes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn conflicts_flag_ai_pick_that_differs_from_deterministic_primary() {
+        let scenarios = scenario_response(vec![scenario("PRIMARY", "BULLISH")]);
+        let view = strategist_view(Some("bearish_breakdown"));
+
+        let conflicts = build_entry_conflicts(None, &scenarios, Some(&view), None);
+
+        assert_eq!(conflicts.len(), 1);
+        assert!(conflicts[0].contains("CONFLICT"));
+        assert!(conflicts[0].contains("SCN-PRIMARY"));
+        assert!(conflicts[0].contains("bearish_breakdown"));
+    }
+
+    #[test]
+    fn conflicts_flag_macro_against_both_htf_and_diverging_flow() {
+        let scenarios = scenario_response(vec![scenario("PRIMARY", "BULLISH")]);
+        let panorama = MarketPanorama {
+            macro_block: Some(MacroBlock {
+                bias: "BULLISH".to_string(),
+                confidence: 95,
+                score: 3,
+                flow_quality: "DIVERGING".to_string(),
+                alignment: "ALIGNED".to_string(),
+                note: String::new(),
+            }),
+            structure: StructureBlock {
+                d1_bias: "BEARISH".to_string(),
+                h4_bias: "BEARISH".to_string(),
+                ..StructureBlock::default()
+            },
+            scenarios: vec![PanoramaScenario {
+                scenario_id: "bearish_breakdown".to_string(),
+                bias: "BEARISH".to_string(),
+                enabled: true,
+                valid: true,
+                role: "WATCHLIST".to_string(),
+                ..PanoramaScenario::default()
+            }],
+            ..MarketPanorama::default()
+        };
+
+        let conflicts = build_entry_conflicts(Some(&panorama), &scenarios, None, None);
+
+        assert!(conflicts.iter().any(|line| line.contains("MACRO vs HTF")));
+        assert!(conflicts.iter().any(|line| line.contains("DIVERGING")));
+        assert!(conflicts
+            .iter()
+            .any(|line| line.contains("HTF REFERENCE") && line.contains("bearish_breakdown")));
+    }
+
+    #[test]
+    fn conflicts_flag_reference_sl_sitting_on_support() {
+        let scenarios = scenario_response(vec![scenario("PRIMARY", "BULLISH")]);
+        let panorama = MarketPanorama {
+            volatility: VolatilityBlock {
+                h4_atr: Some(40.17),
+                ..VolatilityBlock::default()
+            },
+            zones: ZonesBlock {
+                supports: vec![ZoneView {
+                    price: 3636.43,
+                    ..ZoneView::default()
+                }],
+                ..ZonesBlock::default()
+            },
+            ..MarketPanorama::default()
+        };
+        let plan = EntryPlan {
+            side: "BUY".to_string(),
+            source: "PRIMARY".to_string(),
+            entry: 3656.46,
+            stop_loss: 3636.46,
+            take_profit_1: 3676.46,
+            take_profit_2: 3696.46,
+            risk_reward: 2.0,
+            valid: true,
+            readiness: Some(85),
+            early_entry: false,
+            advisory: false,
+            note: String::new(),
+        };
+
+        let conflicts = build_entry_conflicts(Some(&panorama), &scenarios, None, Some(&plan));
+
+        assert!(conflicts.iter().any(|line| {
+            line.contains("SL reference") && line.contains("support") && line.contains("3636.43")
+        }));
+    }
+
+    #[test]
+    fn conflicts_reference_disabled_rejection_near_price() {
+        let scenarios = scenario_response(vec![scenario("PRIMARY", "BULLISH")]);
+        let panorama = MarketPanorama {
+            price: Some(3647.0),
+            volatility: VolatilityBlock {
+                h4_atr: Some(40.17),
+                ..VolatilityBlock::default()
+            },
+            scenarios: vec![PanoramaScenario {
+                scenario_id: "bearish_rejection".to_string(),
+                zone_low: 3646.0,
+                zone_high: 3648.0,
+                enabled: false,
+                ..PanoramaScenario::default()
+            }],
+            ..MarketPanorama::default()
+        };
+
+        let conflicts = build_entry_conflicts(Some(&panorama), &scenarios, None, None);
+
+        assert!(conflicts
+            .iter()
+            .any(|line| { line.contains("bearish_rejection") && line.contains("DISABLED") }));
+    }
+
+    #[test]
+    fn no_conflicts_when_primary_macro_and_htf_agree() {
+        let scenarios = scenario_response(vec![scenario("PRIMARY", "BULLISH")]);
+        let view = strategist_view(Some("SCN-PRIMARY"));
+        let panorama = MarketPanorama {
+            macro_block: Some(MacroBlock {
+                bias: "BULLISH".to_string(),
+                confidence: 80,
+                score: 3,
+                flow_quality: "CONFIRMING".to_string(),
+                alignment: "ALIGNED".to_string(),
+                note: String::new(),
+            }),
+            structure: StructureBlock {
+                d1_bias: "BULLISH".to_string(),
+                h4_bias: "BULLISH".to_string(),
+                ..StructureBlock::default()
+            },
+            ..MarketPanorama::default()
+        };
+
+        let conflicts = build_entry_conflicts(Some(&panorama), &scenarios, Some(&view), None);
+
+        assert!(conflicts.is_empty());
     }
 
     #[test]

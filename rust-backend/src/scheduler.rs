@@ -1,6 +1,7 @@
 use crate::analyzer::GoldMarketAnalyzer;
 use crate::macro_flow::MacroFlowSnapshot;
-use crate::models::{Candle, DailyMacroReport};
+use crate::market_context::MarketContext;
+use crate::models::{Candle, DailyMacroReport, MacroSuggestion};
 use crate::news_filter::{EconomicEvent, ImpactLevel, MacroBias};
 use chrono::{DateTime, Local, Utc};
 use reqwest::Client;
@@ -10,6 +11,10 @@ use tracing::{info, warn};
 
 const FOREX_FACTORY_CALENDAR_URL: &str = "https://nfs.faireconomy.media/ff_calendar_thisweek.json";
 const FOREX_FACTORY_NEXT_WEEK_URL: &str = "https://nfs.faireconomy.media/ff_calendar_nextweek.json";
+/// ForexFactory/Cloudflare returns 429 for bot-like user agents; use a normal
+/// browser UA for the calendar requests only.
+const FOREX_FACTORY_USER_AGENT: &str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 const OPENCODE_GO_API_BASE: &str = "https://opencode.ai/inference/go/openai/v1";
 const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 const OPENROUTER_API_BASE: &str = "https://openrouter.ai/api/v1";
@@ -17,6 +22,53 @@ const DEFAULT_OPENCODE_GO_MODEL: &str = "gemini-4-argon";
 const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
 const DEFAULT_OPENROUTER_MODEL: &str = "anthropic/claude-3.5-sonnet";
 const OPENCODE_GO_USER_AGENT: &str = "xauusd-bot/1.0";
+
+fn build_macro_suggestion(
+    macro_bias: MacroBias,
+    htf_conflict: bool,
+    current_price: f64,
+    support: Option<f64>,
+    resistance: Option<f64>,
+    atr: f64,
+    ema50: f64,
+) -> Option<MacroSuggestion> {
+    let round2 = |value: f64| (value * 100.0).round() / 100.0;
+    match macro_bias {
+        MacroBias::Bullish => {
+            let support = support?;
+            let target = resistance.or(Some(ema50)).filter(|value| *value > support);
+            Some(MacroSuggestion {
+                snapshot_price: Some(round2(current_price)),
+                entry_low: Some(round2(support)),
+                entry_high: Some(round2(support + atr * 0.25)),
+                stop_loss: Some(round2(support - atr * 0.5)),
+                target: target.map(round2),
+                condition: if htf_conflict {
+                    "ĐỨNG NGOÀI mặc định; chỉ Buy ngắn khi M15 MSS + FVG xác nhận tại vùng, không mua đuổi.".to_string()
+                } else {
+                    "Buy khi M15 xác nhận cấu trúc tại vùng; không mua đuổi.".to_string()
+                },
+            })
+        }
+        MacroBias::Bearish => {
+            let resistance = resistance?;
+            let target = support.or(Some(ema50)).filter(|value| *value < resistance);
+            Some(MacroSuggestion {
+                snapshot_price: Some(round2(current_price)),
+                entry_low: Some(round2(resistance - atr * 0.25)),
+                entry_high: Some(round2(resistance)),
+                stop_loss: Some(round2(resistance + atr * 0.5)),
+                target: target.map(round2),
+                condition: if htf_conflict {
+                    "ĐỨNG NGOÀI mặc định; chỉ Sell ngắn khi M15 MSS + FVG xác nhận tại vùng, không bán đuổi.".to_string()
+                } else {
+                    "Sell khi M15 xác nhận cấu trúc tại vùng; không bán đuổi.".to_string()
+                },
+            })
+        }
+        MacroBias::Neutral => None,
+    }
+}
 
 /// Nhà cung cấp AI tùy chọn cho báo cáo vĩ mô ngày.
 ///
@@ -246,23 +298,21 @@ impl DailyScheduler {
 
     /// Nhãn nguồn báo cáo để log mà không lộ key.
     pub fn report_source(&self) -> &'static str {
-        match self.provider {
-            AiProvider::OpenCodeGo if self.has_ai_credentials() => "OpenCode Go AI",
-            AiProvider::Gemini if self.has_ai_credentials() => "Gemini AI",
-            AiProvider::OpenRouter if self.has_ai_credentials() => "OpenRouter AI",
-            _ => "EMA50/200 (fallback)",
-        }
+        // The 07:00/manual daily report is deterministic; AI is not used for
+        // production macro bias/rationale anymore.
+        "D1 EMA + Macro/Flow (deterministic)"
     }
 
     /// Đồng bộ lịch kinh tế tuần này từ ForexFactory Public JSON.
     ///
-    /// Lọc USD + High/Medium impact; fallback an toàn khi offline.
+    /// Lọc USD High/Medium; ADP Low được promote lên Medium để hiển thị lịch.
     pub async fn fetch_daily_economic_events(&self) -> Vec<EconomicEvent> {
         info!("📅 [Daily Cron 07:00 AM] Đang đồng bộ lịch tin ForexFactory...");
 
         match self
             .http_client
             .get(FOREX_FACTORY_CALENDAR_URL)
+            .header(reqwest::header::USER_AGENT, FOREX_FACTORY_USER_AGENT)
             .send()
             .await
         {
@@ -272,9 +322,9 @@ impl DailyScheduler {
                         let events = Self::parse_forexfactory_events(&payload);
                         if events.is_empty() {
                             warn!(
-                                "⚠️ ForexFactory không có sự kiện USD High/Medium, dùng lịch fallback."
+                                "⚠️ ForexFactory không có sự kiện USD High/Medium — giữ lịch cũ, không tạo lịch giả."
                             );
-                            Self::fallback_economic_events()
+                            Vec::new()
                         } else {
                             info!(
                                 "✅ Đã đồng bộ {} sự kiện USD từ ForexFactory.",
@@ -285,59 +335,106 @@ impl DailyScheduler {
                     }
                     Err(err) => {
                         warn!(
-                            "⚠️ Không parse được ForexFactory JSON ({}), dùng lịch fallback.",
+                            "⚠️ Không parse được ForexFactory JSON ({}) — giữ lịch cũ, không tạo lịch giả.",
                             err
                         );
-                        Self::fallback_economic_events()
+                        Vec::new()
                     }
                 }
             }
             Ok(response) => {
                 warn!(
-                    "⚠️ ForexFactory HTTP {}, dùng lịch fallback.",
+                    "⚠️ ForexFactory HTTP {} — giữ lịch cũ, không tạo lịch giả.",
                     response.status()
                 );
-                Self::fallback_economic_events()
+                Vec::new()
             }
             Err(err) => {
                 warn!(
-                    "⚠️ Không kết nối được ForexFactory ({}), dùng lịch fallback.",
+                    "⚠️ Không kết nối được ForexFactory ({}) — giữ lịch cũ, không tạo lịch giả.",
                     err.without_url()
                 );
-                Self::fallback_economic_events()
+                Vec::new()
             }
         }
+    }
+
+    /// Upcoming USD High-Impact labels in Vietnam time. Used by the daily
+    /// report so the dashboard never displays synthetic/hallucinated events.
+    pub fn upcoming_high_impact_labels(
+        events: &[EconomicEvent],
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Vec<String> {
+        let mut upcoming: Vec<&EconomicEvent> = events
+            .iter()
+            .filter(|event| event.impact == ImpactLevel::High && event.scheduled_time >= now)
+            .collect();
+        upcoming.sort_by_key(|event| event.scheduled_time);
+        upcoming
+            .into_iter()
+            .take(limit)
+            .map(|event| {
+                format!(
+                    "{} ({} VN)",
+                    event.title,
+                    (event.scheduled_time + chrono::Duration::hours(7)).format("%d/%m %H:%M")
+                )
+            })
+            .collect()
     }
 
     /// Fetch this week's ForexFactory calendar without the offline fallback.
     /// Returns `None` on network/HTTP/parse failure or an empty USD list, so the
     /// news-impact worker never merges mock events into the real calendar.
     pub async fn fetch_economic_events_strict(&self) -> Option<Vec<EconomicEvent>> {
-        let response = self
-            .http_client
-            .get(FOREX_FACTORY_CALENDAR_URL)
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
+        for attempt in 0..3u32 {
+            let response = self
+                .http_client
+                .get(FOREX_FACTORY_CALENDAR_URL)
+                .header(reqwest::header::USER_AGENT, FOREX_FACTORY_USER_AGENT)
+                .send()
+                .await;
+            match response {
+                Ok(response) if response.status().is_success() => {
+                    let payload = response.json::<serde_json::Value>().await.ok()?;
+                    let events = Self::parse_forexfactory_events(&payload);
+                    return if events.is_empty() {
+                        None
+                    } else {
+                        Some(events)
+                    };
+                }
+                Ok(response) => {
+                    warn!(
+                        "⚠️ ForexFactory HTTP {} (attempt {}/3).",
+                        response.status(),
+                        attempt + 1
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        "⚠️ ForexFactory request failed (attempt {}/3): {}",
+                        attempt + 1,
+                        err.without_url()
+                    );
+                }
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
         }
-        let payload = response.json::<serde_json::Value>().await.ok()?;
-        let events = Self::parse_forexfactory_events(&payload);
-        if events.is_empty() {
-            None
-        } else {
-            Some(events)
-        }
+        None
     }
 
     /// Đồng bộ lịch kinh tế tuần tới cho weekend brief. Không fallback lịch cũ;
     /// trả rỗng nếu ForexFactory lỗi để brief ghi "chưa có tin".
     pub async fn fetch_next_week_economic_events(&self) -> Vec<EconomicEvent> {
-        info!("📅 [Weekend Brief] Đang đồng bộ lịch tin tuần tới từ ForexFactory...");
+        info!("📅 [ForexFactory] Đang đồng bộ lịch tin tuần tới...");
         match self
             .http_client
             .get(FOREX_FACTORY_NEXT_WEEK_URL)
+            .header(reqwest::header::USER_AGENT, FOREX_FACTORY_USER_AGENT)
             .send()
             .await
         {
@@ -379,7 +476,7 @@ impl DailyScheduler {
         }
     }
 
-    /// Parse mảng JSON ForexFactory thành EconomicEvent (chỉ USD, High/Medium).
+    /// Parse mảng JSON ForexFactory thành EconomicEvent (chỉ USD, High/Medium; ADP promoted).
     pub fn parse_forexfactory_events(payload: &serde_json::Value) -> Vec<EconomicEvent> {
         let Some(rows) = payload.as_array() else {
             return Vec::new();
@@ -399,6 +496,7 @@ impl DailyScheduler {
             let impact = match impact.trim().to_lowercase().as_str() {
                 "high" => ImpactLevel::High,
                 "medium" => ImpactLevel::Medium,
+                "low" => ImpactLevel::Low,
                 _ => continue,
             };
 
@@ -415,6 +513,20 @@ impl DailyScheduler {
                 .and_then(|v| v.as_str())
                 .unwrap_or("US Economic Event")
                 .to_string();
+            // ADP is labelled Low by ForexFactory but is a key US labor
+            // precursor; promote it to Medium for calendar visibility. It
+            // still never triggers the High-only kill switch.
+            let impact = if title
+                .to_lowercase()
+                .contains("adp non-farm employment change")
+            {
+                ImpactLevel::Medium
+            } else {
+                impact
+            };
+            if impact == ImpactLevel::Low {
+                continue;
+            }
 
             events.push(EconomicEvent {
                 id: format!("FF-{}-{}", scheduled_time.format("%Y%m%dT%H%M"), index),
@@ -433,52 +545,6 @@ impl DailyScheduler {
     }
 
     /// Lịch tin mẫu chân thực dùng khi offline (luôn có tin High Impact).
-    pub fn fallback_economic_events() -> Vec<EconomicEvent> {
-        let now = Utc::now();
-        vec![
-            EconomicEvent {
-                id: format!("CAL-{}-CPI", now.format("%Y%m%d")),
-                title: "US Core CPI m/m (Chỉ số Lạm phát lõi Mỹ)".to_string(),
-                currency: "USD".to_string(),
-                impact: ImpactLevel::High,
-                scheduled_time: now + chrono::Duration::hours(12),
-                forecast: Some("0.3%".to_string()),
-                previous: Some("0.3%".to_string()),
-                actual: None,
-            },
-            EconomicEvent {
-                id: format!("CAL-{}-NFP", now.format("%Y%m%d")),
-                title: "US Non-Farm Employment Change (Bảng lương phi nông nghiệp)".to_string(),
-                currency: "USD".to_string(),
-                impact: ImpactLevel::High,
-                scheduled_time: now + chrono::Duration::hours(36),
-                forecast: Some("175K".to_string()),
-                previous: Some("216K".to_string()),
-                actual: None,
-            },
-            EconomicEvent {
-                id: format!("CAL-{}-FOMC", now.format("%Y%m%d")),
-                title: "FOMC Rate Decision (Quyết định Lãi suất FED)".to_string(),
-                currency: "USD".to_string(),
-                impact: ImpactLevel::High,
-                scheduled_time: now + chrono::Duration::hours(60),
-                forecast: Some("5.25%".to_string()),
-                previous: Some("5.50%".to_string()),
-                actual: None,
-            },
-            EconomicEvent {
-                id: format!("CAL-{}-PMI", now.format("%Y%m%d")),
-                title: "US ISM Services PMI".to_string(),
-                currency: "USD".to_string(),
-                impact: ImpactLevel::Medium,
-                scheduled_time: now + chrono::Duration::hours(14),
-                forecast: Some("52.4".to_string()),
-                previous: Some("51.8".to_string()),
-                actual: None,
-            },
-        ]
-    }
-
     /// 2. Báo cáo vĩ mô MIỄN PHÍ dựa trên EMA50/EMA200 + biên độ ATR của nến thật.
     pub fn build_quant_macro_report(candles: &[Candle]) -> DailyMacroReport {
         let now = Utc::now();
@@ -535,6 +601,7 @@ impl DailyScheduler {
             high_impact_events_today: Vec::new(),
             recommended_action: action,
             updated_at: now,
+            suggestion: None,
         }
     }
 
@@ -545,6 +612,7 @@ impl DailyScheduler {
         candles: &[Candle],
         current_price: Option<f64>,
         macro_flow: Option<&MacroFlowSnapshot>,
+        market_context: Option<&MarketContext>,
     ) -> DailyMacroReport {
         let now = Utc::now();
         let ema_bias = GoldMarketAnalyzer::detect_ema_trend_bias(candles);
@@ -558,32 +626,66 @@ impl DailyScheduler {
         let macro_bias = macro_flow
             .map(|snapshot| MacroBias::from_str_ci(&snapshot.scorecard.macro_bias))
             .unwrap_or(ema_bias);
-        let confidence = macro_flow
+        let macro_confidence = macro_flow
             .map(|snapshot| snapshot.scorecard.confidence)
             .unwrap_or(86);
         let (score, driver) = macro_flow
             .map(|snapshot| (snapshot.scorecard.score, snapshot.scorecard.driver.clone()))
             .unwrap_or((0, "EMA D1".to_string()));
 
+        // Macro and D1 EMA can disagree. Never present a counter-trend entry as
+        // high-confidence: cap the composite confidence and require M15
+        // confirmation instead of a hard "Buy/Sell" instruction.
+        let htf_conflict = matches!(
+            (macro_bias, ema_bias),
+            (MacroBias::Bullish, MacroBias::Bearish) | (MacroBias::Bearish, MacroBias::Bullish)
+        );
+        let confidence = if htf_conflict {
+            macro_confidence.min(65)
+        } else {
+            macro_confidence
+        };
+        let conflict_note = if htf_conflict {
+            format!(
+                " D1 EMA {} ngược hướng — counter-trend, confidence hạ còn {}%.",
+                ema_bias.as_str(),
+                confidence
+            )
+        } else {
+            String::new()
+        };
         let rationale = format!(
-            "Macro/Flow {} {}% (score {}, driver {}). D1 EMA {} · giá {:.2} so với EMA50 D1 {:.2} / EMA200 D1 {:.2}.",
+            "Macro/Flow {} {}% (score {}, driver {}). D1 EMA {} · giá {:.2} so với EMA50 D1 {:.2} / EMA200 D1 {:.2}.{}",
             macro_bias.as_str(),
-            confidence,
+            macro_confidence,
             score,
             driver,
             ema_bias.as_str(),
             current_price,
             ema50,
-            ema200
+            ema200,
+            conflict_note
         );
-        let action = match macro_bias {
-            MacroBias::Bullish => {
-                "Ưu tiên canh mua tại hỗ trợ khi có xác nhận cấu trúc; không mua đuổi."
+        let action = if htf_conflict {
+            match macro_bias {
+                MacroBias::Bullish => {
+                    "ĐỨNG NGOÀI hoặc chỉ canh Buy ngắn tại hỗ trợ khi có xác nhận M15 (MSS + FVG); không mua đuổi."
+                }
+                MacroBias::Bearish => {
+                    "ĐỨNG NGOÀI hoặc chỉ canh Sell ngắn tại kháng cự khi có xác nhận M15 (MSS + FVG); không bán đuổi."
+                }
+                MacroBias::Neutral => "NEUTRAL: chờ breakout khỏi vùng S/R, giảm size.",
             }
-            MacroBias::Bearish => {
-                "Ưu tiên canh bán tại kháng cự khi có xác nhận cấu trúc; không bán đuổi."
+        } else {
+            match macro_bias {
+                MacroBias::Bullish => {
+                    "Ưu tiên canh mua tại hỗ trợ khi có xác nhận cấu trúc; không mua đuổi."
+                }
+                MacroBias::Bearish => {
+                    "Ưu tiên canh bán tại kháng cự khi có xác nhận cấu trúc; không bán đuổi."
+                }
+                MacroBias::Neutral => "NEUTRAL: chờ breakout khỏi vùng S/R, giảm size.",
             }
-            MacroBias::Neutral => "NEUTRAL: chờ breakout khỏi vùng S/R, giảm size.",
         };
 
         let recent_count = candles.len().clamp(1, 14);
@@ -598,6 +700,43 @@ impl DailyScheduler {
         let low = current_price - forecast_range;
         let high = current_price + forecast_range;
 
+        // Freeze the actual price and the nearest H4 levels at report time.
+        // Manual refresh and the 07:00 reset therefore produce different,
+        // explicit suggestions instead of a timeless "Buy at support" line.
+        let suggestion = market_context.and_then(|context| {
+            let support = context.h4.nearest_support.or(context.d1.nearest_support);
+            let resistance = context
+                .h4
+                .nearest_resistance
+                .or(context.d1.nearest_resistance);
+            let atr = context
+                .h4
+                .atr14
+                .is_finite()
+                .then_some(context.h4.atr14)
+                .filter(|value| *value > 0.0)
+                .unwrap_or(20.0);
+            build_macro_suggestion(
+                macro_bias,
+                htf_conflict,
+                current_price,
+                support,
+                resistance,
+                atr,
+                ema50,
+            )
+        });
+
+        let recommended_action = match suggestion.as_ref() {
+            Some(s) => match (s.entry_low, s.entry_high, s.stop_loss, s.target) {
+                (Some(entry_low), Some(entry_high), Some(stop_loss), Some(target)) => format!(
+                    "{action} Vùng canh ${entry_low:.2}–${entry_high:.2} · SL ${stop_loss:.2} · Target ${target:.2}."
+                ),
+                _ => action.to_string(),
+            },
+            None => action.to_string(),
+        };
+
         DailyMacroReport {
             date: now.format("%Y-%m-%d").to_string(),
             macro_bias,
@@ -605,8 +744,9 @@ impl DailyScheduler {
             gold_range_forecast: format!("${:.2} - ${:.2}", low, high),
             daily_rationale: rationale,
             high_impact_events_today: Vec::new(),
-            recommended_action: action.to_string(),
+            recommended_action,
             updated_at: now,
+            suggestion,
         }
     }
 
@@ -626,6 +766,7 @@ impl DailyScheduler {
             high_impact_events_today: Vec::new(),
             recommended_action: "Chờ nến thật đóng cửa để xác nhận xu hướng EMA trước khi vào lệnh.".to_string(),
             updated_at: now,
+            suggestion: None,
         }
     }
 
@@ -659,17 +800,17 @@ impl DailyScheduler {
         d1_candles: &[Candle],
         current_price: Option<f64>,
         macro_flow: Option<&MacroFlowSnapshot>,
+        market_context: Option<&MarketContext>,
     ) -> DailyMacroReport {
-        let fallback =
-            Self::build_quant_macro_report_with_context(d1_candles, current_price, macro_flow);
-        if d1_candles.is_empty() {
-            return fallback;
-        }
-        let price = current_price
-            .filter(|value| value.is_finite() && *value > 0.0)
-            .unwrap_or_else(|| d1_candles.last().map(|c| c.close).unwrap_or(2684.50));
-        let prompt = Self::build_macro_prompt(price, &fallback);
-        self.request_ai_report(&prompt, fallback).await
+        // Production daily bias is deterministic and grounded in D1 candles +
+        // Macro/Flow. Do not let an LLM invent Fed/yield/EMA narrative here;
+        // the AI strategist remains a separate advisory layer.
+        Self::build_quant_macro_report_with_context(
+            d1_candles,
+            current_price,
+            macro_flow,
+            market_context,
+        )
     }
 
     fn build_macro_prompt(current_price: f64, fallback: &DailyMacroReport) -> String {
@@ -807,6 +948,7 @@ impl DailyScheduler {
                 .unwrap_or(&fallback.recommended_action)
                 .to_string(),
             updated_at: now,
+            suggestion: fallback.suggestion.clone(),
         }
     }
 
@@ -848,10 +990,11 @@ fn optional_string(row: &serde_json::Value, key: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::models::Timeframe;
+    use chrono::TimeZone;
     use serde_json::json;
 
     #[test]
-    fn test_parse_forexfactory_filters_usd_high_medium() {
+    fn test_parse_forexfactory_includes_high_medium_and_promotes_adp() {
         let payload = json!([
             {
                 "title": "US Core CPI m/m",
@@ -875,6 +1018,14 @@ mod tests {
                 "forecast": "52.4"
             },
             {
+                "title": "ADP Non-Farm Employment Change",
+                "country": "USD",
+                "date": "2026-11-09T08:15:00-05:00",
+                "impact": "Low",
+                "forecast": "80K",
+                "previous": "86K"
+            },
+            {
                 "title": "US Low Impact Speech",
                 "country": "USD",
                 "date": "2026-11-09T11:00:00-05:00",
@@ -883,22 +1034,99 @@ mod tests {
         ]);
 
         let events = DailyScheduler::parse_forexfactory_events(&payload);
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
         assert!(events.iter().all(|event| event.currency == "USD"));
         assert!(events.iter().any(|event| event.impact == ImpactLevel::High));
         assert!(events
             .iter()
             .any(|event| event.impact == ImpactLevel::Medium));
+        assert!(events.iter().all(|event| event.impact != ImpactLevel::Low));
+        assert!(events
+            .iter()
+            .any(|event| { event.title.contains("ADP") && event.impact == ImpactLevel::Medium }));
         // Sự kiện phải được sắp xếp tăng dần theo giờ.
-        assert!(events[0].scheduled_time <= events[1].scheduled_time);
+        assert!(events
+            .windows(2)
+            .all(|pair| pair[0].scheduled_time <= pair[1].scheduled_time));
     }
 
     #[test]
-    fn test_fallback_economic_events_contain_usd_high_impact() {
-        let events = DailyScheduler::fallback_economic_events();
-        assert!(!events.is_empty());
-        assert!(events.iter().all(|event| event.currency == "USD"));
-        assert!(events.iter().any(|event| event.impact == ImpactLevel::High));
+    fn macro_suggestion_uses_snapshot_price_and_levels() {
+        let buy = build_macro_suggestion(
+            MacroBias::Bullish,
+            true,
+            3660.0,
+            Some(3612.0),
+            Some(3700.0),
+            40.0,
+            3912.84,
+        )
+        .expect("buy suggestion");
+        assert_eq!(buy.snapshot_price, Some(3660.0));
+        assert_eq!(buy.entry_low, Some(3612.0));
+        assert_eq!(buy.entry_high, Some(3622.0));
+        assert_eq!(buy.stop_loss, Some(3592.0));
+        assert_eq!(buy.target, Some(3700.0));
+        assert!(buy.condition.contains("ĐỨNG NGOÀI"));
+
+        let sell = build_macro_suggestion(
+            MacroBias::Bearish,
+            false,
+            3660.0,
+            Some(3612.0),
+            Some(3700.0),
+            40.0,
+            3912.84,
+        )
+        .expect("sell suggestion");
+        assert_eq!(sell.entry_low, Some(3690.0));
+        assert_eq!(sell.entry_high, Some(3700.0));
+        assert_eq!(sell.stop_loss, Some(3720.0));
+        assert_eq!(sell.target, Some(3612.0));
+        assert!(sell.condition.contains("Sell"));
+    }
+
+    #[test]
+    fn upcoming_high_impact_labels_use_real_vn_time_and_filter_past() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap();
+        let events = vec![
+            EconomicEvent {
+                id: "past".to_string(),
+                title: "Past High".to_string(),
+                currency: "USD".to_string(),
+                impact: ImpactLevel::High,
+                scheduled_time: Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap(),
+                forecast: None,
+                previous: None,
+                actual: None,
+            },
+            EconomicEvent {
+                id: "future".to_string(),
+                title: "Future High".to_string(),
+                currency: "USD".to_string(),
+                impact: ImpactLevel::High,
+                scheduled_time: Utc.with_ymd_and_hms(2026, 12, 1, 13, 30, 0).unwrap(),
+                forecast: None,
+                previous: None,
+                actual: None,
+            },
+            EconomicEvent {
+                id: "medium".to_string(),
+                title: "Future Medium".to_string(),
+                currency: "USD".to_string(),
+                impact: ImpactLevel::Medium,
+                scheduled_time: Utc.with_ymd_and_hms(2026, 12, 1, 14, 0, 0).unwrap(),
+                forecast: None,
+                previous: None,
+                actual: None,
+            },
+        ];
+
+        let labels = DailyScheduler::upcoming_high_impact_labels(&events, now, 6);
+        assert_eq!(labels.len(), 1);
+        assert!(labels[0].contains("Future High"));
+        assert!(labels[0].contains("20:30 VN"));
+        assert!(!labels[0].contains("Past High"));
     }
 
     #[test]
@@ -946,12 +1174,15 @@ mod tests {
             &candles,
             Some(2700.0),
             Some(&macro_flow),
+            None,
         );
 
         assert_eq!(report.macro_bias, MacroBias::Bullish);
-        assert_eq!(report.confidence_score, 95);
+        assert_eq!(report.confidence_score, 65);
         assert!(report.daily_rationale.contains("Macro/Flow"));
         assert!(report.daily_rationale.contains("D1 EMA"));
+        assert!(report.daily_rationale.contains("counter-trend"));
+        assert!(report.recommended_action.contains("ĐỨNG NGOÀI"));
     }
 
     #[tokio::test]
@@ -1156,11 +1387,17 @@ mod tests {
         assert_eq!(with_key.provider, AiProvider::OpenRouter);
         assert_eq!(with_key.ai_api_base, OPENROUTER_API_BASE);
         assert_eq!(with_key.ai_model, DEFAULT_OPENROUTER_MODEL);
-        assert_eq!(with_key.report_source(), "OpenRouter AI");
+        assert_eq!(
+            with_key.report_source(),
+            "D1 EMA + Macro/Flow (deterministic)"
+        );
 
         let without_key = DailyScheduler::new(String::new(), None);
         assert_eq!(without_key.provider, AiProvider::None);
-        assert_eq!(without_key.report_source(), "EMA50/200 (fallback)");
+        assert_eq!(
+            without_key.report_source(),
+            "D1 EMA + Macro/Flow (deterministic)"
+        );
 
         let custom_base = DailyScheduler::new(
             "legacy-key".to_string(),
