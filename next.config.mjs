@@ -22,6 +22,11 @@ const nextConfig = {
   images: {
     unoptimized: true,
   },
+  webpack(config) {
+    // Avoid webpack's WasmHash crash on Node.js 24+ while staying compatible with Node 22.
+    config.output.hashFunction = 'sha256';
+    return config;
+  },
   ...(isStaticExport
     ? {}
     : {
