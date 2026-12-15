@@ -504,6 +504,7 @@ fn confirmed_setup_signal(
             config.symbol, config.timeframe, candle.timestamp
         ),
         candle_timestamp: candle.timestamp,
+        tp1_hit_candle_timestamp: None,
         is_simulated: false,
         confluence_score: scenario.confidence,
         outcome_at: None,

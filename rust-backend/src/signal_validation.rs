@@ -13,6 +13,14 @@ const MIN_TP2_GAP: f64 = 0.01;
 /// Floating-point tolerance for the minimum R:R comparison.
 const RR_EPSILON: f64 = 1e-9;
 
+/// Inclusive stop-loss distance bounds in price points.
+pub fn allowed_risk_bounds(entry_price: f64) -> (f64, f64) {
+    (
+        (entry_price * MIN_RISK_PCT / 100.0).max(MIN_RISK_FLOOR),
+        (entry_price * MAX_RISK_PCT / 100.0).max(MAX_RISK_FLOOR),
+    )
+}
+
 /// Validate the structural integrity of a signal's entry/SL/TP levels.
 ///
 /// Rules:
@@ -43,8 +51,7 @@ pub fn validate_signal_levels(
     }
 
     let risk = (entry_price - stop_loss).abs();
-    let min_risk = (entry_price * MIN_RISK_PCT / 100.0).max(MIN_RISK_FLOOR);
-    let max_risk = (entry_price * MAX_RISK_PCT / 100.0).max(MAX_RISK_FLOOR);
+    let (min_risk, max_risk) = allowed_risk_bounds(entry_price);
     if !(min_risk..=max_risk).contains(&risk) {
         return Err(format!(
             "risk distance must be within {min_risk:.2}..={max_risk:.2} (got {risk:.2})"
@@ -221,6 +228,9 @@ mod tests {
 
     #[test]
     fn risk_bounds_scale_with_price_level() {
+        assert_eq!(allowed_risk_bounds(2400.0), (3.0, 45.0));
+        assert_eq!(allowed_risk_bounds(4000.0), (3.0, 60.0));
+        assert_eq!(allowed_risk_bounds(8000.0), (4.0, 120.0));
         // 50 points is 1.25% at 4000 (inside) but 2.5% at 2000 (outside).
         assert!(
             validate_signal_levels(SignalType::Buy, 4000.0, 3950.0, 4100.0, 4150.0, 2.0).is_ok()

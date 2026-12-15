@@ -7,9 +7,15 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+/// Compact `workflow_events.jsonl` once it crosses 4 MiB so 24/7 operation
+/// inside a 512 MiB container never accumulates unbounded log files.
+const MAX_WORKFLOW_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_WORKFLOW_RETAINED_LINES: usize = 5_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowEvent {
@@ -54,7 +60,7 @@ pub fn record_at(
     append_event(&events_path(), &event);
 }
 
-fn append_event(path: &std::path::Path, event: &WorkflowEvent) {
+fn append_event(path: &Path, event: &WorkflowEvent) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -63,17 +69,47 @@ fn append_event(path: &std::path::Path, event: &WorkflowEvent) {
             let _ = writeln!(file, "{line}");
         }
     }
+    if fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_WORKFLOW_FILE_BYTES) {
+        let _ = compact_events_file(path, MAX_WORKFLOW_RETAINED_LINES);
+    }
+}
+
+/// Keep only the latest `max_lines` non-empty lines via an atomic durable write.
+fn compact_events_file(path: &Path, max_lines: usize) -> std::io::Result<()> {
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    let mut tail = VecDeque::with_capacity(max_lines.min(1024));
+    for line in reader.lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if tail.len() == max_lines {
+            tail.pop_front();
+        }
+        tail.push_back(line);
+    }
+    let mut compacted = String::new();
+    for line in tail {
+        compacted.push_str(&line);
+        compacted.push('\n');
+    }
+    crate::storage::write_atomic_durable(path, compacted.as_bytes())
 }
 
 pub fn load_for_signal(signal_id: &str, limit: usize) -> Vec<WorkflowEvent> {
     load_for_signal_at(&events_path(), signal_id, limit)
 }
 
-fn load_for_signal_at(path: &std::path::Path, signal_id: &str, limit: usize) -> Vec<WorkflowEvent> {
-    let content = fs::read_to_string(path).unwrap_or_default();
-    let mut events: Vec<WorkflowEvent> = content
+fn load_for_signal_at(path: &Path, signal_id: &str, limit: usize) -> Vec<WorkflowEvent> {
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut events: Vec<WorkflowEvent> = reader
         .lines()
-        .filter_map(|line| serde_json::from_str::<WorkflowEvent>(line).ok())
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<WorkflowEvent>(&line).ok())
         .filter(|event| event.signal_id == signal_id)
         .collect();
     events.sort_by_key(|event| event.at);
@@ -125,6 +161,36 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].stage, "SIGNAL");
         assert_eq!(events[0].detail, "entry 1");
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn compaction_retains_latest_events() {
+        let path = std::env::temp_dir().join(format!(
+            "workflow_events_compact_{}_{}.jsonl",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let base = Utc
+            .with_ymd_and_hms(2026, 11, 27, 3, 15, 0)
+            .single()
+            .expect("time");
+        for idx in 0..10 {
+            append_event(
+                &path,
+                &WorkflowEvent {
+                    signal_id: "SIG-COMPACT".to_string(),
+                    stage: format!("STAGE-{idx}"),
+                    at: base + chrono::Duration::seconds(idx),
+                    status: "done".to_string(),
+                    detail: format!("event {idx}"),
+                },
+            );
+        }
+        compact_events_file(&path, 4).expect("compact");
+        let events = load_for_signal_at(&path, "SIG-COMPACT", 10);
+        let stages: Vec<&str> = events.iter().map(|e| e.stage.as_str()).collect();
+        assert_eq!(stages, vec!["STAGE-6", "STAGE-7", "STAGE-8", "STAGE-9"]);
         let _ = fs::remove_file(path);
     }
 }

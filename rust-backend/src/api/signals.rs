@@ -71,8 +71,8 @@ pub(super) async fn archive_signal(
         );
     }
     let _gate = state.signal_gate.lock().await;
-    let removed = {
-        let mut signals = state.signals.write().await;
+    let (index, target) = {
+        let signals = state.signals.read().await;
         let Some(index) = signals.iter().position(|signal| signal.id == signal_id) else {
             return (
                 StatusCode::NOT_FOUND,
@@ -81,28 +81,50 @@ pub(super) async fn archive_signal(
                 ),
             );
         };
-        signals.remove(index)
+        (index, signals[index].clone())
     };
     let archive = json!({
         "archived_at": Utc::now(),
         "reason": request.reason.unwrap_or_else(|| "Admin archive".to_string()),
-        "signal": removed,
+        "signal": target,
     });
-    let path = std::env::var("ARCHIVED_SIGNALS_PATH")
-        .unwrap_or_else(|_| "data/archived_signals.jsonl".to_string());
-    let path = std::path::PathBuf::from(path);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
+    let path = std::path::PathBuf::from(
+        std::env::var("ARCHIVED_SIGNALS_PATH")
+            .unwrap_or_else(|_| "data/archived_signals.jsonl".to_string()),
+    );
+    let archive_line = archive.to_string();
+    let archive_path = path.clone();
+    let archive_write = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         use std::io::Write;
-        let _ = writeln!(file, "{}", archive);
+        if let Some(parent) = archive_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&archive_path)?;
+        writeln!(file, "{archive_line}")?;
+        file.sync_all()?;
+        Ok(())
+    })
+    .await
+    .map_err(|err| format!("archive task join error: {err}"))
+    .and_then(|res| res.map_err(|err| format!("archive write failed: {err}")));
+
+    if let Err(err) = archive_write {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"status": "error", "message": err})),
+        );
     }
+
+    let removed = state.signals.write().await.remove(index);
     if let Err(err) = persist_state(&state).await {
+        let mut signals = state.signals.write().await;
+        let restore_idx = index.min(signals.len());
+        signals.insert(restore_idx, removed);
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"status": "error", "message": err})),
@@ -130,19 +152,23 @@ pub(super) async fn close_all_signals(
     State(state): State<AppState>,
     Query(query): Query<CloseAllQuery>,
 ) -> impl IntoResponse {
+    let _gate = state.signal_gate.lock().await;
     let now = Utc::now();
-    let (closed, purged) = {
+    let (previous, closed, purged) = {
         let mut signals = state.signals.write().await;
+        let previous = signals.clone();
         if query.purge {
             let removed = signals.len();
             signals.clear();
-            (0, removed)
+            (previous, 0, removed)
         } else {
-            (close_active_signals(&mut signals, now), 0)
+            let closed = close_active_signals(&mut signals, now);
+            (previous, closed, 0)
         }
     };
 
     if let Err(err) = persist_state(&state).await {
+        *state.signals.write().await = previous;
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"status": "error", "message": err})),
@@ -208,6 +234,7 @@ mod tests {
             telegram_message_id: None,
             dedup_key: String::new(),
             candle_timestamp: 0,
+            tp1_hit_candle_timestamp: None,
             is_simulated: simulated,
             confluence_score: 0,
             outcome_at: None,

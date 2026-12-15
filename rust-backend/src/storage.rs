@@ -6,8 +6,59 @@ use chrono::{DateTime, Datelike, Duration, Timelike, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use tracing::{info, warn};
+
+/// Ghi nguyên tử bền vững: tạo file tạm duy nhất -> write_all -> sync_all (fsync) -> rename.
+/// Dọn file tạm nếu có lỗi để tránh file rác và chống mất dữ liệu khi mất điện.
+pub(crate) fn write_atomic_durable(path: &Path, data: &[u8]) -> io::Result<()> {
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(format!(".tmp.{}.{}", std::process::id(), counter));
+    let tmp_path = PathBuf::from(tmp_name);
+
+    let write_result = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+
+    Ok(())
+}
 
 /// Toàn bộ trạng thái bền vững được ghi xuống `data/bot_state.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -55,11 +106,15 @@ pub struct PersistentState {
 #[derive(Debug, Clone)]
 pub struct PersistentStore {
     path: PathBuf,
+    backup_pending: Arc<AtomicBool>,
 }
 
 impl PersistentStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            backup_pending: Arc::default(),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -68,81 +123,100 @@ impl PersistentStore {
 
     /// Nạp trạng thái cũ; file thiếu/hỏng sẽ trả về trạng thái mặc định (không panic).
     pub fn load(&self) -> PersistentState {
-        if !self.path.exists() {
-            info!(
-                "ℹ️ Không tìm thấy file trạng thái {}, khởi tạo mặc định.",
-                self.path.display()
-            );
-            return PersistentState::default();
-        }
-
-        match fs::read_to_string(&self.path) {
-            Ok(content) => match serde_json::from_str::<PersistentState>(&content) {
-                Ok(state) => {
-                    info!(
-                        "✅ Đã nạp {} tín hiệu từ {}",
-                        state.signals.len(),
-                        self.path.display()
-                    );
-                    state
-                }
-                Err(err) => {
-                    warn!(
-                        "⚠️ File trạng thái {} không hợp lệ ({}), dùng mặc định.",
-                        self.path.display(),
-                        err
-                    );
-                    PersistentState::default()
-                }
-            },
+        match fs::read_to_string(&self.path).and_then(|content| {
+            serde_json::from_str::<PersistentState>(&content).map_err(io::Error::other)
+        }) {
+            Ok(state) => {
+                self.backup_pending.store(false, Ordering::Release);
+                info!(
+                    "✅ Đã nạp {} tín hiệu từ {}",
+                    state.signals.len(),
+                    self.path.display()
+                );
+                state
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.backup_pending.store(false, Ordering::Release);
+                info!(
+                    "ℹ️ Không tìm thấy file trạng thái {}, khởi tạo mặc định.",
+                    self.path.display()
+                );
+                PersistentState::default()
+            }
             Err(err) => {
                 warn!(
-                    "⚠️ Không đọc được file trạng thái {} ({}), dùng mặc định.",
+                    "⚠️ Không thể nạp trạng thái {} ({}), dùng mặc định.",
                     self.path.display(),
                     err
                 );
+                self.backup_pending.store(true, Ordering::Release);
+                if let Err(err) = self.backup_corrupt_state() {
+                    warn!(
+                        "Cannot back up {}: {err}. Will retry before saving.",
+                        self.path.display()
+                    );
+                }
                 PersistentState::default()
             }
         }
     }
 
-    /// Ghi nguyên tử: serialize -> file tạm -> rename đè file chính.
-    pub fn save(&self, state: &PersistentState) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Không tạo được thư mục {}: {}", parent.display(), e))?;
+    fn backup_corrupt_state(&self) -> io::Result<()> {
+        if !fs::metadata(&self.path)?.is_file() {
+            return Err(io::Error::other("state path is not a regular file"));
+        }
+        let timestamp = Utc::now().timestamp_millis();
+        let mut counter = 0_u64;
+        let backup = loop {
+            let mut name = self.path.as_os_str().to_owned();
+            name.push(format!(".corrupt.{timestamp}.{counter}"));
+            let path = PathBuf::from(name);
+            // Reserve the name atomically since rename and copy can both overwrite.
+            match fs::File::create_new(&path) {
+                Ok(_) => break path,
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => counter += 1,
+                Err(err) => return Err(err),
             }
+        };
+        if let Err(rename_err) = fs::rename(&self.path, &backup) {
+            if let Err(copy_err) = fs::copy(&self.path, &backup) {
+                let _ = fs::remove_file(&backup);
+                return Err(io::Error::other(format!(
+                    "{}: rename failed ({rename_err}), copy failed ({copy_err})",
+                    backup.display()
+                )));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(err) = fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)) {
+                warn!("Cannot restrict permissions on {}: {err}", backup.display());
+            }
+        }
+        self.backup_pending.store(false, Ordering::Release);
+        warn!("Preserved unreadable bot state at {}", backup.display());
+        Ok(())
+    }
+
+    /// Ghi nguyên tử bền vững: serialize -> file tạm (sync_all) -> rename đè file chính.
+    pub fn save(&self, state: &PersistentState) -> Result<(), String> {
+        // A transient backup failure must not let the first save erase the original.
+        if self.backup_pending.load(Ordering::Acquire) {
+            self.backup_corrupt_state()
+                .map_err(|err| format!("Cannot preserve {}: {err}", self.path.display()))?;
         }
 
         let data = serde_json::to_string_pretty(state)
             .map_err(|e| format!("Không serialize được trạng thái bot: {}", e))?;
 
-        let tmp_path = self.path.with_extension("json.tmp");
-        fs::write(&tmp_path, data)
-            .map_err(|e| format!("Không ghi được file tạm {}: {}", tmp_path.display(), e))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        }
-
-        fs::rename(&tmp_path, &self.path).map_err(|e| {
+        write_atomic_durable(&self.path, data.as_bytes()).map_err(|e| {
             format!(
-                "Không thể thay thế file trạng thái {}: {}",
+                "Không thể ghi bền vững file trạng thái {}: {}",
                 self.path.display(),
                 e
             )
-        })?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
-        }
-
-        Ok(())
+        })
     }
 
     /// Khóa ngày giao dịch theo múi giờ Việt Nam (UTC+7), định dạng YYYY-MM-DD.
@@ -286,7 +360,7 @@ impl PersistentStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::models::{EntryType, SignalStatus, SignalType, Timeframe};
     use chrono::TimeZone;
@@ -297,7 +371,7 @@ mod tests {
             .expect("valid UTC datetime")
     }
 
-    fn sample_signal(
+    pub(crate) fn sample_signal(
         id: &str,
         created_at: DateTime<Utc>,
         is_simulated: bool,
@@ -329,6 +403,7 @@ mod tests {
             telegram_message_id: None,
             dedup_key: dedup_key.to_string(),
             candle_timestamp: created_at.timestamp_millis(),
+            tp1_hit_candle_timestamp: None,
             is_simulated,
             confluence_score: 90,
             outcome_at: None,
@@ -747,6 +822,133 @@ mod tests {
         );
 
         let _ = fs::remove_file(&path);
+    }
+
+    fn test_store(label: &str) -> PersistentStore {
+        let dir = std::env::temp_dir().join(format!(
+            "bot-state-{label}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&dir).unwrap();
+        PersistentStore::new(dir.join("bot_state.json"))
+    }
+
+    fn backups(store: &PersistentStore) -> Vec<PathBuf> {
+        fs::read_dir(store.path().parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("bot_state.json.corrupt.")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn corrupt_state_survives_default_save() {
+        let store = test_store("corrupt");
+        let original = br#"{"signals": [{"id": "incomplete"#;
+        fs::write(store.path(), original).unwrap();
+        let loaded = store.load();
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap(),
+            serde_json::to_value(PersistentState::default()).unwrap()
+        );
+        let files = backups(&store);
+        assert_eq!(files.len(), 1);
+        assert_eq!(fs::read(&files[0]).unwrap(), original);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        store.save(&loaded).unwrap();
+        assert_eq!(fs::read(&files[0]).unwrap(), original);
+        fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn consecutive_corrupt_loads_preserve_both_originals() {
+        let store = test_store("repeated");
+        fs::write(store.path(), b"broken json").unwrap();
+        store.load();
+        let first = backups(&store).pop().unwrap();
+        // Invalid UTF-8 exercises the read failure path before JSON parsing.
+        fs::write(store.path(), [0xff, 0xfe]).unwrap();
+        store.load();
+        let files = backups(&store);
+        assert_eq!(files.len(), 2);
+        let second = files.iter().find(|path| **path != first).unwrap();
+        assert_eq!(fs::read(first).unwrap(), b"broken json");
+        assert_eq!(fs::read(second).unwrap(), [0xff, 0xfe]);
+        fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn locked_state_is_copied_when_rename_is_denied() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let store = test_store("copy");
+        fs::write(store.path(), b"corrupt").unwrap();
+        // Allow readers, but deny deletion/rename while this handle is open.
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(store.path())
+            .unwrap();
+        let loaded = store.load();
+        assert!(store.path().exists());
+        drop(handle);
+        store.save(&loaded).unwrap();
+        let files = backups(&store);
+        assert_eq!(files.len(), 1);
+        assert_eq!(fs::read(&files[0]).unwrap(), b"corrupt");
+        fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn failed_backup_is_retried_before_overwriting_state() {
+        let store = test_store("retry");
+        fs::create_dir(store.path()).unwrap();
+        let loaded = store.load();
+        assert!(store.save(&loaded).is_err());
+        assert!(backups(&store).is_empty());
+        fs::remove_dir(store.path()).unwrap();
+        fs::write(store.path(), b"unreadable").unwrap();
+        store.save(&loaded).unwrap();
+        assert_eq!(fs::read(&backups(&store)[0]).unwrap(), b"unreadable");
+        fs::remove_dir_all(store.path().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn write_atomic_durable_cleans_up_temp_files_on_success_and_error() {
+        let store = test_store("atomic");
+        let dir = store.path().parent().unwrap();
+        let tmp_count = || {
+            fs::read_dir(dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+                .count()
+        };
+
+        write_atomic_durable(store.path(), br#"{"ok":true}"#).unwrap();
+        assert_eq!(fs::read(store.path()).unwrap(), br#"{"ok":true}"#);
+        assert_eq!(tmp_count(), 0);
+
+        // Replacing a directory with a file fails rename; temp file must be cleaned up.
+        let blocked = dir.join("dir_target");
+        fs::create_dir(&blocked).unwrap();
+        assert!(write_atomic_durable(&blocked, b"payload").is_err());
+        assert_eq!(tmp_count(), 0);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

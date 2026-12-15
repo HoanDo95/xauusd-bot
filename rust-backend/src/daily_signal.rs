@@ -349,6 +349,7 @@ fn build_signal(
         telegram_message_id: None,
         dedup_key: daily_dedup_key(config, &plan.slot_key, &scenario.id),
         candle_timestamp: candle.timestamp,
+        tp1_hit_candle_timestamp: None,
         is_simulated: false,
         confluence_score: scenario.confidence,
         outcome_at: None,
@@ -469,6 +470,11 @@ async fn send_daily_signal(
     Ok(sent.first().map(|(_, message_id)| *message_id))
 }
 
+fn daily_session_open(now: DateTime<Utc>, config: &BotConfig) -> bool {
+    !PersistentStore::is_market_closed_weekend(now)
+        && PersistentStore::is_within_split_session(now, config.session_filter_enabled)
+}
+
 /// Evaluate one worker tick. Kept separate so the pure trigger/carry helpers are
 /// easy to test and the async lock usage stays explicit.
 async fn evaluate_daily_signals(state: &AppState) {
@@ -477,7 +483,7 @@ async fn evaluate_daily_signals(state: &AppState) {
         return;
     }
     let now = Utc::now();
-    if PersistentStore::is_market_closed_weekend(now) {
+    if !daily_session_open(now, &config) {
         return;
     }
     if !state
@@ -973,6 +979,7 @@ pub fn preview_daily_signal(
     let include_legacy =
         config.legacy_scanner_signal_enabled || config.scenario_auto_signal_enabled;
     let active = active_sides(signals, include_legacy);
+    let session_open = daily_session_open(now, config);
     let active_names: Vec<String> = active
         .iter()
         .map(|side| side.as_str().to_string())
@@ -1013,7 +1020,9 @@ pub fn preview_daily_signal(
         let already = daily.triggered_ids.iter().any(|id| id == &scenario.id);
         let mut blocked_reason = None;
         if crossed && age_ok && after_arm {
-            if let Some(side) = side {
+            if !session_open {
+                blocked_reason = Some("OFF_SESSION".to_string());
+            } else if let Some(side) = side {
                 if active.iter().any(|active_side| *active_side != side) {
                     blocked_reason = Some("OPPOSITE_ACTIVE".to_string());
                 } else if active.contains(&side) {
@@ -1415,6 +1424,7 @@ mod tests {
             telegram_message_id: None,
             dedup_key: "SIG-LOCK".to_string(),
             candle_timestamp: 0,
+            tp1_hit_candle_timestamp: None,
             is_simulated: false,
             confluence_score: 0,
             outcome_at: None,
@@ -1439,6 +1449,53 @@ mod tests {
             macro_flow_note: None,
             cancel_reason: None,
             management_note: None,
+        }
+    }
+
+    #[test]
+    fn daily_session_gate_and_preview_agree_at_vietnam_session_boundaries() {
+        let mut plan = plan();
+        plan.scenarios.scenarios = vec![scenario("PRIMARY", "bullish_breakout", "BULLISH", 100.0)];
+        for (day, hour, minute, enabled, expected) in [
+            (26, 21, 59, true, true),  // 04:59 VN
+            (26, 22, 0, true, false),  // 05:00 VN
+            (26, 22, 30, true, false), // 05:30 VN
+            (26, 23, 59, true, false), // 06:59 VN
+            (27, 0, 0, true, true),    // 07:00 VN
+            (26, 22, 30, false, true),
+            (28, 0, 0, false, false), // Saturday even with filtering off
+        ] {
+            let now = Utc
+                .with_ymd_and_hms(2026, 11, day, hour, minute, 0)
+                .unwrap();
+            let config = BotConfig {
+                session_filter_enabled: enabled,
+                ..BotConfig::default()
+            };
+            assert_eq!(
+                daily_session_open(now, &config),
+                expected,
+                "{now} filter={enabled}"
+            );
+            plan.generated_at = now - chrono::Duration::hours(1);
+            plan.valid_until = now + chrono::Duration::hours(1);
+            let mut bar = candle(101.0, 102.0, 99.0);
+            bar.timestamp = now.timestamp_millis() - Timeframe::M15.duration_millis();
+            let preview = preview_daily_signal(
+                &plan,
+                &[bar],
+                &[],
+                &DailySignalState::default(),
+                &config,
+                "TEST",
+                now,
+            );
+            let item = &preview.scenarios[0];
+            assert_eq!(item.would_trigger, expected);
+            assert_eq!(
+                item.blocked_reason.as_deref(),
+                (!expected).then_some("OFF_SESSION")
+            );
         }
     }
 

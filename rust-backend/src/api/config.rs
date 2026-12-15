@@ -60,12 +60,21 @@ pub(super) async fn update_config(
     }
 
     if let Err(err) = persist_state(&state).await {
-        warn!("⚠️ Không lưu được config xuống đĩa: {}", err);
+        // Roll back in-memory state so RAM and disk never diverge on disk errors.
+        *state.config.write().await = current_config.clone();
+        *state.telegram.write().await = TelegramNotifier::new(
+            current_config.telegram_bot_token.clone(),
+            current_config.telegram_chat_id.clone(),
+        );
+        warn!(
+            "⚠️ Không lưu được config xuống đĩa (đã rollback RAM): {}",
+            err
+        );
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
                 "status": "error",
-                "message": format!("Cấu hình đã cập nhật trong RAM nhưng ghi đĩa thất bại: {}", err)
+                "message": format!("Ghi cấu hình xuống đĩa thất bại (đã khôi phục cấu hình cũ): {}", err)
             })),
         );
     }

@@ -23,7 +23,7 @@ export default function AuthShield() {
           cache: 'no-store',
           credentials: 'same-origin',
         });
-        if (!cancelled && response.ok) {
+        if (!cancelled && (response.ok || response.status === 503)) {
           setVisible(false);
         }
       } catch {

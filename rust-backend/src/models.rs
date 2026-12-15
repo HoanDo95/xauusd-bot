@@ -194,6 +194,9 @@ pub struct Signal {
     /// Timestamp (ms) của cây nến đã đóng cửa sinh ra tín hiệu
     #[serde(default)]
     pub candle_timestamp: i64,
+    /// Opening timestamp (ms) of the TP1 candle. Runner checks start after it.
+    #[serde(default)]
+    pub tp1_hit_candle_timestamp: Option<i64>,
     /// Lệnh mô phỏng (bấm test) không tiêu hao quota 1 lệnh/ngày
     #[serde(default)]
     pub is_simulated: bool,
@@ -529,8 +532,8 @@ pub struct BotConfig {
     /// không bắn Telegram. Mặc định BẬT.
     #[serde(default = "default_true")]
     pub action_quiet_mode: bool,
-    /// Bật shadow research retest (chỉ journal/Telegram research, không signal/quota).
-    #[serde(default = "default_true")]
+    /// Retest shadow research đã ngừng dùng, mặc định tắt.
+    #[serde(default)]
     pub retest_shadow_enabled: bool,
     /// Số phút tối thiểu giữa hai cảnh báo cùng scenario + hướng + vùng trigger
     /// (5..=1440, mặc định 120). Đây là backstop; mỗi setup chỉ gửi 1 lần.
@@ -605,9 +608,8 @@ pub struct BotConfig {
     /// deterministic HTF H4/D1 swing. Mặc định TẮT; bật sau khi duyệt.
     #[serde(default)]
     pub legacy_swing_live_enabled: bool,
-    /// Bật shadow research cho RSI50 divergence pullback. Chỉ journal/API,
-    /// không tạo signal live, không gửi Telegram. Mặc định BẬT.
-    #[serde(default = "default_true")]
+    /// RSI50 divergence shadow research đã ngừng dùng, mặc định tắt.
+    #[serde(default)]
     pub rsi50_shadow_enabled: bool,
     /// Variant forward: chỉ dùng H4 divergence, bỏ H1 fallback (H1 âm trong
     /// backtest 2022–2026). Mặc định BẬT.
@@ -910,7 +912,7 @@ impl Default for BotConfig {
             divergence_alert_cooldown_minutes: default_divergence_alert_cooldown(),
             action_trigger_alert_enabled: true,
             action_quiet_mode: true,
-            retest_shadow_enabled: true,
+            retest_shadow_enabled: false,
             action_trigger_cooldown_minutes: default_action_trigger_cooldown(),
             action_watch_distance_atr: default_action_watch_distance_atr(),
             action_watch_max_distance_points: default_action_watch_max_distance_points(),
@@ -930,7 +932,7 @@ impl Default for BotConfig {
             legacy_swing_shadow_deterministic: true,
             legacy_swing_shadow_rsi_regime_50: false,
             legacy_swing_live_enabled: false,
-            rsi50_shadow_enabled: true,
+            rsi50_shadow_enabled: false,
             rsi50_shadow_h4_only: true,
             rsi50_swing_enabled: true,
             rsi50_swing_telegram_enabled: true,
@@ -1948,6 +1950,28 @@ mod tests {
         }
         .sanitized();
         assert!(!disabled.daily_plan_enabled);
+    }
+
+    #[test]
+    fn pruned_shadows_default_off_and_preserve_explicit_settings() {
+        let defaults = BotConfig::default();
+        assert!(!defaults.retest_shadow_enabled);
+        assert!(!defaults.rsi50_shadow_enabled);
+        assert!(defaults.legacy_swing_shadow_enabled);
+
+        let mut value = serde_json::to_value(defaults).unwrap();
+        let fields = value.as_object_mut().unwrap();
+        fields.remove("retest_shadow_enabled");
+        fields.remove("rsi50_shadow_enabled");
+        let legacy: BotConfig = serde_json::from_value(value.clone()).unwrap();
+        assert!(!legacy.retest_shadow_enabled);
+        assert!(!legacy.rsi50_shadow_enabled);
+
+        value["retest_shadow_enabled"] = true.into();
+        value["rsi50_shadow_enabled"] = true.into();
+        let enabled: BotConfig = serde_json::from_value(value).unwrap();
+        assert!(enabled.retest_shadow_enabled);
+        assert!(enabled.rsi50_shadow_enabled);
     }
 
     #[test]

@@ -188,20 +188,30 @@ pub(crate) fn pending_confirmation_ok(
 /// Quy tắc an toàn:
 /// - Chỉ xét nến có timestamp SAU cây nến sinh tín hiệu (không look-ahead).
 /// - Nếu cùng một cây nến vừa quét SL vừa chạm TP1 → tính SL (kịch bản xấu nhất).
-/// - Sau khi đã chạm TP1, nếu sau đó chạm SL thì giữ TP1Hit (đã chốt lời),
-///   nhưng nếu chạm TP2 trước thì nâng lên TP2Hit.
+/// - Từ nến sau TP1, chạm BE+1 thì đóng runner, chạm TP2 thì nâng lên TP2Hit.
 pub fn evaluate_active_signals(
     signals: &mut [Signal],
     candles: &[Candle],
     confirmation: PendingConfirmation,
 ) -> Vec<Signal> {
+    evaluate_active_signals_with_recovery(signals, candles, confirmation).0
+}
+
+/// Return outcome updates and whether a legacy TP1 timestamp needs saving.
+/// Backfilling a timestamp alone must never send another TP1 notification.
+pub(crate) fn evaluate_active_signals_with_recovery(
+    signals: &mut [Signal],
+    candles: &[Candle],
+    confirmation: PendingConfirmation,
+) -> (Vec<Signal>, bool) {
     const MAX_FILL_CANDLES: usize = 8;
 
     if candles.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
 
     let mut updates = Vec::new();
+    let mut recovered_tp1 = false;
 
     for signal in signals.iter_mut() {
         // RSI50 Swing is managed by its own worker so a runner stop after TP1
@@ -223,6 +233,30 @@ pub fn evaluate_active_signals(
         };
 
         let mut status = signal.status;
+        let hits_target = |candle: &Candle, price: f64| match signal.signal_type {
+            SignalType::Buy => candle.high >= price,
+            SignalType::Sell => candle.low <= price,
+        };
+        let closed_after_outcome = |candle: &Candle| {
+            signal.outcome_at.is_some_and(|at| {
+                candle
+                    .timestamp
+                    .saturating_add(candle.timeframe.duration_millis())
+                    > at.timestamp_millis()
+            })
+        };
+        if status == SignalStatus::Target1Hit && signal.tp1_hit_candle_timestamp.is_none() {
+            // Legacy state: a later TP2 candle must not be mistaken for the original TP1.
+            signal.tp1_hit_candle_timestamp = candles
+                .iter()
+                .find(|candle| {
+                    candle.timestamp > cutoff
+                        && !closed_after_outcome(candle)
+                        && hits_target(candle, signal.take_profit_1)
+                })
+                .map(|candle| candle.timestamp);
+            recovered_tp1 |= signal.tp1_hit_candle_timestamp.is_some();
+        }
         let mut changed = false;
         let mut filled = signal.is_entry_filled;
         let runner_stop = match signal.signal_type {
@@ -236,6 +270,17 @@ pub fn evaluate_active_signals(
             .enumerate()
             .filter(|(_, candle)| candle.timestamp > cutoff)
         {
+            if status == SignalStatus::Target1Hit {
+                // If TP1 has scrolled out of the buffer, use the recorded outcome time.
+                // Without either boundary we cannot safely replay the runner.
+                let after_tp1 = match signal.tp1_hit_candle_timestamp {
+                    Some(ts) => candle.timestamp > ts,
+                    None => closed_after_outcome(candle),
+                };
+                if !after_tp1 {
+                    continue;
+                }
+            }
             waited += 1;
             // Lệnh Limit/Breakout chưa khớp: chờ giá chạm entry.
             if !filled {
@@ -319,88 +364,39 @@ pub fn evaluate_active_signals(
                 continue;
             }
 
-            match signal.signal_type {
-                SignalType::Buy => {
-                    let active_stop = if status == SignalStatus::Target1Hit {
-                        runner_stop
-                    } else {
-                        signal.stop_loss
-                    };
-                    let hit_sl = candle.low <= active_stop;
-                    let hit_tp1 = candle.high >= signal.take_profit_1;
-                    let hit_tp2 = candle.high >= signal.take_profit_2;
-
-                    if hit_sl && hit_tp1 {
-                        // Cùng một nến vừa quét SL vừa chạm TP1: thận trọng tính SL.
-                        if status == SignalStatus::Target1Hit {
-                            status = SignalStatus::Target1Closed;
-                        } else if status != SignalStatus::Target1Closed {
-                            status = SignalStatus::StopLossHit;
-                        }
-                        changed = true;
-                        break;
-                    }
-                    if hit_sl {
-                        if status == SignalStatus::Target1Hit {
-                            status = SignalStatus::Target1Closed;
-                        } else if status != SignalStatus::Target1Closed {
-                            status = SignalStatus::StopLossHit;
-                        }
-                        changed = true;
-                        break;
-                    }
-                    if hit_tp2 {
-                        if status != SignalStatus::Target2Hit {
-                            status = SignalStatus::Target2Hit;
-                            changed = true;
-                        }
-                        break;
-                    }
-                    if hit_tp1 && status == SignalStatus::Active {
-                        status = SignalStatus::Target1Hit;
-                        changed = true;
-                    }
-                }
-                SignalType::Sell => {
-                    let active_stop = if status == SignalStatus::Target1Hit {
-                        runner_stop
-                    } else {
-                        signal.stop_loss
-                    };
-                    let hit_sl = candle.high >= active_stop;
-                    let hit_tp1 = candle.low <= signal.take_profit_1;
-                    let hit_tp2 = candle.low <= signal.take_profit_2;
-
-                    if hit_sl && hit_tp1 {
-                        if status == SignalStatus::Target1Hit {
-                            status = SignalStatus::Target1Closed;
-                        } else if status != SignalStatus::Target1Closed {
-                            status = SignalStatus::StopLossHit;
-                        }
-                        changed = true;
-                        break;
-                    }
-                    if hit_sl {
-                        if status == SignalStatus::Target1Hit {
-                            status = SignalStatus::Target1Closed;
-                        } else if status != SignalStatus::Target1Closed {
-                            status = SignalStatus::StopLossHit;
-                        }
-                        changed = true;
-                        break;
-                    }
-                    if hit_tp2 {
-                        if status != SignalStatus::Target2Hit {
-                            status = SignalStatus::Target2Hit;
-                            changed = true;
-                        }
-                        break;
-                    }
-                    if hit_tp1 && status == SignalStatus::Active {
-                        status = SignalStatus::Target1Hit;
-                        changed = true;
-                    }
-                }
+            let runner = status == SignalStatus::Target1Hit;
+            let active_stop = if runner {
+                runner_stop
+            } else {
+                signal.stop_loss
+            };
+            let hit_sl = match signal.signal_type {
+                SignalType::Buy => candle.low <= active_stop,
+                SignalType::Sell => candle.high >= active_stop,
+            };
+            // A stop takes precedence over targets touched in the same candle.
+            if hit_sl {
+                status = if runner {
+                    SignalStatus::Target1Closed
+                } else {
+                    SignalStatus::StopLossHit
+                };
+                changed = true;
+                break;
+            }
+            let first_tp1 = !runner && hits_target(candle, signal.take_profit_1);
+            if first_tp1 {
+                signal.tp1_hit_candle_timestamp = Some(candle.timestamp);
+            }
+            if hits_target(candle, signal.take_profit_2) {
+                status = SignalStatus::Target2Hit;
+                changed = true;
+                break;
+            }
+            if first_tp1 {
+                status = SignalStatus::Target1Hit;
+                changed = true;
+                continue;
             }
 
             // Daily View invalidation: a closed M15 beyond the plan's
@@ -465,7 +461,7 @@ pub fn evaluate_active_signals(
         }
     }
 
-    updates
+    (updates, recovered_tp1)
 }
 
 /// Tính hiệu suất từ lịch sử tín hiệu. Chỉ tính lệnh THẬT (`!is_simulated`).
@@ -606,6 +602,7 @@ mod tests {
             telegram_message_id: None,
             dedup_key: "XAU/USD_M15_1".to_string(),
             candle_timestamp,
+            tp1_hit_candle_timestamp: None,
             is_simulated: false,
             confluence_score: 90,
             outcome_at: None,
@@ -747,6 +744,132 @@ mod tests {
 
         assert!(!signals[0].is_entry_filled);
         assert_eq!(signals[0].status, SignalStatus::Active);
+    }
+
+    #[test]
+    fn repeated_ticks_only_apply_runner_levels_after_tp1_for_both_sides() {
+        for (trade, first, tp1, tp2, stop) in [
+            (
+                signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1),
+                candle(2, 100.0, 104.0, 99.0, 101.0),
+                candle(3, 101.0, 110.0, 100.0, 109.0),
+                candle(4, 109.0, 115.0, 108.0, 114.0),
+                candle(4, 109.0, 110.0, 101.0, 102.0),
+            ),
+            (
+                signal(SignalType::Sell, 100.0, 105.0, 90.0, 85.0, 1),
+                candle(2, 100.0, 101.0, 96.0, 99.0),
+                candle(3, 99.0, 100.0, 90.0, 91.0),
+                candle(4, 91.0, 92.0, 85.0, 86.0),
+                candle(4, 91.0, 99.0, 90.0, 98.0),
+            ),
+        ] {
+            let mut signals = [trade];
+            let mut bars = vec![first, tp1];
+            let confirmation = PendingConfirmation::default();
+            let updates = evaluate_active_signals(&mut signals, &bars, confirmation);
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].status, SignalStatus::Target1Hit);
+            assert_eq!(updates[0].tp1_hit_candle_timestamp, Some(3));
+
+            assert!(evaluate_active_signals(&mut signals, &bars, confirmation).is_empty());
+            assert_eq!(signals[0].status, SignalStatus::Target1Hit);
+            assert_eq!(signals[0].outcome_at, updates[0].outcome_at);
+
+            for (next, expected) in [
+                (tp2, SignalStatus::Target2Hit),
+                (stop, SignalStatus::Target1Closed),
+            ] {
+                let mut runner = signals.clone();
+                bars.push(next);
+                let updates = evaluate_active_signals(&mut runner, &bars, confirmation);
+                assert_eq!(updates.len(), 1);
+                assert_eq!(updates[0].status, expected);
+                assert_eq!(runner[0].status, expected);
+                bars.pop();
+            }
+        }
+    }
+
+    #[test]
+    fn runner_invalidation_waits_for_a_later_candle() {
+        let mut signals = [signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1)];
+        signals[0].invalidation_price = Some(104.0);
+        let bars = [
+            candle(2, 100.0, 110.0, 99.0, 103.0),
+            candle(3, 103.0, 108.0, 102.0, 103.0),
+        ];
+        let confirmation = PendingConfirmation::default();
+        evaluate_active_signals(&mut signals, &bars[..1], confirmation);
+        assert_eq!(signals[0].status, SignalStatus::Target1Hit);
+        assert!(evaluate_active_signals(&mut signals, &bars[..1], confirmation).is_empty());
+        evaluate_active_signals(&mut signals, &bars, confirmation);
+        assert_eq!(signals[0].status, SignalStatus::Target1Closed);
+        assert!(signals[0]
+            .cancel_reason
+            .as_deref()
+            .unwrap()
+            .contains("Invalidation"));
+    }
+
+    #[test]
+    fn legacy_runner_recovers_tp1_without_replaying_or_notifying() {
+        let mut trade = signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1);
+        trade.status = SignalStatus::Target1Hit;
+        trade.outcome_at = Some(Utc::now());
+        let mut json = serde_json::to_value(trade).unwrap();
+        json.as_object_mut()
+            .unwrap()
+            .remove("tp1_hit_candle_timestamp");
+        let mut signals: [Signal; 1] = [serde_json::from_value(json).unwrap()];
+        let bars = [
+            candle(1, 100.0, 112.0, 99.0, 102.0),
+            candle(2, 102.0, 104.0, 99.0, 101.0),
+            candle(3, 101.0, 110.0, 100.0, 109.0),
+            candle(4, 109.0, 115.0, 108.0, 114.0),
+        ];
+        let confirmation = PendingConfirmation::default();
+        let (updates, recovered) =
+            evaluate_active_signals_with_recovery(&mut signals, &bars[..3], confirmation);
+        assert!(updates.is_empty());
+        assert!(recovered);
+        assert_eq!(signals[0].status, SignalStatus::Target1Hit);
+        assert_eq!(signals[0].tp1_hit_candle_timestamp, Some(3));
+        let saved = serde_json::to_string(&signals).unwrap();
+        let mut restored: [Signal; 1] = serde_json::from_str(&saved).unwrap();
+        let (updates, recovered) =
+            evaluate_active_signals_with_recovery(&mut restored, &bars[..3], confirmation);
+        assert!(updates.is_empty());
+        assert!(!recovered);
+        evaluate_active_signals(&mut restored, &bars, confirmation);
+        assert_eq!(restored[0].status, SignalStatus::Target2Hit);
+    }
+
+    #[test]
+    fn legacy_runner_without_tp1_in_buffer_uses_candle_close_time() {
+        let step = Timeframe::M15.duration_millis();
+        let mut signals = [signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, step)];
+        signals[0].status = SignalStatus::Target1Hit;
+        let bars = [
+            candle(2 * step, 100.0, 105.0, 99.0, 104.0),
+            candle(3 * step, 104.0, 115.0, 103.0, 114.0),
+        ];
+        let confirmation = PendingConfirmation::default();
+        assert!(evaluate_active_signals(&mut signals, &bars[..1], confirmation).is_empty());
+        signals[0].outcome_at = Utc.timestamp_millis_opt(3 * step).single();
+        assert!(evaluate_active_signals(&mut signals, &bars[..1], confirmation).is_empty());
+        evaluate_active_signals(&mut signals, &bars, confirmation);
+        assert_eq!(signals[0].status, SignalStatus::Target2Hit);
+    }
+
+    #[test]
+    fn direct_tp2_records_tp1_without_a_separate_runner_update() {
+        let mut signals = [signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1)];
+        let bars = [candle(2, 100.0, 115.0, 99.0, 114.0)];
+        let updates = evaluate_active_signals(&mut signals, &bars, PendingConfirmation::default());
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].status, SignalStatus::Target2Hit);
+        assert_eq!(updates[0].tp1_hit_candle_timestamp, Some(2));
     }
 
     #[test]

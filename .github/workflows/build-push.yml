@@ -1,6 +1,6 @@
 name: build-push
 
-# Build API + dashboard images on the self-hosted runner and push to GHCR.
+# Build API + dashboard images on GitHub-hosted Ubuntu and push to GHCR.
 # The deploy server pulls images; it never compiles on the deploy step.
 # Triggered after CI is green (same pattern as edgepool).
 
@@ -24,8 +24,7 @@ env:
 jobs:
   images:
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
-    # Self-hosted: no GitHub-hosted minutes, no billing block.
-    runs-on: [self-hosted, xauusd-bot]
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write

@@ -952,6 +952,7 @@ mod tests {
             telegram_message_id: None,
             dedup_key: "XAU/USD_M15_1".to_string(),
             candle_timestamp: 1,
+            tp1_hit_candle_timestamp: None,
             is_simulated: false,
             confluence_score: 90,
             outcome_at: None,

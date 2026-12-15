@@ -5,8 +5,6 @@ on:
     branches: [main]
   workflow_dispatch:
 
-# The self-hosted runner has Docker access and can read the deploy directory.
-# Never run untrusted pull-request code on it; use a hosted runner for PRs.
 permissions:
   contents: read
 
@@ -15,7 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Shared 15 GB host: keep build parallelism and Node heap bounded.
+  # Keep build parallelism and Node heap bounded.
   CARGO_BUILD_JOBS: "2"
   CARGO_INCREMENTAL: "0"
   NODE_OPTIONS: "--max-old-space-size=2048"
@@ -24,8 +22,7 @@ env:
 jobs:
   rust:
     name: Rust (fmt + clippy + tests)
-    # Self-hosted to avoid GitHub-hosted billing/minutes restrictions.
-    runs-on: [self-hosted, xauusd-bot]
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: rust-backend
@@ -55,7 +52,7 @@ jobs:
 
   web:
     name: Web (lint + build)
-    runs-on: [self-hosted, xauusd-bot]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

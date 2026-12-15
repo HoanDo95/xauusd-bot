@@ -1,10 +1,10 @@
 use crate::action_alerts::candle_is_closed_and_fresh;
 use crate::ai_decision::{
     ai_decision_enabled, decision_blocks_or_approves, relaxed_candidate_config,
-    review_market_decision,
+    review_market_decision, AiDecision,
 };
 use crate::analyzer::GoldMarketAnalyzer;
-use crate::api::{attach_macro_flow_alignment, persist_state, AppState};
+use crate::api::{attach_macro_flow_alignment, dispatch_signal_outcomes, persist_state, AppState};
 use crate::decision_gates::confirmed_signal_with_gates;
 use crate::decision_trace::{
     config_hash, decision_id, h4_atr_percentile, snapshot_hash, wick_body_ratio, zone_quality,
@@ -35,8 +35,8 @@ use crate::session_alerts::evaluate_and_dispatch;
 use crate::signal_review::{review_blocks_signal, review_signal};
 use crate::signal_validation::validate_signal_levels;
 use crate::storage::PersistentStore;
-use crate::tracker::{evaluate_active_signals, PendingConfirmation};
-use crate::trigger_journal::{record, regime_label, TriggerEvent};
+use crate::tracker::{evaluate_active_signals_with_recovery, PendingConfirmation};
+use crate::trigger_journal::{record, regime_label, TriggerEvent, TriggerJournal};
 use crate::volume_delta::{compute_delta, delta_allows_signal};
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
@@ -445,39 +445,42 @@ fn record_setup_closed_event(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_ai_review_event(
-    state: &AppState,
+/// Only a deterministic VETO_ONLY candidate may proceed without a review.
+fn missing_ai_review_blocks(config: &BotConfig) -> bool {
+    !config.ai_review_mode.eq_ignore_ascii_case("VETO_ONLY") || !config.ai_signal_review_fail_open
+}
+
+fn evaluate_and_record_ai_decision(
+    journal: &TriggerJournal,
     config: &BotConfig,
     setup_id: Option<&str>,
     signal: &Signal,
-    action: &str,
-    confidence: f64,
-    model: &str,
-    blocked: bool,
-    reason: &str,
-) {
-    let Some(setup_id) = setup_id else {
-        return;
+    decision: Option<&AiDecision>,
+) -> (bool, String) {
+    let (blocked, reason) = match decision {
+        Some(decision) => {
+            decision_blocks_or_approves(signal, decision, config.ai_signal_review_min_confidence)
+        }
+        None => (
+            missing_ai_review_blocks(config),
+            "ai_unavailable".to_string(),
+        ),
     };
-    let mut event = TriggerEvent::new("ai_review");
-    event.setup_id = Some(setup_id.to_string());
-    event.signal_id = Some(signal.id.clone());
-    event.created_at = Some(Utc::now());
-    event.ai_action = Some(action.to_string());
-    event.ai_confidence = if action.eq_ignore_ascii_case("UNAVAILABLE") {
-        None
-    } else {
-        Some(confidence)
-    };
-    event.ai_model = Some(model.to_string());
-    event.ai_blocked = Some(blocked);
-    event.ai_reason = Some(reason.to_string());
-    record(
-        &state.trigger_journal,
-        config.trigger_journal_enabled,
-        &event,
-    );
+    // Unavailable decisions also need an audit trail for legacy candidates
+    // that have a signal ID but no watched setup.
+    if setup_id.is_some() || decision.is_none() {
+        let mut event = TriggerEvent::new("ai_review");
+        event.setup_id = setup_id.map(str::to_owned);
+        event.signal_id = Some(signal.id.clone());
+        event.created_at = Some(Utc::now());
+        event.ai_action = Some(decision.map_or("UNAVAILABLE", |d| &d.action).to_string());
+        event.ai_confidence = decision.map(|d| d.confidence_score);
+        event.ai_model = Some(decision.map_or("unavailable", |d| &d.model).to_string());
+        event.ai_blocked = Some(blocked);
+        event.ai_reason = Some(reason.clone());
+        record(journal, config.trigger_journal_enabled, &event);
+    }
+    (blocked, reason)
 }
 
 /// Build a **confirmed** signal from a valid scenario when the last closed M15
@@ -686,6 +689,95 @@ async fn record_scanner_gate(
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ScannerRoute {
+    Source,
+    SwingLive,
+    SwingShadow,
+}
+
+fn scanner_route(
+    source: &str,
+    config: &BotConfig,
+    signals: &[Signal],
+    candle_timestamp: i64,
+    signal_type: crate::models::SignalType,
+    candles: &[Candle],
+) -> Option<ScannerRoute> {
+    if source == "SCANNER_SCENARIO" {
+        return config
+            .scenario_auto_signal_enabled
+            .then_some(ScannerRoute::Source);
+    }
+    if config.legacy_scanner_signal_enabled {
+        return Some(ScannerRoute::Source);
+    }
+    if source != "LEGACY_SCANNER" {
+        return None;
+    }
+    // Live already takes precedence at emission. Shadow filters apply only
+    // when the candidate would actually be journaled as a simulation.
+    if config.legacy_swing_live_enabled && config.legacy_swing_shadow_deterministic {
+        return Some(ScannerRoute::SwingLive);
+    }
+    if !config.legacy_swing_shadow_enabled {
+        info!(
+            "📝 [Scanner] {} {} — reference only (live signal tắt).",
+            source, signal_type
+        );
+        return None;
+    }
+    if PersistentStore::has_swing_shadow_for_candle(signals, candle_timestamp) {
+        return None;
+    }
+    if config.legacy_swing_shadow_rsi_regime_50
+        && !legacy_swing_rsi_regime_allows(signal_type, candles, config.rsi_period)
+    {
+        info!(
+            "📝 [Swing Shadow] Bỏ qua {} — RSI regime 50 không thuận.",
+            signal_type
+        );
+        return None;
+    }
+    Some(ScannerRoute::SwingShadow)
+}
+
+fn live_scanner_events(signal: &Signal, source: &str) -> [(&'static str, &'static str, String); 3] {
+    [
+        (
+            "SETUP",
+            "done",
+            format!(
+                "Legacy scanner setup · {} · source {}",
+                signal.signal_type, source
+            ),
+        ),
+        (
+            "SIGNAL",
+            "done",
+            format!(
+                "E {:.2} · SL {:.2} · TP1 {:.2} · TP2 {:.2}",
+                signal.entry_price, signal.stop_loss, signal.take_profit_1, signal.take_profit_2
+            ),
+        ),
+        (
+            "TELEGRAM",
+            if signal.telegram_message_id.is_some() {
+                "done"
+            } else {
+                "skipped"
+            },
+            format!("scalp/primary message {:?}", signal.telegram_message_id),
+        ),
+    ]
+}
+
+fn record_live_scanner_events(signal: &Signal, source: &str) {
+    for (stage, status, detail) in live_scanner_events(signal, source) {
+        crate::workflow_events::record(&signal.id, stage, status, detail);
+    }
+}
+
 /// Background Scanner 24/7 — quét mỗi 15 giây để bám sát nến M15 vừa đóng.
 ///
 /// `initial_spot_cache` giữ lại kết quả spot/basis vừa fetch lúc bootstrap để
@@ -779,9 +871,9 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
             let fresh_candles = snapshot.candles;
             if !fresh_candles.is_empty() {
                 // Cập nhật TP1/TP2/SL cho các tín hiệu đang mở trước khi ghi đè nến.
-                let updates = {
+                let (updates, recovered_tp1) = {
                     let mut signals = state.signals.write().await;
-                    evaluate_active_signals(
+                    evaluate_active_signals_with_recovery(
                         &mut signals,
                         &fresh_candles,
                         PendingConfirmation {
@@ -801,47 +893,9 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                 *state.active_data_source.write().await = snapshot.source.clone();
                 if !updates.is_empty() {
                     info!("📈 Đã cập nhật {} tín hiệu theo TP/SL", updates.len());
-                    let extra_chat_ids =
-                        crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
-                    for update in updates.iter() {
-                        if update.dedup_key.starts_with("RSI50SWING_") {
-                            continue;
-                        }
-                        let stage = match update.status {
-                            crate::models::SignalStatus::Target1Hit => "TP1",
-                            crate::models::SignalStatus::Target1Closed => "",
-                            crate::models::SignalStatus::Target2Hit => "TP2",
-                            crate::models::SignalStatus::StopLossHit => "SL",
-                            crate::models::SignalStatus::Cancelled => "CANCELLED",
-                            crate::models::SignalStatus::Active => "",
-                        };
-                        if !stage.is_empty() {
-                            crate::workflow_events::record_at(
-                                &update.id,
-                                stage,
-                                update.outcome_at.unwrap_or_else(chrono::Utc::now),
-                                "done",
-                                format!("{:?} · outcome", update.status),
-                            );
-                        }
-                    }
-                    for update in updates.iter().filter(|signal| !signal.is_simulated) {
-                        let telegram = state.telegram.read().await.clone();
-                        let scalp_outcome = update.dedup_key.starts_with("DAILY_")
-                            || update.dedup_key.starts_with("RSI50SWING_")
-                            || update.dedup_key.starts_with("SWINGLIVE_");
-                        let result = if scalp_outcome {
-                            telegram
-                                .send_outcome_alert_to_chats(update, &extra_chat_ids)
-                                .await
-                                .map(|_| ())
-                        } else {
-                            telegram.send_outcome_alert(update).await.map(|_| ())
-                        };
-                        if let Err(err) = result {
-                            warn!("⚠️ Không gửi được Telegram outcome: {}", err);
-                        }
-                    }
+                    dispatch_signal_outcomes(&state, &config, &updates).await;
+                }
+                if recovered_tp1 || !updates.is_empty() {
                     if let Err(err) = persist_state(&state).await {
                         warn!("⚠️ Không lưu được kết quả TP/SL: {}", err);
                     }
@@ -1030,51 +1084,18 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                 if PersistentStore::is_duplicate_candle(&signals_snapshot, &signal.dedup_key) {
                     continue;
                 }
-                let source_enabled = match candidate_source {
-                    "SCANNER_SCENARIO" => config.scenario_auto_signal_enabled,
-                    _ => config.legacy_scanner_signal_enabled,
+                let Some(route) = scanner_route(
+                    candidate_source,
+                    &config,
+                    &signals_snapshot,
+                    latest_timestamp,
+                    signal.signal_type,
+                    &candles,
+                ) else {
+                    continue;
                 };
-                let swing_shadow = candidate_source == "LEGACY_SCANNER"
-                    && !config.legacy_scanner_signal_enabled
-                    && config.legacy_swing_shadow_enabled;
-                let swing_live = candidate_source == "LEGACY_SCANNER"
-                    && !config.legacy_scanner_signal_enabled
-                    && config.legacy_swing_live_enabled
-                    && config.legacy_swing_shadow_deterministic;
-                if !source_enabled && !swing_shadow && !swing_live {
-                    info!(
-                        "📝 [Scanner] {} {} candidate {} — reference only (live signal tắt).",
-                        candidate_source, signal.signal_type, signal.symbol
-                    );
-                    continue;
-                }
-                // A shadow record for this candle is already stored; do not
-                // re-run the AI/risk gates every 60 seconds on the same candle.
-                if swing_shadow
-                    && PersistentStore::has_swing_shadow_for_candle(
-                        &signals_snapshot,
-                        latest_timestamp,
-                    )
-                {
-                    continue;
-                }
-
-                // Optional RSI regime-50 gate for the deterministic shadow
-                // (same rule as the htf_h4_d1_rsi_regime_50 backtest).
-                if swing_shadow
-                    && config.legacy_swing_shadow_rsi_regime_50
-                    && !legacy_swing_rsi_regime_allows(
-                        signal.signal_type,
-                        &candles,
-                        config.rsi_period,
-                    )
-                {
-                    info!(
-                        "📝 [Swing Shadow] Bỏ qua {} — RSI regime 50 không thuận.",
-                        signal.signal_type
-                    );
-                    continue;
-                }
+                let swing_live = route == ScannerRoute::SwingLive;
+                let swing_shadow_allowed = route == ScannerRoute::SwingShadow;
 
                 // 6.7a RSI M15 (advisory/context) — luôn gắn vào tín hiệu.
                 let rsi = rsi_snapshot(
@@ -1138,92 +1159,48 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                     )
                     .await;
 
-                    let decision = match decision {
-                        Some(decision) => Some(decision),
-                        None => {
-                            if config.ai_signal_review_fail_open {
-                                warn!(
-                                    "⚠️ [AI Decision] Không có quyết định cho {} {} — fail-open (ai_signal_review_fail_open=true).",
-                                    signal.signal_type, signal.symbol
-                                );
-                                record_ai_review_event(
-                                    &state,
-                                    &config,
-                                    confirmed_setup_id.as_deref(),
-                                    &signal,
-                                    "UNAVAILABLE",
-                                    0.0,
-                                    "unavailable",
-                                    false,
-                                    "ai_unavailable_fail_open",
-                                );
-                                None
-                            } else {
-                                warn!(
-                                    "🛑 [AI Decision] Không có quyết định cho {} {} — fail-closed, bỏ qua tín hiệu.",
-                                    signal.signal_type, signal.symbol
-                                );
-                                record_ai_review_event(
-                                    &state,
-                                    &config,
-                                    confirmed_setup_id.as_deref(),
-                                    &signal,
-                                    "UNAVAILABLE",
-                                    0.0,
-                                    "unavailable",
-                                    true,
-                                    "ai_unavailable",
-                                );
-                                continue;
-                            }
-                        }
+                    let (blocked, reason) = evaluate_and_record_ai_decision(
+                        &state.trigger_journal,
+                        &config,
+                        confirmed_setup_id.as_deref(),
+                        &signal,
+                        decision.as_ref(),
+                    );
+                    let Some(decision) = decision.as_ref() else {
+                        warn!(
+                            "🛑 [AI Decision] Không có quyết định cho {} {} — fail-closed, bỏ qua tín hiệu.",
+                            signal.signal_type, signal.symbol
+                        );
+                        continue;
                     };
-                    if let Some(decision) = decision.as_ref() {
-                        *state.last_ai_decision.write().await = Some(decision.clone());
+                    *state.last_ai_decision.write().await = Some(decision.clone());
 
-                        signal.ai_verdict = Some(decision.action.clone());
-                        signal.ai_confidence = Some(decision.confidence_score);
-                        signal.ai_reason = Some(decision.reason.clone());
-                        if decision.macro_flow_alignment.is_some() {
-                            signal.macro_flow_alignment = decision.macro_flow_alignment.clone();
-                        }
-                        if decision.macro_flow_note.is_some() {
-                            signal.macro_flow_note = decision.macro_flow_note.clone();
-                        }
-                        if volume_source_has_buy_sell_delta(&active_volume_source) {
-                            signal.delta_ratio = Some(delta.delta_ratio);
-                            signal.cvd = Some(delta.cvd);
-                            signal.delta = Some(delta.delta);
-                        }
+                    signal.ai_verdict = Some(decision.action.clone());
+                    signal.ai_confidence = Some(decision.confidence_score);
+                    signal.ai_reason = Some(decision.reason.clone());
+                    if decision.macro_flow_alignment.is_some() {
+                        signal.macro_flow_alignment = decision.macro_flow_alignment.clone();
+                    }
+                    if decision.macro_flow_note.is_some() {
+                        signal.macro_flow_note = decision.macro_flow_note.clone();
+                    }
+                    if volume_source_has_buy_sell_delta(&active_volume_source) {
+                        signal.delta_ratio = Some(delta.delta_ratio);
+                        signal.cvd = Some(delta.cvd);
+                        signal.delta = Some(delta.delta);
+                    }
 
-                        let (blocked, reason) = decision_blocks_or_approves(
-                            &signal,
-                            decision,
-                            config.ai_signal_review_min_confidence,
-                        );
-                        record_ai_review_event(
-                            &state,
-                            &config,
-                            confirmed_setup_id.as_deref(),
-                            &signal,
-                            &decision.action,
-                            decision.confidence_score,
-                            &decision.model,
-                            blocked,
-                            &reason,
-                        );
-                        if blocked {
-                            warn!(
-                                "🧠 [AI Decision] Bỏ qua {} {}: {}",
-                                signal.signal_type, signal.symbol, reason
-                            );
-                            continue;
-                        }
-                        info!(
-                            "✅ [AI Decision] Cho qua {} {} — {}",
+                    if blocked {
+                        warn!(
+                            "🧠 [AI Decision] Bỏ qua {} {}: {}",
                             signal.signal_type, signal.symbol, reason
                         );
+                        continue;
                     }
+                    info!(
+                        "✅ [AI Decision] Cho qua {} {} — {}",
+                        signal.signal_type, signal.symbol, reason
+                    );
 
                     // Deterministic anti-chase gate: after an exhausted daily
                     // move, do not chase a breakout even if the AI approved it.
@@ -1331,7 +1308,7 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                     // 6.7f AI Chief Risk Officer VETO_ONLY (hành vi cũ).
                     // AI chỉ được veto/standby; không bao giờ sửa SL/TP live.
                     if config.ai_signal_review_enabled
-                        && !((swing_shadow || swing_live)
+                        && !((swing_shadow_allowed || swing_live)
                             && config.legacy_swing_shadow_deterministic)
                     {
                         let mut context = state.market_context.read().await.clone();
@@ -1379,7 +1356,7 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                                 );
                             }
                             None => {
-                                if config.ai_signal_review_fail_open {
+                                if !missing_ai_review_blocks(&config) {
                                     warn!(
                                         "⚠️ [AI Risk Officer] Không có review cho {} {} — fail-open, cho tín hiệu qua.",
                                         signal.signal_type, signal.symbol
@@ -1520,6 +1497,7 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                     } else {
                         warn!("⚠️ [Swing Live] telegram_alert_chat_ids rỗng — chỉ lên dashboard.");
                     }
+                    record_live_scanner_events(&signal, "SWINGLIVE");
                     state.signals.write().await.insert(0, signal);
                     if let Err(err) = persist_state(&state).await {
                         warn!("⚠️ [Swing Live] Không lưu được signal: {}", err);
@@ -1528,7 +1506,7 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                     continue;
                 }
 
-                if swing_shadow {
+                if swing_shadow_allowed {
                     signal.id = format!("SIG-SWING-{}", signal.id.trim_start_matches("SIG-"));
                     signal.dedup_key = format!("SWING_{}", signal.dedup_key);
                     signal.is_simulated = true;
@@ -1588,37 +1566,7 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                 }
 
                 signal.is_simulated = false;
-                crate::workflow_events::record(
-                    &signal.id,
-                    "SETUP",
-                    "done",
-                    format!(
-                        "Legacy scanner setup · {} · source {}",
-                        signal.signal_type, candidate_source
-                    ),
-                );
-                crate::workflow_events::record(
-                    &signal.id,
-                    "SIGNAL",
-                    "done",
-                    format!(
-                        "E {:.2} · SL {:.2} · TP1 {:.2} · TP2 {:.2}",
-                        signal.entry_price,
-                        signal.stop_loss,
-                        signal.take_profit_1,
-                        signal.take_profit_2
-                    ),
-                );
-                crate::workflow_events::record(
-                    &signal.id,
-                    "TELEGRAM",
-                    if signal.telegram_message_id.is_some() {
-                        "done"
-                    } else {
-                        "skipped"
-                    },
-                    format!("scalp/primary message {:?}", signal.telegram_message_id),
-                );
+                record_live_scanner_events(&signal, candidate_source);
                 state.signals.write().await.insert(0, signal);
 
                 if let Err(err) = persist_state(&state).await {
@@ -1831,7 +1779,139 @@ fn rsi_regime_series_allows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{Candle, Timeframe};
+    use crate::models::{Candle, SignalType, Timeframe};
+    use crate::storage::tests::sample_signal;
+
+    #[test]
+    fn missing_decision_always_blocks_but_veto_only_respects_fail_open() {
+        for fail_open in [true, false] {
+            let mut config = BotConfig {
+                ai_signal_review_enabled: true,
+                ai_review_mode: "DECISION".to_string(),
+                ai_signal_review_fail_open: fail_open,
+                ..BotConfig::default()
+            };
+            assert!(missing_ai_review_blocks(&config));
+            config.ai_review_mode = "VETO_ONLY".to_string();
+            assert_eq!(missing_ai_review_blocks(&config), !fail_open);
+        }
+    }
+
+    #[test]
+    fn missing_decision_records_blocked_event_with_or_without_a_setup() {
+        let journal = TriggerJournal::new(std::env::temp_dir().join(format!(
+            "missing_decision_{}_{}.jsonl",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        )));
+        let signal = sample_signal("candidate", Utc::now(), false, "XAUUSD_M15_1");
+        let config = BotConfig {
+            ai_signal_review_enabled: true,
+            ai_review_mode: "DECISION".to_string(),
+            ai_signal_review_fail_open: true,
+            trigger_journal_enabled: true,
+            ..BotConfig::default()
+        };
+        for setup_id in [None, Some("setup")] {
+            let (blocked, reason) =
+                evaluate_and_record_ai_decision(&journal, &config, setup_id, &signal, None);
+            assert!(blocked);
+            assert_eq!(reason, "ai_unavailable");
+        }
+        let events = journal.load(None);
+        std::fs::remove_file(journal.path()).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].setup_id, None);
+        assert_eq!(events[1].setup_id.as_deref(), Some("setup"));
+        for event in events {
+            assert_eq!(event.event, "ai_review");
+            assert_eq!(event.signal_id.as_deref(), Some("candidate"));
+            assert_eq!(event.ai_action.as_deref(), Some("UNAVAILABLE"));
+            assert_eq!(event.ai_confidence, None);
+            assert_eq!(event.ai_blocked, Some(true));
+            assert_eq!(event.ai_reason.as_deref(), Some("ai_unavailable"));
+        }
+    }
+
+    #[test]
+    fn shadow_dedup_and_rsi_gate_never_suppress_swing_live() {
+        let shadow = sample_signal("shadow", Utc::now(), true, "SWING_1");
+        let route = |config: &BotConfig, signals: &[Signal]| {
+            scanner_route(
+                "LEGACY_SCANNER",
+                config,
+                signals,
+                shadow.candle_timestamp,
+                SignalType::Buy,
+                &[],
+            )
+        };
+        for live in [true, false] {
+            let mut config = BotConfig {
+                legacy_scanner_signal_enabled: false,
+                legacy_swing_shadow_enabled: true,
+                legacy_swing_shadow_deterministic: true,
+                legacy_swing_live_enabled: live,
+                legacy_swing_shadow_rsi_regime_50: false,
+                ..BotConfig::default()
+            };
+            let expected = live.then_some(ScannerRoute::SwingLive);
+            assert_eq!(route(&config, std::slice::from_ref(&shadow)), expected);
+            assert_eq!(
+                route(&config, &[]),
+                Some(if live {
+                    ScannerRoute::SwingLive
+                } else {
+                    ScannerRoute::SwingShadow
+                })
+            );
+
+            // Insufficient history fails the shadow RSI regime check.
+            config.legacy_swing_shadow_rsi_regime_50 = true;
+            assert_eq!(route(&config, &[]), expected);
+            config.legacy_swing_shadow_enabled = false;
+            assert_eq!(route(&config, &[]), expected);
+        }
+    }
+
+    #[test]
+    fn scanner_respects_enabled_sources_and_requires_deterministic_swing_live() {
+        let mut config = BotConfig {
+            legacy_scanner_signal_enabled: false,
+            legacy_swing_shadow_enabled: false,
+            legacy_swing_live_enabled: true,
+            legacy_swing_shadow_deterministic: false,
+            scenario_auto_signal_enabled: false,
+            ..BotConfig::default()
+        };
+        let route = |source, config: &BotConfig| {
+            scanner_route(source, config, &[], 1, SignalType::Buy, &[])
+        };
+        assert_eq!(route("LEGACY_SCANNER", &config), None);
+        config.legacy_swing_shadow_deterministic = true;
+        assert_eq!(route("SCANNER_SCENARIO", &config), None);
+        config.scenario_auto_signal_enabled = true;
+        config.legacy_scanner_signal_enabled = true;
+        assert_eq!(
+            route("SCANNER_SCENARIO", &config),
+            Some(ScannerRoute::Source)
+        );
+        assert_eq!(route("LEGACY_SCANNER", &config), Some(ScannerRoute::Source));
+    }
+
+    #[test]
+    fn swing_live_records_setup_signal_and_actual_telegram_status() {
+        let mut signal = sample_signal("live", Utc::now(), false, "SWINGLIVE_1");
+        for (id, status) in [(None, "skipped"), (Some(42), "done")] {
+            signal.telegram_message_id = id;
+            let events = live_scanner_events(&signal, "SWINGLIVE");
+            assert!(events[0].2.contains("SWINGLIVE"));
+            assert_eq!(
+                events.map(|(stage, status, _)| (stage, status)),
+                [("SETUP", "done"), ("SIGNAL", "done"), ("TELEGRAM", status),]
+            );
+        }
+    }
 
     fn snapshot(live_price: Option<f64>, last_close: f64) -> MarketFeedSnapshot {
         MarketFeedSnapshot {

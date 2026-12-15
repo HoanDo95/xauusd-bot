@@ -193,6 +193,7 @@ pub fn signal_from_scenario(
         telegram_message_id: None,
         dedup_key,
         candle_timestamp: last_candle.timestamp,
+        tp1_hit_candle_timestamp: None,
         is_simulated: false,
         confluence_score: scenario.confidence,
         outcome_at: None,

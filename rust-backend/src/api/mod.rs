@@ -4,7 +4,7 @@ use crate::macro_flow::{align_signal_with_macro_flow, MacroFlowSnapshot};
 use crate::market_context::{htf_allows_signal, MarketContext};
 use crate::market_feed::MarketDataFeed;
 use crate::market_strategist::StrategistView;
-use crate::models::{BotConfig, Candle, DailyMacroReport, Signal};
+use crate::models::{BotConfig, Candle, DailyMacroReport, Signal, SignalStatus};
 use crate::news_filter::NewsFilterService;
 use crate::news_impact::{NewsImpactRecord, NewsImpactStore};
 use crate::rsi::{divergence_label, rsi_allows_signal, rsi_snapshot, RsiSnapshot};
@@ -12,7 +12,7 @@ use crate::scenarios::WatchedSetup;
 use crate::signal_review::{review_blocks_signal, review_signal};
 use crate::storage::{PersistentState, PersistentStore};
 use crate::telegram::TelegramNotifier;
-use crate::tracker::{evaluate_active_signals, PendingConfirmation};
+use crate::tracker::{evaluate_active_signals_with_recovery, PendingConfirmation};
 use crate::trigger_journal::TriggerJournal;
 use crate::volume_delta::delta_allows_signal;
 use axum::{
@@ -77,6 +77,7 @@ use setup_inbox::get_setup_inbox;
 use signals::{archive_signal, close_all_signals, get_all_signals, get_stats};
 use simulation::simulate_setup;
 use stream::stream_signals;
+pub use stream::SignalStream;
 use swing_shadow::get_swing_shadow;
 use telegram::{send_signal_telegram, trigger_test_telegram};
 use webhooks::{receive_candle_webhook, receive_tradingview_webhook};
@@ -98,6 +99,7 @@ pub struct AppState {
     pub config: Arc<RwLock<BotConfig>>,
     pub candles: Arc<RwLock<Vec<Candle>>>,
     pub signals: Arc<RwLock<Vec<Signal>>>,
+    pub signal_stream: Arc<SignalStream>,
     pub telegram: Arc<RwLock<TelegramNotifier>>,
     pub news_filter: Arc<RwLock<NewsFilterService>>,
     pub daily_report: Arc<RwLock<Option<DailyMacroReport>>>,
@@ -205,7 +207,9 @@ pub async fn persist_state(state: &AppState) -> Result<(), String> {
 
     tokio::task::spawn_blocking(move || store.save(&snapshot))
         .await
-        .map_err(|err| format!("Không thể hoàn tất tác vụ ghi trạng thái: {}", err))?
+        .map_err(|err| format!("Không thể hoàn tất tác vụ ghi trạng thái: {}", err))??;
+    state.signal_stream.changed.notify_waiters();
+    Ok(())
 }
 
 /// Khởi tạo Axum Router với đầy đủ REST Endpoints, TradingView Webhook & Daily Scheduler
@@ -296,9 +300,9 @@ pub fn create_router(state: AppState) -> Router {
 pub(crate) async fn evaluate_outcomes(state: &AppState) -> usize {
     let config = state.config.read().await.clone();
     let candles = state.candles.read().await.clone();
-    let updates = {
+    let (updates, recovered_tp1) = {
         let mut signals = state.signals.write().await;
-        evaluate_active_signals(
+        evaluate_active_signals_with_recovery(
             &mut signals,
             &candles,
             PendingConfirmation {
@@ -307,18 +311,82 @@ pub(crate) async fn evaluate_outcomes(state: &AppState) -> usize {
             },
         )
     };
-    if !updates.is_empty() {
-        for update in updates.iter().filter(|signal| !signal.is_simulated) {
-            let telegram = state.telegram.read().await.clone();
-            if let Err(err) = telegram.send_outcome_alert(update).await {
-                warn!("⚠️ Không gửi được Telegram outcome: {}", err);
-            }
-        }
+    if recovered_tp1 || !updates.is_empty() {
+        dispatch_signal_outcomes(state, &config, &updates).await;
         if let Err(err) = persist_state(state).await {
             warn!("⚠️ Không lưu được kết quả TP/SL: {}", err);
         }
     }
     updates.len()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OutcomeChannel {
+    Scalp,
+    Primary,
+}
+
+fn outcome_channel(signal: &Signal) -> Option<OutcomeChannel> {
+    if signal.is_simulated {
+        None
+    } else if signal.dedup_key.starts_with("DAILY_")
+        || signal.dedup_key.starts_with("RSI50SWING_")
+        || signal.dedup_key.starts_with("SWINGLIVE_")
+    {
+        Some(OutcomeChannel::Scalp)
+    } else {
+        Some(OutcomeChannel::Primary)
+    }
+}
+
+fn outcome_stage(signal: &Signal) -> Option<&'static str> {
+    if signal.dedup_key.starts_with("RSI50SWING_") {
+        return None;
+    }
+    match signal.status {
+        SignalStatus::Target1Hit => Some("TP1"),
+        SignalStatus::Target2Hit => Some("TP2"),
+        SignalStatus::StopLossHit => Some("SL"),
+        SignalStatus::Cancelled => Some("CANCELLED"),
+        SignalStatus::Active | SignalStatus::Target1Closed => None,
+    }
+}
+
+pub(crate) async fn dispatch_signal_outcomes(
+    state: &AppState,
+    config: &BotConfig,
+    updates: &[Signal],
+) {
+    // Journal the whole batch before any Telegram request can delay it.
+    for update in updates {
+        if let Some(stage) = outcome_stage(update) {
+            crate::workflow_events::record_at(
+                &update.id,
+                stage,
+                update.outcome_at.unwrap_or_else(Utc::now),
+                "done",
+                format!("{:?} · outcome", update.status),
+            );
+        }
+    }
+
+    let extra_chat_ids = crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
+    for update in updates {
+        let Some(channel) = outcome_channel(update) else {
+            continue;
+        };
+        let telegram = state.telegram.read().await.clone();
+        let result = match channel {
+            OutcomeChannel::Scalp => telegram
+                .send_outcome_alert_to_chats(update, &extra_chat_ids)
+                .await
+                .map(|_| ()),
+            OutcomeChannel::Primary => telegram.send_outcome_alert(update).await.map(|_| ()),
+        };
+        if let Err(err) = result {
+            warn!("⚠️ Không gửi được Telegram outcome: {}", err);
+        }
+    }
 }
 
 /// Trả lý do chặn nếu bộ lọc H4/D1 đang bật, context sẵn sàng và tín hiệu bị chặn.
@@ -515,6 +583,49 @@ mod tests {
     use super::config::{calculate_lot_response, default_current_price};
     use super::*;
     use crate::risk_manager::PositionSizer;
+    use crate::storage::tests::sample_signal;
+
+    #[test]
+    fn only_live_view_streams_send_outcomes_to_scalp_chats() {
+        for key in ["DAILY_1", "RSI50SWING_1", "SWINGLIVE_1"] {
+            let signal = sample_signal("test", Utc::now(), false, key);
+            assert_eq!(outcome_channel(&signal), Some(OutcomeChannel::Scalp));
+        }
+        for key in ["XAUUSD_M15_1", "SWING_1", "OTHER_DAILY_1", "DAILY"] {
+            let signal = sample_signal("test", Utc::now(), false, key);
+            assert_eq!(outcome_channel(&signal), Some(OutcomeChannel::Primary));
+        }
+        for key in ["SWING_1", "DAILY_1", "RSI50SWING_1", "SWINGLIVE_1"] {
+            let signal = sample_signal("test", Utc::now(), true, key);
+            assert_eq!(outcome_channel(&signal), None);
+        }
+    }
+
+    #[test]
+    fn outcome_stages_include_shadow_but_skip_rsi50_and_non_outcomes() {
+        for (status, stage) in [
+            (SignalStatus::Target1Hit, Some("TP1")),
+            (SignalStatus::Target2Hit, Some("TP2")),
+            (SignalStatus::StopLossHit, Some("SL")),
+            (SignalStatus::Cancelled, Some("CANCELLED")),
+            (SignalStatus::Active, None),
+            (SignalStatus::Target1Closed, None),
+        ] {
+            for (key, simulated) in [
+                ("SWING_1", true),
+                ("SWINGLIVE_1", false),
+                ("DAILY_1", false),
+                ("XAUUSD_M15_1", false),
+            ] {
+                let mut signal = sample_signal("test", Utc::now(), simulated, key);
+                signal.status = status;
+                assert_eq!(outcome_stage(&signal), stage);
+            }
+            let mut rsi50 = sample_signal("test", Utc::now(), false, "RSI50SWING_1");
+            rsi50.status = status;
+            assert_eq!(outcome_stage(&rsi50), None);
+        }
+    }
 
     #[test]
     fn default_price_prefers_live_then_last_close() {

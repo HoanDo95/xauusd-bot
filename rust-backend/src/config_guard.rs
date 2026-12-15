@@ -1,4 +1,4 @@
-//! Frozen forward-test profile guard.
+//! Frozen view-only profile guard.
 //!
 //! Config drift (for example `timeframe=H1` or confirmation disabled) must be
 //! visible immediately instead of silently changing live behavior. The guard
@@ -9,10 +9,10 @@ use crate::models::{BotConfig, Timeframe};
 use serde::Serialize;
 
 pub const EXPECTED_ACCOUNT_BALANCE: f64 = 10_000.0;
-pub const EXPECTED_RISK_PERCENTAGE: f64 = 0.3;
-pub const EXPECTED_MAX_DAILY_RISK_PERCENT: f64 = 1.0;
-pub const EXPECTED_MAX_DAILY_LOSS_R: f64 = 3.0;
-pub const EXPECTED_AI_MIN_CONFIDENCE: f64 = 0.65;
+pub const EXPECTED_RISK_PERCENTAGE: f64 = 1.0;
+pub const EXPECTED_MAX_DAILY_RISK_PERCENT: f64 = 3.0;
+pub const EXPECTED_MAX_DAILY_LOSS_R: f64 = 2.0;
+pub const EXPECTED_AI_MIN_CONFIDENCE: f64 = 0.75;
 pub const EXPECTED_MAX_SIGNALS_PER_DAY: usize = 3;
 pub const EXPECTED_MAX_CONCURRENT_SIGNALS: usize = 2;
 pub const EXPECTED_SAME_DIRECTION_COOLDOWN_MINUTES: i64 = 60;
@@ -81,22 +81,10 @@ pub fn evaluate(config: &BotConfig) -> Vec<ConfigWarning> {
             "session_filter_enabled=false; live split session (07:00–05:00 VN) is disabled.",
         ));
     }
-    if !config.session_shadow_enabled {
-        warnings.push(ConfigWarning::warning(
-            "session_shadow_disabled",
-            "session_shadow_enabled=false; session forward sampling stopped.",
-        ));
-    }
     if !config.action_trigger_alert_enabled {
         warnings.push(ConfigWarning::warning(
             "setup_alerts_disabled",
             "action_trigger_alert_enabled=false; realtime PRE_ALERT/TRIGGERED/INVALIDATED stopped.",
-        ));
-    }
-    if !config.htf_h4_filter_enabled || !config.htf_d1_filter_enabled {
-        warnings.push(ConfigWarning::warning(
-            "htf_filter_disabled",
-            "HTF H4/D1 filter is not fully enabled; counter-trend signals may pass.",
         ));
     }
     if changed(
@@ -180,39 +168,19 @@ pub fn has_errors(warnings: &[ConfigWarning]) -> bool {
 mod tests {
     use super::*;
 
-    fn frozen_profile() -> BotConfig {
-        BotConfig {
-            account_balance: EXPECTED_ACCOUNT_BALANCE,
-            risk_percentage: EXPECTED_RISK_PERCENTAGE,
-            max_daily_risk_percent: EXPECTED_MAX_DAILY_RISK_PERCENT,
-            max_daily_loss_r: EXPECTED_MAX_DAILY_LOSS_R,
-            ai_signal_review_min_confidence: EXPECTED_AI_MIN_CONFIDENCE,
-            max_signals_per_day: EXPECTED_MAX_SIGNALS_PER_DAY,
-            max_concurrent_signals: EXPECTED_MAX_CONCURRENT_SIGNALS,
-            same_direction_cooldown_minutes: EXPECTED_SAME_DIRECTION_COOLDOWN_MINUTES,
-            daily_quota_enabled: true,
-            session_filter_enabled: true,
-            trigger_confirmation_enabled: true,
-            risk_guardrails_enabled: true,
-            htf_h4_filter_enabled: true,
-            htf_d1_filter_enabled: true,
-            session_shadow_enabled: true,
-            session_shadow_telegram_enabled: true,
-            ..BotConfig::default()
-        }
-    }
-
     #[test]
-    fn frozen_profile_has_no_warnings() {
-        let warnings = evaluate(&frozen_profile());
+    fn default_config_has_no_warnings() {
+        let warnings = evaluate(&BotConfig::default());
         assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
         assert!(!has_errors(&warnings));
     }
 
     #[test]
     fn h1_timeframe_is_an_error() {
-        let mut config = frozen_profile();
-        config.timeframe = Timeframe::H1;
+        let config = BotConfig {
+            timeframe: Timeframe::H1,
+            ..BotConfig::default()
+        };
         let warnings = evaluate(&config);
         assert!(warnings.iter().any(|w| w.code == "timeframe_not_m15"));
         assert!(has_errors(&warnings));
@@ -220,28 +188,58 @@ mod tests {
 
     #[test]
     fn confirmation_off_is_an_error() {
-        let mut config = frozen_profile();
-        config.trigger_confirmation_enabled = false;
+        let config = BotConfig {
+            trigger_confirmation_enabled: false,
+            ..BotConfig::default()
+        };
         let warnings = evaluate(&config);
         assert!(warnings.iter().any(|w| w.code == "confirmation_disabled"));
         assert!(has_errors(&warnings));
     }
 
     #[test]
-    fn setup_alerts_off_is_a_warning_not_an_error() {
-        let mut config = frozen_profile();
-        config.action_trigger_alert_enabled = false;
+    fn risk_guardrails_off_is_an_error() {
+        let config = BotConfig {
+            risk_guardrails_enabled: false,
+            ..BotConfig::default()
+        };
         let warnings = evaluate(&config);
-        assert!(warnings.iter().any(|w| w.code == "setup_alerts_disabled"));
-        assert!(!has_errors(&warnings));
+        assert!(warnings
+            .iter()
+            .any(|w| w.code == "risk_guardrails_disabled"));
+        assert!(has_errors(&warnings));
     }
 
     #[test]
-    fn shadow_off_is_a_warning_not_an_error() {
-        let mut config = frozen_profile();
-        config.session_shadow_enabled = false;
+    fn active_profile_drift_is_reported_without_errors() {
+        let config = BotConfig {
+            session_filter_enabled: false,
+            action_trigger_alert_enabled: false,
+            ai_signal_review_min_confidence: 0.65,
+            account_balance: 5000.0,
+            risk_percentage: 0.3,
+            max_daily_risk_percent: 1.0,
+            max_daily_loss_r: 3.0,
+            max_concurrent_signals: 1,
+            same_direction_cooldown_minutes: 30,
+            ..BotConfig::default()
+        };
         let warnings = evaluate(&config);
-        assert!(warnings.iter().any(|w| w.code == "session_shadow_disabled"));
+        let expected = [
+            "session_filter_disabled",
+            "setup_alerts_disabled",
+            "ai_threshold_changed",
+            "account_balance_changed",
+            "risk_percentage_changed",
+            "daily_risk_changed",
+            "daily_loss_changed",
+            "max_concurrent_changed",
+            "cooldown_changed",
+        ];
+        assert_eq!(warnings.len(), expected.len());
+        for code in expected {
+            assert!(warnings.iter().any(|w| w.code == code), "missing {code}");
+        }
         assert!(!has_errors(&warnings));
     }
 }
