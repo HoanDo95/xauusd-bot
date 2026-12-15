@@ -3,34 +3,36 @@ use crate::config_guard;
 use crate::decision_trace::{config_hash, STRATEGY_VERSION};
 use crate::models::Timeframe;
 use crate::storage::PersistentStore;
-use axum::{extract::State, response::IntoResponse, Json};
+use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
-fn timeframe_millis(timeframe: Timeframe) -> i64 {
-    match timeframe {
-        Timeframe::M15 => 15 * 60 * 1000,
-        Timeframe::H1 => 60 * 60 * 1000,
-        Timeframe::H4 => 4 * 60 * 60 * 1000,
-    }
-}
-
-/// Feed chỉ "ok" khi nguồn hiện tại không phải fallback/không có basis và
-/// scanner vừa tick trong vòng 180 giây. Không có lần quét nào cũng là degraded.
+/// The scanner must stay alive even when the market stops producing candles.
 fn feed_is_ok(
     active_data_source: &str,
     last_scan_at: Option<DateTime<Utc>>,
+    candle_age_secs: Option<i64>,
+    timeframe: Timeframe,
     now: DateTime<Utc>,
 ) -> bool {
     if active_data_source.eq_ignore_ascii_case("FALLBACK_SEED")
         || active_data_source.eq_ignore_ascii_case("SPOT_BASIS_UNAVAILABLE")
+        || last_scan_at.is_none_or(|at| (now - at).num_seconds() > 180)
     {
         return false;
     }
 
-    last_scan_at
-        .map(|at| (now - at).num_seconds() <= 180)
-        .unwrap_or(false)
+    let live = !PersistentStore::is_market_closed_weekend(now)
+        && PersistentStore::is_within_split_session(now, true);
+    !live || candle_age_secs.is_some_and(|age| age <= timeframe.duration_millis() / 1000 + 300)
+}
+
+fn health_status(feed_ok: bool) -> (StatusCode, &'static str) {
+    if feed_ok {
+        (StatusCode::OK, "healthy")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "degraded")
+    }
 }
 
 pub(super) async fn health_check(State(state): State<AppState>) -> impl IntoResponse {
@@ -49,15 +51,15 @@ pub(super) async fn health_check(State(state): State<AppState>) -> impl IntoResp
     let price_source = price_source_label(&active_data_source, spot_basis);
     let now = Utc::now();
 
-    let (candles_count, candle_age_secs) = {
+    let (candles_count, candle_age_secs, timeframe) = {
         let candles = state.candles.read().await;
-        let age = candles.last().map(|candle| {
-            let close_time = candle
-                .timestamp
-                .saturating_add(timeframe_millis(candle.timeframe));
-            ((now.timestamp_millis() - close_time) / 1000).max(0)
+        let latest = candles.last();
+        let timeframe = latest.map_or(config.timeframe, |candle| candle.timeframe);
+        let age = latest.map(|candle| {
+            let close_time = candle.timestamp.saturating_add(timeframe.duration_millis());
+            (now.timestamp_millis().saturating_sub(close_time) / 1000).max(0)
         });
-        (candles.len(), age)
+        (candles.len(), age, timeframe)
     };
 
     let signals_today = PersistentStore::count_live_signals_today(&signals, now);
@@ -77,7 +79,13 @@ pub(super) async fn health_check(State(state): State<AppState>) -> impl IntoResp
     let spot_basis_age_secs = spot_basis
         .and(spot_basis_at)
         .map(|at| (now - at).num_seconds().max(0));
-    let feed_ok = feed_is_ok(&active_data_source, last_scan_at, now);
+    let feed_ok = feed_is_ok(
+        &active_data_source,
+        last_scan_at,
+        candle_age_secs,
+        timeframe,
+        now,
+    );
     let macro_flow_ok = macro_flow.is_some()
         && macro_flow_updated_at
             .map(|at| (now - at).num_seconds() <= 30 * 60)
@@ -88,9 +96,9 @@ pub(super) async fn health_check(State(state): State<AppState>) -> impl IntoResp
     let macro_flow_confidence = macro_flow
         .as_ref()
         .map(|snapshot| snapshot.scorecard.confidence);
-    let status = if feed_ok { "healthy" } else { "degraded" };
+    let (http_status, status) = health_status(feed_ok);
 
-    Json(json!({
+    let body = Json(json!({
         "status": status,
         "service": "Gold Signal Bot (Rust Backend)",
         "engine": "Tokio 1.40 / Axum 0.7 High Performance",
@@ -187,7 +195,8 @@ pub(super) async fn health_check(State(state): State<AppState>) -> impl IntoResp
         "webhookPassphraseConfigured": !config.webhook_passphrase.trim().is_empty(),
         "cron_schedule": "07:00 AM Daily",
         "tradingview_webhook": "/api/webhook/tradingview"
-    }))
+    }));
+    (http_status, body)
 }
 
 #[cfg(test)]
@@ -206,11 +215,55 @@ mod tests {
     #[test]
     fn feed_is_ok_requires_recent_scan_and_live_source() {
         let now = at(0);
-        assert!(feed_is_ok("BINANCE_PAXG", Some(at(60)), now));
-        assert!(feed_is_ok("TWELVEDATA", Some(at(180)), now));
-        assert!(!feed_is_ok("BINANCE_PAXG", Some(at(181)), now));
-        assert!(!feed_is_ok("BINANCE_PAXG", None, now));
-        assert!(!feed_is_ok("FALLBACK_SEED", Some(at(1)), now));
-        assert!(!feed_is_ok("SPOT_BASIS_UNAVAILABLE", Some(at(1)), now));
+        let ok = |source, scan| feed_is_ok(source, scan, Some(60), Timeframe::M15, now);
+        assert!(ok("BINANCE_PAXG", Some(at(60))));
+        assert!(ok("TWELVEDATA", Some(at(180))));
+        assert!(!ok("BINANCE_PAXG", Some(at(181))));
+        assert!(!ok("BINANCE_PAXG", None));
+        assert!(!ok("FALLBACK_SEED", Some(at(1))));
+        assert!(!ok("SPOT_BASIS_UNAVAILABLE", Some(at(1))));
+    }
+
+    #[test]
+    fn live_feed_requires_a_recent_closed_candle() {
+        let now = at(0);
+        let ok = |age, timeframe| feed_is_ok("EXNESS", Some(now), age, timeframe, now);
+        assert!(ok(Some(1200), Timeframe::M15));
+        assert!(!ok(Some(1201), Timeframe::M15));
+        assert!(!ok(None, Timeframe::M15));
+        assert!(ok(Some(3900), Timeframe::H1));
+        assert!(!ok(Some(3901), Timeframe::H1));
+    }
+
+    #[test]
+    fn weekends_and_rollover_only_relax_candle_freshness() {
+        // Saturday, Sunday, Tuesday 05:00 and 06:59 VN.
+        for (day, hour, minute) in [(7, 12, 0), (8, 12, 0), (9, 22, 0), (9, 23, 59)] {
+            let now = Utc
+                .with_ymd_and_hms(2026, 11, day, hour, minute, 0)
+                .unwrap();
+            let ok = |source, scan, age| feed_is_ok(source, scan, age, Timeframe::M15, now);
+            assert!(ok("EXNESS", Some(now), Some(86400)));
+            assert!(ok("EXNESS", Some(now), None));
+            assert!(!ok("EXNESS", None, None));
+            assert!(!ok("FALLBACK_SEED", Some(now), None));
+        }
+        let reopen = Utc.with_ymd_and_hms(2026, 11, 10, 0, 0, 0).unwrap();
+        assert!(!feed_is_ok(
+            "EXNESS",
+            Some(reopen),
+            None,
+            Timeframe::M15,
+            reopen
+        ));
+    }
+
+    #[test]
+    fn http_status_matches_feed_health() {
+        assert_eq!(health_status(true), (StatusCode::OK, "healthy"));
+        assert_eq!(
+            health_status(false),
+            (StatusCode::SERVICE_UNAVAILABLE, "degraded")
+        );
     }
 }

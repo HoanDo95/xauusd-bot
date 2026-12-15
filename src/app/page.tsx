@@ -479,7 +479,8 @@ export default function DashboardPage() {
       void loadCandles();
       void loadNewsCalendar();
       void loadNewsImpact();
-        void loadSwingShadow();
+      void loadSwingShadow();
+      void loadRsi50Swing();
       void loadMarketContext();
     }, 60_000);
 

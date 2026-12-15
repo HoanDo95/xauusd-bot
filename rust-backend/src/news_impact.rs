@@ -1345,43 +1345,19 @@ impl NewsImpactStore {
     }
 
     pub fn save(&self, records: &[NewsImpactRecord]) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|err| {
-                    format!("Không tạo được thư mục {}: {}", parent.display(), err)
-                })?;
-            }
-        }
         let file = NewsImpactFile {
             schema: NEWS_IMPACT_SCHEMA,
             records: records.to_vec(),
         };
         let data = serde_json::to_string_pretty(&file)
             .map_err(|err| format!("Không serialize được news impact: {}", err))?;
-        let tmp_path = self.path.with_extension("json.tmp");
-        fs::write(&tmp_path, data)
-            .map_err(|err| format!("Không ghi được file tạm {}: {}", tmp_path.display(), err))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-        }
-
-        fs::rename(&tmp_path, &self.path).map_err(|err| {
+        crate::storage::write_atomic_durable(&self.path, data.as_bytes()).map_err(|err| {
             format!(
-                "Không thể thay thế file news impact {}: {}",
+                "Không thể ghi bền vững file news impact {}: {}",
                 self.path.display(),
                 err
             )
-        })?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        })
     }
 }
 

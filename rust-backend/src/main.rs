@@ -1,3 +1,4 @@
+use axum::extract::DefaultBodyLimit;
 use axum::http::HeaderValue;
 use gold_signal_bot::api::{create_router, AppState};
 use gold_signal_bot::daily_plan::DailyPlanStore;
@@ -16,14 +17,48 @@ use std::time::Instant;
 use tokio::sync::RwLock;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::trace::TraceLayer;
-use tracing::{error, info, warn, Level};
-use tracing_subscriber::FmtSubscriber;
+use tracing::{error, info, warn};
+use tracing_subscriber::{EnvFilter, FmtSubscriber};
+
+const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            warn!("⚠️ Không lắng nghe được tín hiệu Ctrl+C: {}", err);
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(err) => {
+                warn!("⚠️ Không lắng nghe được tín hiệu SIGTERM: {}", err);
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => info!("🛑 Nhận Ctrl+C — đang dừng server an toàn..."),
+        _ = terminate => info!("🛑 Nhận SIGTERM — đang dừng server an toàn..."),
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Tracing/Logging chuẩn production
+    dotenvy::dotenv().ok();
+
+    // 1. Tracing/Logging chuẩn production (tôn trọng RUST_LOG từ env/.env)
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let subscriber = FmtSubscriber::builder()
-        .with_max_level(Level::INFO)
+        .with_env_filter(env_filter)
         .with_target(true)
         .with_thread_ids(true)
         .compact()
@@ -32,8 +67,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|err| format!("Thiết lập hệ thống log thất bại: {}", err))?;
 
     info!("🚀 Đang khởi động Gold Quant & Signal Bot (Rust High-Performance Architecture)...");
-
-    dotenvy::dotenv().ok();
 
     let port = std::env::var("PORT")
         .unwrap_or_else(|_| "8080".to_string())
@@ -137,6 +170,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let initial_live_price = initial_snapshot.live_price;
     let initial_data_source = initial_snapshot.source.clone();
+    let initial_volume_source = initial_snapshot.volume_source.clone();
+    let initial_live_spread = if initial_data_source.eq_ignore_ascii_case("EXNESS") {
+        market_feed.exness_spread()
+    } else {
+        None
+    };
     let initial_candles = initial_snapshot.candles;
     info!(
         "📊 Đã nạp {} cây nến đã đóng cửa từ {} (live={:?})",
@@ -185,6 +224,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config: Arc::new(RwLock::new(config.clone())),
         candles: Arc::new(RwLock::new(initial_candles)),
         signals: Arc::new(RwLock::new(persisted.signals)),
+        signal_stream: Arc::default(),
         telegram: Arc::new(RwLock::new(TelegramNotifier::new(
             config.telegram_bot_token.clone(),
             config.telegram_chat_id.clone(),
@@ -194,9 +234,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         store: Arc::new(store),
         market_feed: Arc::new(market_feed),
         live_price: Arc::new(RwLock::new(initial_live_price)),
-        live_spread: Arc::new(RwLock::new(None)),
+        live_spread: Arc::new(RwLock::new(initial_live_spread)),
         active_data_source: Arc::new(RwLock::new(initial_data_source)),
-        active_volume_source: Arc::new(RwLock::new("BINANCE_PAXG".to_string())),
+        active_volume_source: Arc::new(RwLock::new(initial_volume_source)),
         spot_price: Arc::new(RwLock::new(initial_spot_price)),
         spot_basis: Arc::new(RwLock::new(initial_spot_basis)),
         sent_session_alerts: Arc::new(RwLock::new(persisted.sent_session_alerts)),
@@ -268,7 +308,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .allow_methods(Any)
         .allow_headers(Any);
 
+    let persist_lock = state.persist_lock.clone();
     let app = create_router(state)
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .layer(cors)
         .layer(TraceLayer::new_for_http());
 
@@ -279,7 +321,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    // Đợi các tác vụ persist_state đang chạy ghi xong xuống đĩa trước khi thoát.
+    let _persist_guard = persist_lock.lock().await;
+    info!("✅ Server đã dừng an toàn.");
 
     Ok(())
 }

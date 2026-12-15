@@ -15,6 +15,7 @@ use crate::rsi50_shadow::{
     arm_setup, evaluate_armed, m15_candles, LevelsMode, Rsi50Setup, Rsi50ShadowState,
     Rsi50ShadowStore,
 };
+use crate::signal_validation::allowed_risk_bounds;
 use crate::storage::PersistentStore;
 use chrono::{DateTime, FixedOffset, Utc};
 use std::time::Duration as StdDuration;
@@ -77,18 +78,7 @@ async fn evaluate(state: &AppState, store: &Rsi50ShadowStore) {
         if manage_live_signal(state, store, &mut swing_state, &bars, &config, now).await {
             return;
         }
-    } else if let Some(signal) = state.signals.read().await.iter().find(|signal| {
-        !signal.is_simulated
-            && signal.dedup_key.starts_with("RSI50SWING_")
-            && matches!(
-                signal.status,
-                SignalStatus::Active | SignalStatus::Target1Hit
-            )
-    }) {
-        // Crash recovery: the signal exists but the state file missed it.
-        swing_state.live_signal_id = Some(signal.id.clone());
-        swing_state.live_tp1_hit = signal.status == SignalStatus::Target1Hit;
-        swing_state.live_last_candle = Some(signal.candle_timestamp);
+    } else if recover_live_signal(&mut swing_state, state.signals.read().await.as_slice()) {
         let _ = store.save_state(&swing_state);
         return;
     }
@@ -280,6 +270,53 @@ async fn evaluate(state: &AppState, store: &Rsi50ShadowStore) {
     );
 }
 
+fn is_terminal(status: SignalStatus) -> bool {
+    matches!(
+        status,
+        SignalStatus::Target1Closed
+            | SignalStatus::Target2Hit
+            | SignalStatus::StopLossHit
+            | SignalStatus::Cancelled
+    )
+}
+
+/// Crash recovery when the signal was saved before its Swing state.
+fn recover_live_signal(swing_state: &mut Rsi50ShadowState, signals: &[Signal]) -> bool {
+    let Some(signal) = signals.iter().find(|signal| {
+        !signal.is_simulated
+            && signal.dedup_key.starts_with("RSI50SWING_")
+            && !is_terminal(signal.status)
+    }) else {
+        return false;
+    };
+    swing_state.live_signal_id = Some(signal.id.clone());
+    swing_state.live_tp1_hit = signal.status == SignalStatus::Target1Hit;
+    swing_state.live_last_candle = Some(
+        signal
+            .tp1_hit_candle_timestamp
+            .unwrap_or(signal.candle_timestamp),
+    );
+    true
+}
+
+fn close_stopped_runner(
+    signal: &mut Signal,
+    swing_state: &mut Rsi50ShadowState,
+    hit_sl: bool,
+    outcome_time: DateTime<Utc>,
+) -> bool {
+    if signal.status != SignalStatus::Target1Hit || !hit_sl {
+        return false;
+    }
+    signal.status = SignalStatus::Target1Closed;
+    signal.outcome_at = Some(outcome_time);
+    signal.management_note = Some(
+        "RSI50 Swing — runner stopped after TP1; TP1 +2R booked, no new Telegram.".to_string(),
+    );
+    reset_live_state(swing_state);
+    true
+}
+
 async fn manage_live_signal(
     state: &AppState,
     store: &Rsi50ShadowStore,
@@ -302,10 +339,7 @@ async fn manage_live_signal(
         clear_live_state(store, swing_state);
         return false;
     };
-    if matches!(
-        signal.status,
-        SignalStatus::Target2Hit | SignalStatus::StopLossHit | SignalStatus::Cancelled
-    ) {
+    if is_terminal(signal.status) {
         clear_live_state(store, swing_state);
         return false;
     }
@@ -361,12 +395,7 @@ async fn manage_live_signal(
             clear_live_state(store, swing_state);
             return false;
         }
-        if signal.status == SignalStatus::Target1Hit && hit_sl {
-            // Runner stopped after TP1: book TP1 (+2R), do not turn it into -1R.
-            signal.management_note = Some(
-                "RSI50 Swing — runner stopped after TP1; TP1 +2R booked, no new Telegram."
-                    .to_string(),
-            );
+        if close_stopped_runner(&mut signal, swing_state, hit_sl, outcome_time) {
             set_signal(state, &signal).await;
             crate::workflow_events::record_at(
                 &signal.id,
@@ -375,7 +404,7 @@ async fn manage_live_signal(
                 "done",
                 "Runner stopped after TP1 · TP1 +2R kept",
             );
-            clear_live_state(store, swing_state);
+            let _ = store.save_state(swing_state);
             return false;
         }
         if hit_tp2 {
@@ -397,6 +426,7 @@ async fn manage_live_signal(
         }
         if signal.status == SignalStatus::Active && hit_tp1 {
             signal.status = SignalStatus::Target1Hit;
+            signal.tp1_hit_candle_timestamp = Some(candle.timestamp);
             signal.outcome_at = Some(outcome_time);
             signal.management_note = Some(
                 "RSI50 Swing — TP1 +2R booked; runner to structural TP2 remains open.".to_string(),
@@ -450,13 +480,17 @@ async fn set_signal(state: &AppState, signal: &Signal) {
 }
 
 fn clear_live_state(store: &Rsi50ShadowStore, swing_state: &mut Rsi50ShadowState) {
+    reset_live_state(swing_state);
+    let _ = store.save_state(swing_state);
+}
+
+fn reset_live_state(swing_state: &mut Rsi50ShadowState) {
     swing_state.active = None;
     swing_state.live_signal_id = None;
     swing_state.live_tp1_hit = false;
     swing_state.live_last_candle = None;
     swing_state.last_skip_reason = None;
     swing_state.updated_at = Some(Utc::now());
-    let _ = store.save_state(swing_state);
 }
 
 /// Strict HTF alignment for the live RSI50 Swing stream.
@@ -493,7 +527,8 @@ fn build_live_signal(
     let take_profit_1 = setup.take_profit_1?;
     let take_profit_2 = setup.take_profit_2?;
     let risk = (entry - stop_loss).abs();
-    if !(3.0..=45.0).contains(&risk) {
+    let (min_risk, max_risk) = allowed_risk_bounds(entry);
+    if !(min_risk..=max_risk).contains(&risk) {
         return None;
     }
     let reward_tp1 = (take_profit_1 - entry).abs();
@@ -578,6 +613,7 @@ fn build_live_signal(
         telegram_message_id: None,
         dedup_key,
         candle_timestamp: last.timestamp,
+        tp1_hit_candle_timestamp: None,
         is_simulated: false,
         confluence_score: 70,
         outcome_at: None,
@@ -698,6 +734,113 @@ mod tests {
         context.h1.bias = h1.to_string();
         context.h4.bias = h4.to_string();
         context
+    }
+
+    #[test]
+    fn live_swing_accepts_risk_through_one_and_a_half_percent() {
+        for risk in [50.0, 60.0, 65.0] {
+            assert_eq!(
+                live_signal(risk).map(|s| s.risk_points),
+                (risk <= 60.0).then_some(risk)
+            );
+        }
+    }
+
+    fn live_signal(risk: f64) -> Option<Signal> {
+        let now = Utc::now();
+        let last = Candle {
+            timestamp: now.timestamp_millis() - Timeframe::M15.duration_millis(),
+            open: 3999.0,
+            high: 4001.0,
+            low: 3998.0,
+            close: 4000.0,
+            volume: 1.0,
+            taker_buy_volume: 0.0,
+            timeframe: Timeframe::M15,
+        };
+        let setup = Rsi50Setup {
+            id: "test".into(),
+            direction: "BUY".into(),
+            divergence_tf: "H4".into(),
+            divergence_direction: "BULLISH".into(),
+            detected_at: now,
+            detected_candle: last.timestamp,
+            expires_candle: last.timestamp,
+            rsi_at_detect: 50.0,
+            rsi_pullback_seen: true,
+            pullback_at: Some(now),
+            zone_kind: None,
+            zone_price: None,
+            entry: Some(last.close),
+            stop_loss: Some(last.close - risk),
+            take_profit_1: Some(last.close + 2.0 * risk),
+            take_profit_2: Some(last.close + 3.0 * risk),
+            risk_reward: Some(3.0),
+            trigger_candle: Some(last.timestamp),
+            trigger_at: Some(now),
+            status: "TRIGGERED".into(),
+            outcome: None,
+            outcome_at: None,
+            r_multiple: None,
+            notes: vec![],
+        };
+        build_live_signal(
+            &BotConfig::default(),
+            &setup,
+            &last,
+            "TEST",
+            &context("BULLISH", "BULLISH"),
+            None,
+            now,
+        )
+    }
+
+    #[test]
+    fn stopped_runner_is_terminal_and_cannot_be_recovered_again() {
+        let mut signal = live_signal(50.0).unwrap();
+        signal.status = SignalStatus::Target1Hit;
+        signal.tp1_hit_candle_timestamp =
+            Some(signal.candle_timestamp + Timeframe::M15.duration_millis());
+        signal.outcome_at = Some(signal.created_at + chrono::Duration::minutes(15));
+        let mut state = Rsi50ShadowState::default();
+        assert!(recover_live_signal(
+            &mut state,
+            std::slice::from_ref(&signal)
+        ));
+        assert_eq!(state.live_signal_id.as_ref(), Some(&signal.id));
+        assert_eq!(state.live_last_candle, signal.tp1_hit_candle_timestamp);
+        let stopped_at = signal.created_at + chrono::Duration::minutes(30);
+        assert!(!close_stopped_runner(
+            &mut signal,
+            &mut state,
+            false,
+            stopped_at
+        ));
+        assert!(close_stopped_runner(
+            &mut signal,
+            &mut state,
+            true,
+            stopped_at
+        ));
+        assert_eq!(signal.status, SignalStatus::Target1Closed);
+        assert_eq!(signal.outcome_at, Some(stopped_at));
+        assert!(state.live_signal_id.is_none());
+        assert!(state.live_last_candle.is_none());
+        assert!(!state.live_tp1_hit);
+        assert!(!recover_live_signal(
+            &mut state,
+            std::slice::from_ref(&signal)
+        ));
+        assert!(state.live_signal_id.is_none());
+        assert!(!close_stopped_runner(
+            &mut signal,
+            &mut state,
+            true,
+            stopped_at
+        ));
+        let stats = crate::tracker::compute_stats(&[signal]);
+        assert_eq!((stats.active, stats.closed, stats.tp1_hits), (0, 1, 1));
+        assert_eq!(stats.net_r, 2.0);
     }
 
     #[test]

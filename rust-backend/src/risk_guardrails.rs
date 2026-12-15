@@ -264,6 +264,7 @@ mod tests {
             telegram_message_id: None,
             dedup_key: format!("GUARD-{}-{}", side.as_str(), created_at.timestamp_millis()),
             candle_timestamp: created_at.timestamp_millis(),
+            tp1_hit_candle_timestamp: None,
             is_simulated: simulated,
             confluence_score: 80,
             outcome_at: None,
@@ -314,6 +315,20 @@ mod tests {
             Some(10.0),
         );
         assert!(decision.allowed);
+    }
+
+    #[test]
+    fn closed_swing_runner_books_tp1_without_open_exposure() {
+        let now = at(2026, 11, 9, 12, 0);
+        let runner = signal(
+            SignalStatus::Target1Closed,
+            SignalType::Buy,
+            now,
+            0.0,
+            false,
+        );
+        assert_eq!(realized_r(&runner), 2.0);
+        assert!(!is_open(&runner));
     }
 
     #[test]

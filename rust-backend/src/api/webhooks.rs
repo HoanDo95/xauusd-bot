@@ -17,7 +17,7 @@ use crate::rsi::rsi_snapshot;
 use crate::signal_validation::validate_signal_levels;
 use crate::storage::PersistentStore;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::json;
 use tracing::{info, warn};
 
@@ -46,8 +46,21 @@ fn passphrase_matches(provided: Option<&str>, expected: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn webhook_session_block_reason(
+    now: DateTime<Utc>,
+    config: &BotConfig,
+) -> Option<(&'static str, &'static str)> {
+    if PersistentStore::is_market_closed_weekend(now) {
+        return Some(("market_closed_weekend", "Thị trường đóng cửa cuối tuần."));
+    }
+    if !PersistentStore::is_within_split_session(now, config.session_filter_enabled) {
+        return Some(("outside_session", "Ngoài khung giờ giao dịch."));
+    }
+    None
+}
+
 /// Webhook nhận nến mới từ sàn giao dịch (Binance / MetaTrader EA).
-/// Enforce: Optional daily quota -> Dedup -> News Kill Switch -> Analyzer.
+/// Enforce: Session -> Optional daily quota -> Dedup -> News Kill Switch -> Analyzer.
 pub(super) async fn receive_candle_webhook(
     State(state): State<AppState>,
     Json(payload): Json<NewCandleWebhook>,
@@ -126,6 +139,12 @@ pub(super) async fn receive_candle_webhook(
     }
 
     let now = Utc::now();
+    if let Some((status, message)) = webhook_session_block_reason(now, &config) {
+        return (
+            StatusCode::OK,
+            Json(json!({ "status": status, "message": message })),
+        );
+    }
     let signals_snapshot = state.signals.read().await.clone();
 
     // 1. Daily quota tùy chọn (mặc định TẮT — không giới hạn lệnh/ngày).
@@ -492,6 +511,13 @@ pub(super) async fn receive_tradingview_webhook(
         }
     };
 
+    if let Some((status, reason)) = webhook_session_block_reason(now, &config) {
+        return (
+            StatusCode::OK,
+            Json(json!({ "status": status, "action_taken": "DROPPED", "reason": reason })),
+        );
+    }
+
     // Giá XAU/USD phải nằm trong biên hợp lý trước khi dựng SL/TP.
     if !valid_gold_price(payload.price) {
         warn!(
@@ -703,6 +729,7 @@ pub(super) async fn receive_tradingview_webhook(
         telegram_message_id: None,
         dedup_key,
         candle_timestamp,
+        tp1_hit_candle_timestamp: None,
         is_simulated: false,
         confluence_score: 90,
         outcome_at: None,
@@ -1029,6 +1056,43 @@ async fn push_candle(state: &AppState, candle: Candle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session_block_at(local_time: &str, enabled: bool) -> Option<&'static str> {
+        let now = DateTime::parse_from_rfc3339(local_time).unwrap().to_utc();
+        let config = BotConfig {
+            session_filter_enabled: enabled,
+            ..BotConfig::default()
+        };
+        webhook_session_block_reason(now, &config).map(|(status, _)| status)
+    }
+
+    #[test]
+    fn weekend_blocks_from_saturday_until_monday_even_with_filter_off() {
+        for enabled in [true, false] {
+            assert_eq!(session_block_at("2026-11-06T23:59:59+07:00", enabled), None);
+            for time in [
+                "2026-11-07T00:00:00+07:00",
+                "2026-11-08T06:00:00+07:00",
+                "2026-11-08T23:59:59+07:00",
+            ] {
+                assert_eq!(
+                    session_block_at(time, enabled),
+                    Some("market_closed_weekend")
+                );
+            }
+            assert_eq!(session_block_at("2026-11-09T00:00:00+07:00", enabled), None);
+        }
+    }
+
+    #[test]
+    fn weekday_session_break_is_optional_and_ends_at_seven_vietnam_time() {
+        assert_eq!(session_block_at("2026-11-09T04:59:59+07:00", true), None);
+        for time in ["2026-11-09T05:00:00+07:00", "2026-11-09T06:59:59+07:00"] {
+            assert_eq!(session_block_at(time, true), Some("outside_session"));
+            assert_eq!(session_block_at(time, false), None);
+        }
+        assert_eq!(session_block_at("2026-11-09T07:00:00+07:00", true), None);
+    }
 
     #[test]
     fn passphrase_matches_allows_empty_expected() {

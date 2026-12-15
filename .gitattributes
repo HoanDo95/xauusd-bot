@@ -1,0 +1,10 @@
+# Enforce Unix LF for scripts and container/CI configs so Windows checkouts
+# never break Linux Docker builds (e.g., #!/bin/sh\r in Alpine containers).
+* text=auto
+*.sh text eol=lf
+Dockerfile text eol=lf
+Dockerfile.* text eol=lf
+nginx.conf text eol=lf
+deploy/systemd/* text eol=lf
+.github/workflows/*.yml text eol=lf
+*.ps1 text eol=crlf

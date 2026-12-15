@@ -18,6 +18,7 @@ use crate::macro_flow::{align_signal_with_macro_flow, MacroFlowSnapshot};
 use crate::market_context::MarketContext;
 use crate::models::{BotConfig, Candle, SignalType, SupportResistanceZone, Timeframe};
 use crate::rsi::{divergence_label, rsi_snapshot, RsiDivergence};
+use crate::signal_validation::allowed_risk_bounds;
 use crate::storage::PersistentStore;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -471,6 +472,7 @@ pub fn build_swing_levels(
     let current = candles.last()?;
     let previous = &candles[..candles.len() - 1];
     let is_buy = matches!(side, SignalType::Buy);
+    let (min_risk, max_risk) = allowed_risk_bounds(entry);
     let (supports, resistances) = GoldMarketAnalyzer::detect_dynamic_sr_zones(previous, 30, 2.5);
 
     let (stop_loss, tp1, tp2) = if is_buy {
@@ -497,7 +499,7 @@ pub fn build_swing_levels(
         };
         let stop_loss = round2(base_sl);
         let risk = entry - stop_loss;
-        if !(MIN_RISK_POINTS..=45.0).contains(&risk) {
+        if !(min_risk..=max_risk).contains(&risk) {
             return None;
         }
         let tp1 = round2(entry + risk * MIN_RR);
@@ -528,7 +530,7 @@ pub fn build_swing_levels(
         };
         let stop_loss = round2(base_sl);
         let risk = stop_loss - entry;
-        if !(MIN_RISK_POINTS..=45.0).contains(&risk) {
+        if !(min_risk..=max_risk).contains(&risk) {
             return None;
         }
         let tp1 = round2(entry - risk * MIN_RR);
@@ -1117,6 +1119,33 @@ mod tests {
             SignalType::Sell,
             4.0
         ));
+    }
+
+    #[test]
+    fn swing_risk_ceiling_scales_for_both_sides_and_structural_modes() {
+        for (mode, buffer) in [(LevelsMode::SwingSr, 10.0), (LevelsMode::Swing20, 2.5)] {
+            for risk in [50.0, 60.0, 65.0] {
+                let mut bars: Vec<_> = (0..34)
+                    .map(|i| candle(i, 4000.0, 4001.0, 3999.0, 4000.0))
+                    .collect();
+                let distance = risk - buffer;
+                bars.push(candle(
+                    34,
+                    4000.0,
+                    4000.0 + distance,
+                    4000.0 - distance,
+                    4000.0,
+                ));
+                for side in [SignalType::Buy, SignalType::Sell] {
+                    let levels = build_swing_levels(&bars, side, 4000.0, mode);
+                    assert_eq!(
+                        levels.map(|levels| levels.4),
+                        (risk <= 60.0).then_some(risk),
+                        "{mode:?} {side:?} risk {risk}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
