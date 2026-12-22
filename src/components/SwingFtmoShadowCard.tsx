@@ -40,7 +40,7 @@ const statusTone = (status: string, accepted: boolean) => {
 };
 
 const statusLabel = (r: SwingFtmoRecord) => {
-  if (r.status === 'OPEN') return r.accepted ? 'OPEN' : `BLOCKED${r.blockedReason ? ` · ${r.blockedReason}` : ''}`;
+  if (!r.accepted) return r.status === 'OPEN' ? `BLOCKED${r.blockedReason ? ` · ${r.blockedReason}` : ''}` : `RAW ${r.status}`;
   return r.status;
 };
 
@@ -99,8 +99,9 @@ const ChatRecord: React.FC<{ record: SwingFtmoRecord }> = ({ record }) => {
   const riskPct = (riskUsd / 10000) * 100;
   const closed = record.status !== 'OPEN';
   const netUsd = (record.netR ?? 0) * record.riskPoints * 5;
-  const outcomeTone =
-    record.status === 'TP1' || record.status === 'TP2'
+  const outcomeTone = !record.accepted
+    ? 'border-amber-500/35 bg-amber-950/30'
+    : record.status === 'TP1' || record.status === 'TP2'
       ? 'border-emerald-500/35 bg-emerald-950/40'
       : record.status === 'SL'
         ? 'border-rose-500/35 bg-rose-950/30'
@@ -177,8 +178,8 @@ const ChatRecord: React.FC<{ record: SwingFtmoRecord }> = ({ record }) => {
         {closed && (
           <div className={`max-w-[88%] ml-3 rounded-2xl rounded-tl-md border px-3 py-2 shadow-sm ${outcomeTone}`}>
             <div className="flex flex-wrap items-center gap-1.5 mb-1">
-              <span className={`px-1.5 py-0.5 rounded-md border text-[9px] font-mono font-bold ${statusTone(record.status, true)}`}>
-                OUTCOME · {record.status}
+              <span className={`px-1.5 py-0.5 rounded-md border text-[9px] font-mono font-bold ${statusTone(record.status, record.accepted)}`}>
+                {record.accepted ? 'OUTCOME' : 'RAW OUTCOME'} · {record.status}
               </span>
               <span className="text-[10px] font-mono text-neutral-400">
                 {record.side} · {VARIANT_LABEL[record.variant] ?? record.variant}
@@ -187,12 +188,17 @@ const ChatRecord: React.FC<{ record: SwingFtmoRecord }> = ({ record }) => {
             </div>
             <div className="text-[11px] font-mono text-neutral-200 flex flex-wrap gap-x-3 gap-y-0.5">
               <span>gross <span className="text-white">{fmtR(record.grossR)}</span></span>
-              <span>net <span className={record.status === 'SL' ? 'text-rose-300' : 'text-emerald-300'}>{fmtR(record.netR)}</span></span>
+              <span>net <span className={!record.accepted ? 'text-amber-200' : record.status === 'SL' ? 'text-rose-300' : 'text-emerald-300'}>{fmtR(record.netR)}</span></span>
               <span>stress <span className="text-neutral-300">{fmtR(record.netRStress)}</span></span>
-              <span>0.05 lot <span className={netUsd >= 0 ? 'text-emerald-300' : 'text-rose-300'}>{fmtUsd(netUsd)}</span></span>
+              <span>0.05 lot <span className={!record.accepted ? 'text-amber-200' : netUsd >= 0 ? 'text-emerald-300' : 'text-rose-300'}>{fmtUsd(netUsd)}</span></span>
             </div>
+            {!record.accepted && (
+              <div className="mt-1.5 text-[10px] font-mono text-amber-300/90">
+                Raw outcome của lệnh bị guardrail chặn — không tính vào guarded stats/P&amp;L.
+              </div>
+            )}
             <div className="mt-1.5 text-[9px] font-mono text-neutral-500">
-              Workflow: OPEN → THEO DÕI M15 → {record.status} → ĐÓNG
+              Workflow: {record.accepted ? 'OPEN → THEO DÕI M15' : 'BLOCKED → RAW TRACK M15'} → {record.status} → ĐÓNG
             </div>
           </div>
         )}

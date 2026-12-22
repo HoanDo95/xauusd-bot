@@ -299,9 +299,11 @@ const ShadowFtmoRecordBubble: React.FC<{ record: SwingFtmoRecord }> = ({ record 
   const riskUsd = record.riskPoints * 5;
   const riskPct = (riskUsd / 10000) * 100;
   const closed = record.status !== 'OPEN';
+  const rawBlocked = !record.accepted;
   const netUsd = (record.netR ?? 0) * record.riskPoints * 5;
-  const outcomeClass =
-    record.status === 'TP1' || record.status === 'TP2'
+  const outcomeClass = rawBlocked
+    ? 'border-amber-400/25 bg-[#2a2114]'
+    : record.status === 'TP1' || record.status === 'TP2'
       ? 'border-emerald-400/25 bg-[#12261f]'
       : record.status === 'SL'
         ? 'border-rose-400/25 bg-[#2a171b]'
@@ -337,19 +339,26 @@ const ShadowFtmoRecordBubble: React.FC<{ record: SwingFtmoRecord }> = ({ record 
           <div className="max-w-[82%] rounded-2xl rounded-bl-sm border px-3 py-2 shadow-lg bg-[#212121] border-white/5">
             <div className={`rounded-2xl border px-3 py-2 ${outcomeClass}`}>
               <div className="flex flex-wrap items-center gap-1.5 mb-1">
-                <span className={`px-1.5 py-0.5 rounded border text-[9px] font-mono font-bold ${statusTone(record.status)}`}>
-                  OUTCOME · {record.status}
+                <span className={`px-1.5 py-0.5 rounded border text-[9px] font-mono font-bold ${rawBlocked ? 'border-amber-400/40 bg-amber-500/10 text-amber-200' : statusTone(record.status)}`}>
+                  {rawBlocked ? `RAW OUTCOME · ${record.status}` : `OUTCOME · ${record.status}`}
                 </span>
                 <span className="text-[10px] text-neutral-300">{record.side} · {SHADOW_VARIANT_LABEL[record.variant] ?? record.variant}</span>
                 <span className="ml-auto text-[9px] font-mono text-neutral-500">{fmtTime(record.closedAt)}</span>
               </div>
               <div className="text-[10px] font-mono text-neutral-200 flex flex-wrap gap-x-3 gap-y-0.5">
                 <span>gross <span className="text-white">{fmtR(record.grossR)}</span></span>
-                <span>net <span className={record.status === 'SL' ? 'text-rose-300' : 'text-emerald-300'}>{fmtR(record.netR)}</span></span>
+                <span>net <span className={rawBlocked ? 'text-amber-200' : record.status === 'SL' ? 'text-rose-300' : 'text-emerald-300'}>{fmtR(record.netR)}</span></span>
                 <span>stress <span className="text-neutral-300">{fmtR(record.netRStress)}</span></span>
-                <span>0.05 lot <span className={netUsd >= 0 ? 'text-emerald-300' : 'text-rose-300'}>{fmtUsd(netUsd)}</span></span>
+                <span>0.05 lot <span className={rawBlocked ? 'text-amber-200' : netUsd >= 0 ? 'text-emerald-300' : 'text-rose-300'}>{fmtUsd(netUsd)}</span></span>
               </div>
-              <div className="mt-1 text-[9px] font-mono text-neutral-500">Workflow: OPEN → THEO DÕI M15 → {record.status} → ĐÓNG</div>
+              {rawBlocked && (
+                <div className="mt-1 text-[9px] font-mono text-amber-300/90">
+                  Raw outcome của lệnh bị guardrail chặn — không tính vào guarded stats/P&amp;L.
+                </div>
+              )}
+              <div className="mt-1 text-[9px] font-mono text-neutral-500">
+                Workflow: {rawBlocked ? 'BLOCKED → RAW TRACK M15' : 'OPEN → THEO DÕI M15'} → {record.status} → ĐÓNG
+              </div>
             </div>
           </div>
         </div>
@@ -532,7 +541,7 @@ export const SignalAlertsTelegram: React.FC<Props> = ({
     const latestRsi = rsiRecent[0];
     const latestTd = topdownRecords[0];
     const activeLive = liveSignals.filter((s) => s.status === 'Active').length;
-    const openShadow = shadowRecords.filter((r) => r.status === 'OPEN').length;
+    const openShadow = shadowRecords.filter((r) => r.status === 'OPEN' && r.accepted).length;
     const activeSwing = swingShadow?.active ? 1 : 0;
     const activeRsi = rsi50Swing?.active ? 1 : 0;
     return [
@@ -547,7 +556,7 @@ export const SignalAlertsTelegram: React.FC<Props> = ({
       {
         meta: CHAT_META[1],
         preview: latestShadow
-          ? `${SHADOW_VARIANT_LABEL[latestShadow.variant] ?? latestShadow.variant} · ${latestShadow.side} · ${latestShadow.status}`
+          ? `${SHADOW_VARIANT_LABEL[latestShadow.variant] ?? latestShadow.variant} · ${latestShadow.side} · ${latestShadow.accepted ? latestShadow.status : latestShadow.status === 'OPEN' ? `BLOCKED${latestShadow.blockedReason ? ` · ${latestShadow.blockedReason}` : ''}` : `RAW ${latestShadow.status}`}`
           : 'Shadow đang chạy · chờ tín hiệu htf_h4_d1',
         time: shortTime(latestShadow?.createdAt),
         badge: openShadow,
