@@ -1,8 +1,8 @@
-//! Refresh the ForexFactory calendar at 07:00 / 13:00 / 20:00 Vietnam time.
+//! Refresh the ForexFactory calendar at 08:00 / 13:00 / 20:00 Vietnam time.
 //!
-//! The 07:00 daily scheduler also fetches the calendar, but it sleeps until the
+//! The 08:00 daily scheduler also fetches the calendar, but it sleeps until the
 //! next morning; this worker adds the two intraday milestones (and fills the
-//! 07:00 slot after a late restart) so new/updated events appear in the
+//! 08:00 slot after a late restart) so new/updated events appear in the
 //! dashboard, session briefings and kill switch without waiting a day.
 //!
 //! It uses `merge_event_details` (not replace) so `actual` values collected by
@@ -15,7 +15,7 @@ use tokio::time::{interval, Duration as TokioDuration};
 use tracing::{info, warn};
 
 const REFRESH_INTERVAL_SECS: u64 = 60;
-const REFRESH_HOURS_VN: [u32; 3] = [7, 13, 20];
+const REFRESH_HOURS_VN: [u32; 3] = [8, 13, 20];
 
 fn refresh_key(vn: chrono::DateTime<Utc>) -> String {
     format!("{}:{:02}", vn.format("%Y-%m-%d"), vn.hour())
@@ -31,7 +31,7 @@ fn should_load_next_week(vn: chrono::DateTime<Utc>) -> bool {
 /// Spawn the intraday calendar refresh worker.
 pub fn spawn_news_refresh_worker(state: AppState) {
     tokio::spawn(async move {
-        info!("📅 [News Calendar] Refresh worker khởi động (07:00 / 13:00 / 20:00 VN).");
+        info!("📅 [News Calendar] Refresh worker khởi động (08:00 / 13:00 / 20:00 VN).");
         let scheduler = DailyScheduler::from_env();
         let mut ticker = interval(TokioDuration::from_secs(REFRESH_INTERVAL_SECS));
         let mut last_key: Option<String> = None;
@@ -49,10 +49,10 @@ pub fn spawn_news_refresh_worker(state: AppState) {
             let hour = vn.hour();
             let key = refresh_key(vn);
             let due = REFRESH_HOURS_VN.contains(&hour) && last_key.as_deref() != Some(&key);
-            // If the bot starts after a slot (07/13/20), catch up once
+            // If the bot starts after a slot (08/13/20), catch up once
             // immediately; do not wait for the next fixed hour.
             let startup_catchup =
-                !startup_catchup_done && (7..22).contains(&hour) && startup_catchup_attempts < 5;
+                !startup_catchup_done && (8..22).contains(&hour) && startup_catchup_attempts < 5;
             if !due && !startup_catchup {
                 continue;
             }
@@ -109,7 +109,7 @@ mod tests {
 
     #[test]
     fn refreshes_at_required_vietnam_hours() {
-        assert_eq!(REFRESH_HOURS_VN, [7, 13, 20]);
+        assert_eq!(REFRESH_HOURS_VN, [8, 13, 20]);
     }
 
     #[test]

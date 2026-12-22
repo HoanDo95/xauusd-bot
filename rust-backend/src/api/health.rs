@@ -193,7 +193,7 @@ pub(super) async fn health_check(State(state): State<AppState>) -> impl IntoResp
         "killSwitchActive": !is_market_safe,
         "telegramConfigured": !config.telegram_bot_token.trim().is_empty(),
         "webhookPassphraseConfigured": !config.webhook_passphrase.trim().is_empty(),
-        "cron_schedule": "07:00 AM Daily",
+        "cron_schedule": "08:00 AM Daily",
         "tradingview_webhook": "/api/webhook/tradingview"
     }));
     (http_status, body)
@@ -248,7 +248,8 @@ mod tests {
             assert!(!ok("EXNESS", None, None));
             assert!(!ok("FALLBACK_SEED", Some(now), None));
         }
-        let reopen = Utc.with_ymd_and_hms(2026, 11, 10, 0, 0, 0).unwrap();
+        // Tuesday 08:00 VN = 01:00 UTC (live session opens at 08:00 VN).
+        let reopen = Utc.with_ymd_and_hms(2026, 11, 10, 1, 0, 0).unwrap();
         assert!(!feed_is_ok(
             "EXNESS",
             Some(reopen),

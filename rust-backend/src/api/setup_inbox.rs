@@ -63,6 +63,16 @@ struct InboxSignal {
 }
 
 fn signal_source(signal: &Signal) -> &'static str {
+    if !signal.is_simulated {
+        if signal.ledger() == crate::models::LEDGER_SWING_FTMO_FILTER
+            || signal.ledger() == crate::models::LEDGER_SWING_FTMO_FIXED
+        {
+            return "SWING_FTMO";
+        }
+        if signal.ledger() == crate::models::LEDGER_TOPDOWN_V22 {
+            return "TOPDOWN_V2.2";
+        }
+    }
     if signal.is_simulated && signal.dedup_key.starts_with("SWING_") {
         return "SWING_SHADOW";
     }

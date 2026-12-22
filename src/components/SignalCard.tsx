@@ -103,6 +103,23 @@ export const SignalCard: React.FC<Props> = ({
         {signal.full_rationale}
       </div>
 
+      {(signal.entry_reason || signal.sl_reason) && (
+        <div className="rounded-lg border border-neutral-800 bg-neutral-950/60 px-2.5 py-2 flex flex-col gap-1 text-[11px] leading-snug">
+          {signal.entry_reason && (
+            <div className="text-neutral-300">
+              <span className="font-mono font-semibold text-emerald-300">Vì sao Entry:</span>{' '}
+              {signal.entry_reason}
+            </div>
+          )}
+          {signal.sl_reason && (
+            <div className="text-neutral-300">
+              <span className="font-mono font-semibold text-rose-300">Vì sao SL:</span>{' '}
+              {signal.sl_reason}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Footer Details Action */}
       <div className="flex items-center justify-between pt-1 border-t border-neutral-800 text-xs">
         <div className="flex items-center gap-2 text-neutral-400 font-mono text-[11px]">

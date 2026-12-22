@@ -40,6 +40,7 @@ mod market;
 mod market_view;
 mod news;
 mod news_impact;
+mod notifications;
 mod rsi50_shadow;
 mod rsi50_swing;
 mod scanner;
@@ -48,8 +49,10 @@ mod setup_inbox;
 mod signals;
 mod simulation;
 mod stream;
+mod swing_ftmo;
 mod swing_shadow;
 mod telegram;
+mod topdown;
 mod webhooks;
 mod workflow;
 
@@ -69,6 +72,7 @@ use news::{
     trigger_daily_macro_cron,
 };
 use news_impact::{get_news_impact, get_news_impact_preview, get_news_impact_summary};
+use notifications::{get_notifications, mark_notifications_read, stream_notifications};
 use rsi50_shadow::get_rsi50_shadow;
 use rsi50_swing::get_rsi50_swing;
 use scanner::{send_scenario_telegram, start_scanner, stop_scanner};
@@ -78,8 +82,10 @@ use signals::{archive_signal, close_all_signals, get_all_signals, get_stats};
 use simulation::simulate_setup;
 use stream::stream_signals;
 pub use stream::SignalStream;
+use swing_ftmo::get_swing_ftmo_shadow;
 use swing_shadow::get_swing_shadow;
 use telegram::{send_signal_telegram, trigger_test_telegram};
+use topdown::get_topdown_pa;
 use webhooks::{receive_candle_webhook, receive_tradingview_webhook};
 use workflow::get_workflow_events;
 
@@ -100,6 +106,8 @@ pub struct AppState {
     pub candles: Arc<RwLock<Vec<Candle>>>,
     pub signals: Arc<RwLock<Vec<Signal>>>,
     pub signal_stream: Arc<SignalStream>,
+    /// Persistent dashboard notification center (Telegram replacement).
+    pub notifications: Arc<crate::notifications::NotificationStore>,
     pub telegram: Arc<RwLock<TelegramNotifier>>,
     pub news_filter: Arc<RwLock<NewsFilterService>>,
     pub daily_report: Arc<RwLock<Option<DailyMacroReport>>>,
@@ -157,7 +165,7 @@ pub struct AppState {
     pub setup_alerts: Arc<RwLock<crate::setup_state::SetupAlertStore>>,
     /// Các slot Daily View đã gửi, key `YYYY-MM-DD:HH` theo giờ Việt Nam.
     pub daily_view_sent: Arc<RwLock<HashMap<String, DateTime<Utc>>>>,
-    /// Daily plan đã freeze cho slot hiện tại (07/13/19 VN). Scanner + Market View
+    /// Daily plan đã freeze cho slot hiện tại (session-relative VN). Scanner + Market View
     /// dùng cùng levels; refresh không re-anchor.
     pub daily_plan: Arc<RwLock<Option<crate::daily_plan::DailyPlan>>>,
     pub daily_plan_store: crate::daily_plan::DailyPlanStore,
@@ -180,6 +188,10 @@ pub struct AppState {
     pub news_impact: Arc<RwLock<Vec<NewsImpactRecord>>>,
     /// Atomic store for `data/news_reactions.json`.
     pub news_impact_store: Arc<NewsImpactStore>,
+    /// Top-Down PA + Momentum V1 shadow snapshot (read-only API, no live signals).
+    pub topdown_shadow: Arc<RwLock<crate::topdown_shadow::TopDownApiSnapshot>>,
+    /// FTMO 0.05-lot shadow snapshot for the two passing variants (read-only).
+    pub swing_ftmo_shadow: Arc<RwLock<crate::swing_ftmo_shadow::SwingFtmoApiSnapshot>>,
 }
 
 /// Ghi snapshot Config + Signals + DailyReport + session alert dedup xuống đĩa
@@ -220,6 +232,9 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/signals", get(get_all_signals))
         .route("/api/signals/archive", post(archive_signal))
         .route("/api/stream/signals", get(stream_signals))
+        .route("/api/notifications", get(get_notifications))
+        .route("/api/notifications/read", post(mark_notifications_read))
+        .route("/api/notifications/stream", get(stream_notifications))
         .route("/api/signals/close-all", post(close_all_signals))
         .route("/api/stats", get(get_stats))
         .route("/api/candles", get(get_recent_candles))
@@ -236,6 +251,10 @@ pub fn create_router(state: AppState) -> Router {
         .route(
             "/api/market-view/strategist",
             post(market_view::refresh_market_strategist_view),
+        )
+        .route(
+            "/api/market-view/send",
+            post(market_view::send_daily_view_now),
         )
         // Bối cảnh đa khung D1/H4/H1 (read-only, 204 khi chưa sẵn sàng)
         .route("/api/context", get(get_market_context))
@@ -270,7 +289,7 @@ pub fn create_router(state: AppState) -> Router {
             post(trigger_daily_macro_cron),
         )
         .route("/api/news/refresh", post(refresh_news_calendar))
-        // Gửi lại kế hoạch ngày 07:00 theo yêu cầu (read-only, không quota)
+        // Gửi lại kế hoạch ngày 08:00 theo yêu cầu (read-only, không quota)
         .route("/api/daily-plan/telegram", post(send_daily_plan_telegram))
         // Endpoint giả lập setup (is_simulated = true, không tiêu hao quota thật)
         .route("/api/simulate-setup", post(simulate_setup))
@@ -293,6 +312,8 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/scenarios/telegram", post(send_scenario_telegram))
         // Macro & Flow read-only: bối cảnh vĩ mô/dòng tiền, không phải entry
         .route("/api/macro-flow", get(get_macro_flow))
+        .route("/api/topdown-pa", get(get_topdown_pa))
+        .route("/api/swing-ftmo-shadow", get(get_swing_ftmo_shadow))
         .with_state(state)
 }
 
@@ -329,7 +350,8 @@ enum OutcomeChannel {
 fn outcome_channel(signal: &Signal) -> Option<OutcomeChannel> {
     if signal.is_simulated {
         None
-    } else if signal.dedup_key.starts_with("DAILY_")
+    } else if signal.ledger() != crate::models::LEDGER_LEGACY
+        || signal.dedup_key.starts_with("DAILY_")
         || signal.dedup_key.starts_with("RSI50SWING_")
         || signal.dedup_key.starts_with("SWINGLIVE_")
     {
@@ -415,8 +437,9 @@ pub(crate) async fn htf_block_reason(
 }
 
 /// Final deterministic gate for live view-only streams that bypass the legacy
-/// scanner. Checks the operator's HTF/counter-macro settings and portfolio
-/// guardrails (concurrent, daily loss, same-direction cooldown) before send.
+/// scanner. Checks the operator's HTF/counter-macro settings, daily fill quota
+/// (00:00 CE(S)T day) and portfolio guardrails (concurrent, daily loss, daily
+/// risk budget, same-direction cooldown) before send.
 pub(crate) async fn live_signal_block_reason(
     state: &AppState,
     config: &BotConfig,
@@ -432,12 +455,28 @@ pub(crate) async fn live_signal_block_reason(
         return Some(reason);
     }
     let signals = state.signals.read().await.clone();
-    let decision = crate::risk_guardrails::evaluate_risk_guardrails(
+    let now = Utc::now();
+    let ledger = signal.ledger();
+    if config.daily_quota_enabled
+        && PersistentStore::has_reached_daily_quota_in_ledger(
+            &signals,
+            config.max_signals_per_day,
+            now,
+            ledger,
+        )
+    {
+        return Some(format!(
+            "Daily quota: đã đủ {} tín hiệu live hôm nay cho sổ {} (reset 00:00 CE(S)T).",
+            config.max_signals_per_day, ledger
+        ));
+    }
+    let decision = crate::risk_guardrails::evaluate_risk_guardrails_for_ledger(
         config,
         &signals,
-        Utc::now(),
+        now,
         Some(signal.signal_type),
         None,
+        ledger,
     );
     if !decision.allowed {
         return decision.reason;
@@ -589,6 +628,15 @@ mod tests {
     fn only_live_view_streams_send_outcomes_to_scalp_chats() {
         for key in ["DAILY_1", "RSI50SWING_1", "SWINGLIVE_1"] {
             let signal = sample_signal("test", Utc::now(), false, key);
+            assert_eq!(outcome_channel(&signal), Some(OutcomeChannel::Scalp));
+        }
+        for ledger in [
+            crate::models::LEDGER_SWING_FTMO_FILTER,
+            crate::models::LEDGER_SWING_FTMO_FIXED,
+            crate::models::LEDGER_TOPDOWN_V22,
+        ] {
+            let mut signal = sample_signal("test", Utc::now(), false, "XAUUSD_M15_1");
+            signal.ledger_key = ledger.to_string();
             assert_eq!(outcome_channel(&signal), Some(OutcomeChannel::Scalp));
         }
         for key in ["XAUUSD_M15_1", "SWING_1", "OTHER_DAILY_1", "DAILY"] {

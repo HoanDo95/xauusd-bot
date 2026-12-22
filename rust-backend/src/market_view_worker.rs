@@ -1,7 +1,7 @@
 //! DAILY MARKET VIEW Telegram worker.
 //!
 //! Sends exactly three discretionary plans per weekday, DST-aware:
-//! 07:00 VN plus 30 minutes before London/FX New York open. Every daily send goes through
+//! 08:00 VN plus 30 minutes before London/FX New York open. Every daily send goes through
 //! the AI Market Strategist; if AI is unavailable the deterministic plan is
 //! still sent with an explicit warning. The worker never inserts a signal,
 //! consumes quota or places an order.
@@ -14,7 +14,7 @@ use std::time::Duration as StdDuration;
 use tracing::{info, warn};
 
 const MARKET_VIEW_INTERVAL_SECS: u64 = 15;
-const MIN_DAILY_CONFIDENCE: u8 = 60;
+pub(crate) const MIN_DAILY_CONFIDENCE: u8 = 60;
 const DAILY_VIEW_RETENTION_DAYS: i64 = 7;
 /// A slot may still be sent after a short late restart, but not after the
 /// signal/brief window has effectively passed. Keep this aligned with the
@@ -47,12 +47,12 @@ fn daily_plan_slot(
     (!sent.contains_key(&slot.key)).then_some(slot)
 }
 
-fn prune_daily_view_sent(sent: &mut HashMap<String, DateTime<Utc>>, now: DateTime<Utc>) {
+pub(crate) fn prune_daily_view_sent(sent: &mut HashMap<String, DateTime<Utc>>, now: DateTime<Utc>) {
     let cutoff = now - Duration::days(DAILY_VIEW_RETENTION_DAYS);
     sent.retain(|_, at| *at >= cutoff);
 }
 
-fn no_plan_reason(outlook: &MarketOutlook) -> String {
+pub(crate) fn no_plan_reason(outlook: &MarketOutlook) -> String {
     let mut reason = match outlook.primary.as_ref() {
         None => "Chưa có PRIMARY.".to_string(),
         Some(primary) if primary.confidence < MIN_DAILY_CONFIDENCE => format!(
@@ -76,7 +76,7 @@ pub fn spawn_market_view_worker(state: AppState) {
     tokio::spawn(async move {
         let lead_minutes = state.config.read().await.session_alert_lead_minutes;
         info!(
-            "🧭 [Market View] Worker đã khởi chạy (07:00 + London/NY lead -{}m; gửi sau nến M15 đóng đầu tiên; min confidence {}%, AI mỗi lần gửi).",
+            "🧭 [Market View] Worker đã khởi chạy (08:00 + London/NY lead -{}m; gửi sau nến M15 đóng đầu tiên; min confidence {}%, AI mỗi lần gửi).",
             lead_minutes, MIN_DAILY_CONFIDENCE
         );
         let mut interval = tokio::time::interval(StdDuration::from_secs(MARKET_VIEW_INTERVAL_SECS));
@@ -199,16 +199,16 @@ mod tests {
     #[test]
     fn daily_slot_waits_for_the_first_m15_close() {
         assert_eq!(
-            daily_plan_slot(vn_at(2026, 11, 16, 6, 59), &HashMap::new(), 30),
+            daily_plan_slot(vn_at(2026, 11, 16, 7, 59), &HashMap::new(), 30),
             None
         );
         assert_eq!(
-            daily_plan_slot(vn_at(2026, 11, 16, 7, 0), &HashMap::new(), 30),
+            daily_plan_slot(vn_at(2026, 11, 16, 8, 0), &HashMap::new(), 30),
             None
         );
         assert_eq!(
-            daily_plan_slot(vn_at(2026, 11, 16, 7, 15), &HashMap::new(), 30).map(|slot| slot.label),
-            Some("07:00".to_string())
+            daily_plan_slot(vn_at(2026, 11, 16, 8, 15), &HashMap::new(), 30).map(|slot| slot.label),
+            Some("08:00".to_string())
         );
         assert_eq!(
             daily_plan_slot(vn_at(2026, 11, 16, 14, 30), &HashMap::new(), 30),
@@ -252,8 +252,8 @@ mod tests {
         sent.insert("2026-11-16:2100".to_string(), now);
         assert_eq!(daily_plan_slot(now, &sent, 30), None);
         assert_eq!(
-            daily_plan_slot(vn_at(2026, 11, 17, 7, 15), &sent, 30).map(|slot| slot.label),
-            Some("07:00".to_string())
+            daily_plan_slot(vn_at(2026, 11, 17, 8, 15), &sent, 30).map(|slot| slot.label),
+            Some("08:00".to_string())
         );
     }
 
@@ -273,10 +273,10 @@ mod tests {
     fn prune_removes_old_slots() {
         let now = vn_at(2026, 11, 16, 13, 0);
         let mut sent = HashMap::new();
-        sent.insert("2026-11-01:0700".to_string(), now - Duration::days(15));
-        sent.insert("2026-11-16:0700".to_string(), now - Duration::hours(6));
+        sent.insert("2026-11-01:0800".to_string(), now - Duration::days(15));
+        sent.insert("2026-11-16:0800".to_string(), now - Duration::hours(6));
         prune_daily_view_sent(&mut sent, now);
-        assert!(!sent.contains_key("2026-11-01:0700"));
-        assert!(sent.contains_key("2026-11-16:0700"));
+        assert!(!sent.contains_key("2026-11-01:0800"));
+        assert!(sent.contains_key("2026-11-16:0800"));
     }
 }

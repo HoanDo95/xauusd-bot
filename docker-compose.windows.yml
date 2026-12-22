@@ -1,0 +1,20 @@
+# Local Windows override: mount MT5 Files read-only + bound resources for the 15.8 GB host.
+services:
+  api:
+    # If the Windows bind mount reports permission denied, uncomment:
+    # user: "0:0"
+    cpus: 0.5
+    mem_limit: 384m
+    environment:
+      EXNESS_BARS_PATH: /mt5/xauusd_bars.json
+      RUST_LOG: warn
+    volumes:
+      - ./data:/app/data
+      - type: bind
+        source: "${MT5_FILES_DIR:-C:/mt5-jason/MQL5/Files}"
+        target: /mt5
+        read_only: true
+
+  web:
+    cpus: 0.25
+    mem_limit: 48m

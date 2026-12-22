@@ -1,8 +1,10 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { NewsCalendarData, NewsImpactResponse } from '../types';
 import { directionTone, reactionDirection } from '../lib/newsImpact';
+
+const CALENDAR_PAGE_SIZE = 10;
 
 interface Props {
   newsData: NewsCalendarData | null;
@@ -17,8 +19,24 @@ export const NewsKillSwitchBanner: React.FC<Props> = ({
   onToggleKillSwitch,
 }) => {
   const [showCalendar, setShowCalendar] = useState(false);
+  const [calendarPage, setCalendarPage] = useState(1);
+  const calendarEventCount = newsData?.events?.length ?? 0;
+  const calendarPageCount = Math.max(1, Math.ceil(calendarEventCount / CALENDAR_PAGE_SIZE));
+
+  useEffect(() => {
+    setCalendarPage(1);
+  }, [showCalendar]);
+
+  useEffect(() => {
+    setCalendarPage((page) => Math.min(Math.max(1, page), calendarPageCount));
+  }, [calendarPageCount]);
 
   if (!newsData) return null;
+
+  const calendarEvents = newsData.events ?? [];
+  const safeCalendarPage = Math.min(Math.max(1, calendarPage), calendarPageCount);
+  const calendarStart = (safeCalendarPage - 1) * CALENDAR_PAGE_SIZE;
+  const pagedCalendarEvents = calendarEvents.slice(calendarStart, calendarStart + CALENDAR_PAGE_SIZE);
 
   const isBlocked = newsData.isKillSwitchActive;
   const effectiveBias =
@@ -129,7 +147,7 @@ export const NewsKillSwitchBanner: React.FC<Props> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-neutral-900">
-                {newsData.events.map((ev) => {
+                {pagedCalendarEvents.map((ev) => {
                   const evDate = new Date(ev.scheduled_time);
                   const isHigh = ev.impact === 'High';
                   const isPast = ev.status === 'PAST';
@@ -187,6 +205,36 @@ export const NewsKillSwitchBanner: React.FC<Props> = ({
               </tbody>
             </table>
           </div>
+
+          {calendarPageCount > 1 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px] text-neutral-500">
+              <span>
+                Hiển thị {calendarStart + 1}–{Math.min(calendarStart + CALENDAR_PAGE_SIZE, calendarEvents.length)} /{' '}
+                {calendarEvents.length} tin
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safeCalendarPage <= 1}
+                  onClick={() => setCalendarPage((page) => Math.max(1, page - 1))}
+                  className="px-2 py-1 rounded border border-neutral-700 bg-neutral-900 text-neutral-300 hover:border-neutral-600 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  ‹ Trước
+                </button>
+                <span className="px-2 text-neutral-400">
+                  Trang {safeCalendarPage} / {calendarPageCount}
+                </span>
+                <button
+                  type="button"
+                  disabled={safeCalendarPage >= calendarPageCount}
+                  onClick={() => setCalendarPage((page) => Math.min(calendarPageCount, page + 1))}
+                  className="px-2 py-1 rounded border border-neutral-700 bg-neutral-900 text-neutral-300 hover:border-neutral-600 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  Sau ›
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

@@ -4,7 +4,8 @@
 //! final signal gate, after the per-trade hard risk checks, so a stream of
 //! otherwise-valid signals cannot stack unbounded exposure.
 
-use crate::models::{BotConfig, Signal, SignalStatus, SignalType};
+use crate::models::{BotConfig, Signal, SignalStatus, SignalType, LEDGER_LEGACY};
+use crate::storage::PersistentStore;
 use chrono::{DateTime, Duration, Utc};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,19 +30,60 @@ impl RiskGuardrailDecision {
     }
 }
 
-fn vn_date(value: DateTime<Utc>) -> chrono::NaiveDate {
-    (value + Duration::hours(7)).date_naive()
+fn is_same_trading_day(left: DateTime<Utc>, right: DateTime<Utc>) -> bool {
+    PersistentStore::trading_day_key(left) == PersistentStore::trading_day_key(right)
 }
 
-fn is_same_vn_day(left: DateTime<Utc>, right: DateTime<Utc>) -> bool {
-    vn_date(left) == vn_date(right)
+/// Risk budget per live signal when the view-only signal payload carries
+/// `risk_amount_usd = 0` (no lot/risk in the signal itself). Guardrails still
+/// need a $ risk amount to enforce `max_daily_risk_percent`.
+fn configured_risk_usd(config: &BotConfig) -> f64 {
+    let risk = config.account_balance * config.risk_percentage / 100.0;
+    if risk.is_finite() && risk > 0.0 {
+        risk
+    } else {
+        0.0
+    }
+}
+
+fn effective_signal_risk_usd(config: &BotConfig, signal: &Signal) -> f64 {
+    if signal.risk_amount_usd.is_finite() && signal.risk_amount_usd > 0.0 {
+        signal.risk_amount_usd
+    } else {
+        configured_risk_usd(config)
+    }
+}
+
+/// True when any non-simulated live signal in the opposite direction is still
+/// open (Active or runner after TP1) inside the same ledger. Each FTMO ledger
+/// and the legacy shared ledger are isolated so they never block each other.
+pub fn opposite_live_signal_exists_in_ledger(
+    signals: &[Signal],
+    side: SignalType,
+    ledger: &str,
+) -> bool {
+    signals.iter().any(|signal| {
+        !signal.is_simulated
+            && signal.ledger() == ledger
+            && matches!(
+                signal.status,
+                SignalStatus::Active | SignalStatus::Target1Hit
+            )
+            && signal.signal_type != side
+    })
+}
+
+/// Backward-compatible legacy-ledger direction lock used by Daily View / RSI50
+/// Swing / legacy scanner.
+pub fn opposite_live_signal_exists(signals: &[Signal], side: SignalType) -> bool {
+    opposite_live_signal_exists_in_ledger(signals, side, LEDGER_LEGACY)
 }
 
 fn risk_points(signal: &Signal) -> f64 {
     (signal.entry_price - signal.stop_loss).abs()
 }
 
-fn realized_r(signal: &Signal) -> f64 {
+pub(crate) fn realized_r(signal: &Signal) -> f64 {
     let risk = risk_points(signal);
     if !risk.is_finite() || risk <= 0.0 {
         return 0.0;
@@ -87,18 +129,30 @@ fn is_open(signal: &Signal) -> bool {
 /// `candidate_side` and `candidate_risk_usd` are optional so the same helper
 /// can be used for a pre-check before the signal is built. A `None` candidate
 /// risk only checks the existing portfolio state.
-pub fn evaluate_risk_guardrails(
+/// Evaluate portfolio guardrails for a candidate signal inside one ledger.
+///
+/// Every count (concurrent, daily risk, daily realized loss, same-direction
+/// cooldown) only considers signals whose effective ledger (`Signal::ledger`)
+/// equals `ledger`.
+pub fn evaluate_risk_guardrails_for_ledger(
     config: &BotConfig,
     signals: &[Signal],
     now: DateTime<Utc>,
     candidate_side: Option<SignalType>,
     candidate_risk_usd: Option<f64>,
+    ledger: &str,
 ) -> RiskGuardrailDecision {
     if !config.risk_guardrails_enabled {
         return RiskGuardrailDecision::allow();
     }
 
-    let open_count = signals.iter().filter(|signal| is_open(signal)).count();
+    let scoped = || {
+        signals
+            .iter()
+            .filter(move |signal| signal.ledger() == ledger)
+    };
+
+    let open_count = scoped().filter(|signal| is_open(signal)).count();
     if config.max_concurrent_signals > 0 && open_count >= config.max_concurrent_signals {
         return RiskGuardrailDecision::block(format!(
             "Risk guardrail: đã có {} tín hiệu đang mở (tối đa {}).",
@@ -106,12 +160,10 @@ pub fn evaluate_risk_guardrails(
         ));
     }
 
-    let today_signals = signals
-        .iter()
-        .filter(|signal| is_live_exposure(signal) && is_same_vn_day(signal.created_at, now));
+    let today_signals = scoped()
+        .filter(|signal| is_live_exposure(signal) && is_same_trading_day(signal.created_at, now));
 
-    let realized_r_today: f64 = signals
-        .iter()
+    let realized_r_today: f64 = scoped()
         .filter(|signal| !signal.is_simulated)
         .filter(|signal| {
             matches!(
@@ -124,7 +176,7 @@ pub fn evaluate_risk_guardrails(
         })
         .filter(|signal| {
             let closed_at = signal.outcome_at.unwrap_or(signal.created_at);
-            is_same_vn_day(closed_at, now)
+            is_same_trading_day(closed_at, now)
         })
         .map(realized_r)
         .sum();
@@ -136,10 +188,12 @@ pub fn evaluate_risk_guardrails(
         ));
     }
 
-    let risk_used_today: f64 = today_signals.map(|signal| signal.risk_amount_usd).sum();
+    let risk_used_today: f64 = today_signals
+        .map(|signal| effective_signal_risk_usd(config, signal))
+        .sum();
     let candidate_risk = candidate_risk_usd
         .filter(|value| value.is_finite() && *value > 0.0)
-        .unwrap_or(0.0);
+        .unwrap_or_else(|| configured_risk_usd(config));
     let risk_limit = config.account_balance * config.max_daily_risk_percent / 100.0;
     if config.max_daily_risk_percent > 0.0
         && risk_limit > 0.0
@@ -153,14 +207,13 @@ pub fn evaluate_risk_guardrails(
 
     if config.same_direction_cooldown_minutes > 0 {
         if let Some(side) = candidate_side {
-            let latest_same_direction = signals
-                .iter()
+            let latest_same_direction = scoped()
                 .filter(|signal| !signal.is_simulated)
                 .filter(|signal| signal.signal_type == side)
                 .filter(|signal| {
                     signal.status != SignalStatus::Cancelled || signal.exit_price.is_some()
                 })
-                .filter(|signal| is_same_vn_day(signal.created_at, now))
+                .filter(|signal| is_same_trading_day(signal.created_at, now))
                 .max_by_key(|signal| signal.created_at);
             if let Some(latest) = latest_same_direction {
                 let elapsed = now - latest.created_at;
@@ -177,6 +230,69 @@ pub fn evaluate_risk_guardrails(
     }
 
     RiskGuardrailDecision::allow()
+}
+
+/// Backward-compatible wrapper: legacy streams share the LEGACY ledger.
+pub fn evaluate_risk_guardrails(
+    config: &BotConfig,
+    signals: &[Signal],
+    now: DateTime<Utc>,
+    candidate_side: Option<SignalType>,
+    candidate_risk_usd: Option<f64>,
+) -> RiskGuardrailDecision {
+    evaluate_risk_guardrails_for_ledger(
+        config,
+        signals,
+        now,
+        candidate_side,
+        candidate_risk_usd,
+        LEDGER_LEGACY,
+    )
+}
+
+/// Fixed FTMO overlay limits from the approved backtest (each ledger own book):
+/// max 1 concurrent, 3 fills/day, daily realized loss -2R, daily risk 3%,
+/// same-direction cooldown 60m, reset at 00:00 Europe/Prague.
+pub fn ftmo_ledger_config(base: &BotConfig) -> BotConfig {
+    let mut cfg = base.clone();
+    cfg.daily_quota_enabled = true;
+    cfg.max_signals_per_day = 3;
+    cfg.max_concurrent_signals = 1;
+    cfg.max_daily_loss_r = 2.0;
+    cfg.max_daily_risk_percent = 3.0;
+    cfg.same_direction_cooldown_minutes = 60;
+    cfg.risk_guardrails_enabled = true;
+    cfg
+}
+
+/// Ledger-scoped FTMO gate for new live streams (Swing FTMO variants and
+/// Top-Down V2.2). Legacy streams never read or write these ledgers.
+pub fn ftmo_ledger_block_reason(
+    base: &BotConfig,
+    signals: &[Signal],
+    ledger: &str,
+    side: SignalType,
+    risk_usd: f64,
+    is_filled: bool,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let cfg = ftmo_ledger_config(base);
+    if cfg.daily_quota_enabled && is_filled {
+        let fills_today = PersistentStore::count_live_fills_today_in_ledger(signals, now, ledger);
+        if fills_today >= cfg.max_signals_per_day {
+            return Some(format!(
+                "FTMO quota: đã đủ {}/{} fill hôm nay cho sổ {}.",
+                fills_today, cfg.max_signals_per_day, ledger
+            ));
+        }
+    }
+    let decision =
+        evaluate_risk_guardrails_for_ledger(&cfg, signals, now, Some(side), Some(risk_usd), ledger);
+    if decision.allowed {
+        None
+    } else {
+        decision.reason
+    }
 }
 
 /// Backtest 2025: COUNTER-macro PRIMARY trades averaged -0.50R. Block them
@@ -266,6 +382,9 @@ mod tests {
             candle_timestamp: created_at.timestamp_millis(),
             tp1_hit_candle_timestamp: None,
             is_simulated: simulated,
+            ledger_key: String::new(),
+            entry_reason: String::new(),
+            sl_reason: String::new(),
             confluence_score: 80,
             outcome_at: None,
             invalidation_price: None,
@@ -580,5 +699,240 @@ mod tests {
         let allowed =
             evaluate_risk_guardrails(&config(), &[invalidated], now, Some(SignalType::Sell), None);
         assert!(allowed.allowed);
+    }
+
+    #[test]
+    fn view_only_signals_use_configured_risk_budget() {
+        let mut cfg = config();
+        cfg.risk_percentage = 0.8; // $80 per signal
+        cfg.max_daily_risk_percent = 3.0; // $300 daily budget
+        cfg.max_concurrent_signals = 5;
+        cfg.same_direction_cooldown_minutes = 0;
+        let now = at(2026, 12, 18, 8, 0);
+
+        let one = vec![signal(
+            SignalStatus::Active,
+            SignalType::Buy,
+            now,
+            0.0,
+            false,
+        )];
+        let allowed = evaluate_risk_guardrails(&cfg, &one, now, Some(SignalType::Buy), None);
+        assert!(allowed.allowed, "one $80 signal + $80 candidate <= $300");
+
+        let three = vec![
+            signal(SignalStatus::Active, SignalType::Buy, now, 0.0, false),
+            signal(SignalStatus::Active, SignalType::Buy, now, 0.0, false),
+            signal(SignalStatus::Active, SignalType::Buy, now, 0.0, false),
+        ];
+        let blocked = evaluate_risk_guardrails(&cfg, &three, now, Some(SignalType::Buy), None);
+        assert!(!blocked.allowed);
+        assert!(blocked.reason.unwrap().contains("risk hôm nay"));
+    }
+
+    #[test]
+    fn daily_loss_resets_at_prague_midnight() {
+        let mut cfg = config();
+        cfg.max_daily_loss_r = 2.0;
+        cfg.max_concurrent_signals = 5;
+        cfg.same_direction_cooldown_minutes = 0;
+
+        let mut prev1 = signal(
+            SignalStatus::StopLossHit,
+            SignalType::Buy,
+            at(2026, 12, 18, 22, 0),
+            0.0,
+            false,
+        );
+        prev1.outcome_at = Some(at(2026, 12, 18, 22, 30)); // 23:30 CET 18/12
+        let mut prev2 = signal(
+            SignalStatus::StopLossHit,
+            SignalType::Sell,
+            at(2026, 12, 18, 22, 0),
+            0.0,
+            false,
+        );
+        prev2.outcome_at = Some(at(2026, 12, 18, 22, 45)); // 23:45 CET 18/12
+
+        // 23:30 UTC 18/12 = 00:30 CET 19/12 -> new FTMO day, prior losses do not block.
+        let new_day = evaluate_risk_guardrails(
+            &cfg,
+            &[prev1.clone(), prev2.clone()],
+            at(2026, 12, 18, 23, 30),
+            Some(SignalType::Buy),
+            Some(10.0),
+        );
+        assert!(
+            new_day.allowed,
+            "losses before Prague midnight must not count: {:?}",
+            new_day.reason
+        );
+
+        // Losses after Prague midnight count in the new FTMO day.
+        let mut cur1 = signal(
+            SignalStatus::StopLossHit,
+            SignalType::Buy,
+            at(2026, 12, 18, 23, 30),
+            0.0,
+            false,
+        );
+        cur1.outcome_at = Some(at(2026, 12, 18, 23, 30));
+        let mut cur2 = signal(
+            SignalStatus::StopLossHit,
+            SignalType::Sell,
+            at(2026, 12, 18, 23, 30),
+            0.0,
+            false,
+        );
+        cur2.outcome_at = Some(at(2026, 12, 18, 23, 45));
+        let same_day = evaluate_risk_guardrails(
+            &cfg,
+            &[cur1, cur2],
+            at(2026, 12, 19, 1, 0),
+            Some(SignalType::Buy),
+            Some(10.0),
+        );
+        assert!(!same_day.allowed);
+        assert!(same_day.reason.unwrap().contains("realised"));
+
+        // Summer CEST (UTC+2): 22:00 UTC 15/07 is 00:00 CEST 16/07.
+        let mut summer = signal(
+            SignalStatus::StopLossHit,
+            SignalType::Buy,
+            at(2026, 7, 15, 21, 30),
+            0.0,
+            false,
+        );
+        summer.outcome_at = Some(at(2026, 7, 15, 21, 30));
+        let summer_new_day = evaluate_risk_guardrails(
+            &cfg,
+            &[summer.clone(), summer],
+            at(2026, 7, 15, 22, 30),
+            Some(SignalType::Buy),
+            Some(10.0),
+        );
+        assert!(
+            summer_new_day.allowed,
+            "CEST midnight must also reset daily loss"
+        );
+    }
+
+    #[test]
+    fn opposite_live_signal_detection() {
+        let now = at(2026, 12, 18, 10, 0);
+        let simulated = signal(SignalStatus::Active, SignalType::Sell, now, 0.0, true);
+        let closed = signal(SignalStatus::StopLossHit, SignalType::Sell, now, 0.0, false);
+        assert!(!opposite_live_signal_exists(
+            &[simulated, closed],
+            SignalType::Buy
+        ));
+        let same = signal(SignalStatus::Active, SignalType::Buy, now, 0.0, false);
+        assert!(!opposite_live_signal_exists(&[same], SignalType::Buy));
+        let opposite = signal(SignalStatus::Active, SignalType::Sell, now, 0.0, false);
+        assert!(opposite_live_signal_exists(&[opposite], SignalType::Buy));
+        let runner = signal(SignalStatus::Target1Hit, SignalType::Sell, now, 0.0, false);
+        assert!(opposite_live_signal_exists(&[runner], SignalType::Buy));
+    }
+
+    #[test]
+    fn ledger_guardrails_isolate_new_ftmo_books_from_legacy() {
+        let now = at(2026, 12, 22, 10, 0);
+        let mut legacy = signal(SignalStatus::Active, SignalType::Sell, now, 0.0, false);
+        legacy.risk_amount_usd = 80.0;
+        let mut filter = signal(SignalStatus::Active, SignalType::Buy, now, 75.0, false);
+        filter.ledger_key = crate::models::LEDGER_SWING_FTMO_FILTER.to_string();
+        filter.risk_amount_usd = 75.0;
+
+        let cfg = ftmo_ledger_config(&config());
+        let blocked_same = evaluate_risk_guardrails_for_ledger(
+            &cfg,
+            &[legacy.clone(), filter.clone()],
+            now,
+            Some(SignalType::Buy),
+            Some(75.0),
+            crate::models::LEDGER_SWING_FTMO_FILTER,
+        );
+        assert!(!blocked_same.allowed, "same ledger open filter must block");
+        assert!(blocked_same.reason.unwrap().contains("đang mở"));
+
+        let allowed_fixed = evaluate_risk_guardrails_for_ledger(
+            &cfg,
+            &[legacy.clone(), filter.clone()],
+            now,
+            Some(SignalType::Buy),
+            Some(75.0),
+            crate::models::LEDGER_SWING_FTMO_FIXED,
+        );
+        assert!(
+            allowed_fixed.allowed,
+            "fixed ledger must be independent of legacy/filter: {:?}",
+            allowed_fixed.reason
+        );
+
+        let legacy_opposite = opposite_live_signal_exists_in_ledger(
+            &[filter.clone(), legacy.clone()],
+            SignalType::Buy,
+            crate::models::LEDGER_LEGACY,
+        );
+        assert!(legacy_opposite, "legacy SELL must still lock legacy BUY");
+        let filter_opposite = opposite_live_signal_exists_in_ledger(
+            &[legacy.clone(), filter.clone()],
+            SignalType::Buy,
+            crate::models::LEDGER_SWING_FTMO_FILTER,
+        );
+        assert!(!filter_opposite, "legacy SELL must not lock FTMO ledger");
+    }
+
+    #[test]
+    fn ftmo_ledger_quota_and_cooldown_are_scoped_per_book() {
+        let now = at(2026, 12, 22, 10, 0);
+        let mut fills = Vec::new();
+        for i in 0..3 {
+            let mut rec = signal(
+                SignalStatus::Target2Hit,
+                SignalType::Buy,
+                now - Duration::hours(3) + Duration::minutes(i * 5),
+                75.0,
+                false,
+            );
+            rec.ledger_key = crate::models::LEDGER_SWING_FTMO_FILTER.to_string();
+            rec.risk_amount_usd = 75.0;
+            rec.is_entry_filled = true;
+            rec.outcome_at = Some(now - Duration::hours(2) + Duration::minutes(i * 5));
+            fills.push(rec);
+        }
+        let base = config();
+        let blocked = ftmo_ledger_block_reason(
+            &base,
+            &fills,
+            crate::models::LEDGER_SWING_FTMO_FILTER,
+            SignalType::Buy,
+            75.0,
+            true,
+            now,
+        );
+        assert!(blocked.unwrap().contains("quota"));
+
+        let other_ok = ftmo_ledger_block_reason(
+            &base,
+            &fills,
+            crate::models::LEDGER_SWING_FTMO_FIXED,
+            SignalType::Buy,
+            75.0,
+            true,
+            now,
+        );
+        assert!(
+            other_ok.is_none(),
+            "other variant ledger must stay open: {other_ok:?}"
+        );
+
+        let cfg = ftmo_ledger_config(&base);
+        assert_eq!(cfg.max_signals_per_day, 3);
+        assert_eq!(cfg.max_concurrent_signals, 1);
+        assert_eq!(cfg.max_daily_loss_r, 2.0);
+        assert_eq!(cfg.max_daily_risk_percent, 3.0);
+        assert_eq!(cfg.same_direction_cooldown_minutes, 60);
+        assert!(cfg.daily_quota_enabled && cfg.risk_guardrails_enabled);
     }
 }

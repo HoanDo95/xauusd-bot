@@ -3,7 +3,7 @@
 import React from 'react';
 import { BotConfig } from '../types';
 
-export type DashboardTab = 'monitor' | 'signals' | 'inbox' | 'webhook' | 'config';
+export type DashboardTab = 'monitor' | 'signals' | 'noti' | 'inbox' | 'webhook' | 'config';
 
 interface Props {
   currentTab: DashboardTab;
@@ -16,7 +16,7 @@ interface Props {
 }
 
 function feedLabel(dataSource?: string): string {
-  if (dataSource === 'EXNESS') return 'Exness MT5 XAUUSDm (demo)';
+  if (dataSource === 'EXNESS') return 'Exness MT5 XAUUSDm';
   if (dataSource === 'TWELVEDATA') return 'TwelveData XAU/USD (Free)';
   if (dataSource === 'OANDA') return 'OANDA XAU/USD (tick volume)';
   if (dataSource === 'FALLBACK_SEED' || dataSource === 'OFFLINE') {
@@ -37,6 +37,7 @@ export const Header: React.FC<Props> = ({
   const tabs: Array<{ id: DashboardTab; label: string }> = [
     { id: 'monitor', label: 'Live Trading Desk' },
     { id: 'signals', label: 'Signal Alerts' },
+    { id: 'noti', label: 'Noti' },
     { id: 'inbox', label: 'Setup Inbox' },
     { id: 'webhook', label: 'News & Webhook' },
     { id: 'config', label: 'Sniper Config' },
@@ -76,6 +77,24 @@ export const Header: React.FC<Props> = ({
 
       {/* Zone 3: Sniper Quota, Free Feed Badge, Ticker & Action */}
       <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={() => onTabChange('noti')}
+          className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-mono font-bold transition-colors whitespace-nowrap cursor-pointer ${
+            currentTab === 'noti'
+              ? 'border-amber-400 bg-amber-500/20 text-amber-100'
+              : 'border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20'
+          }`}
+          title="Mở mục Noti dạng chat Telegram ngay trong dashboard"
+        >
+          💬 Noti
+        </button>
+        <a
+          href="/start-entry"
+          className="px-2.5 py-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 text-[11px] font-mono font-bold text-indigo-200 hover:bg-indigo-500/20 transition-colors whitespace-nowrap"
+        >
+          Start Entry
+        </a>
         <div
           className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-mono font-semibold whitespace-nowrap bg-emerald-500/10 text-emerald-400 border-emerald-500/30"
           title="Số lệnh THẬT đã fill hôm nay. Không còn giới hạn số lệnh/ngày; dedup theo nến vẫn chặn alert trùng."

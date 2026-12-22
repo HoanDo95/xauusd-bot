@@ -477,6 +477,15 @@ impl GoldMarketAnalyzer {
                             candle_timestamp: current_candle.timestamp,
                             tp1_hit_candle_timestamp: None,
                             is_simulated: false,
+                            ledger_key: String::new(),
+                            entry_reason: format!(
+                                "BUY: Pinbar r?t ch?n t?i h? tr? ${:.2} + volume {:.2}x MA{} + EMA trend thu?n; entry M15 close {:.2}.",
+                                support.price, volume_surge_ratio, config.volume_ma_period, entry_price
+                            ),
+                            sl_reason: format!(
+                                "SL c?u tr?c {:.2} d??i ??y Pinbar/h? tr? + buffer {:.1} gi? (risk {:.2} gi?).",
+                                stop_loss, config.gold_sl_buffer_points, risk_points
+                            ),
                             confluence_score,
                             outcome_at: None,
                             invalidation_price: None,
@@ -634,6 +643,15 @@ impl GoldMarketAnalyzer {
                             candle_timestamp: current_candle.timestamp,
                             tp1_hit_candle_timestamp: None,
                             is_simulated: false,
+                            ledger_key: String::new(),
+                            entry_reason: format!(
+                                "SELL: Pinbar r?u tr?n t?i kh?ng c? ${:.2} + volume {:.2}x MA{} + EMA trend thu?n; entry M15 close {:.2}.",
+                                resistance.price, volume_surge_ratio, config.volume_ma_period, entry_price
+                            ),
+                            sl_reason: format!(
+                                "SL c?u tr?c {:.2} tr?n ??nh Pinbar/kh?ng c? + buffer {:.1} gi? (risk {:.2} gi?).",
+                                stop_loss, config.gold_sl_buffer_points, risk_points
+                            ),
                             confluence_score,
                             outcome_at: None,
                             invalidation_price: None,

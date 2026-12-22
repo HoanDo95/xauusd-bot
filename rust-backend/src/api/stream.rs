@@ -51,7 +51,7 @@ fn fingerprint(signals: &[Signal], max: usize, enabled: bool, day: &str) -> u64 
                 tp1_hit_candle_timestamp, is_simulated, confluence_score, outcome_at,
                 data_source, is_entry_filled, ai_verdict, ai_reason, rsi_state,
                 rsi_divergence, macro_flow_alignment, macro_flow_note, cancel_reason,
-                management_note;
+                management_note, ledger_key, entry_reason, sl_reason;
             enums: signal_type, timeframe, status, entry_type;
             floats: entry_price, stop_loss, take_profit_1, take_profit_2, risk_points,
                 reward_points_tp1, reward_points_tp2, risk_reward_ratio, volume_surge_ratio,
@@ -219,9 +219,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quota_and_vietnam_midnight_refresh_the_snapshot() {
+    async fn quota_and_cest_midnight_refresh_the_snapshot() {
         let stream = SignalStream::default();
-        let now = Utc.with_ymd_and_hms(2026, 11, 9, 16, 59, 59).unwrap();
+        // 22:59:59 UTC 09/11 = 23:59:59 CET 09/11; +1s = 00:00 CET 10/11.
+        let now = Utc.with_ymd_and_hms(2026, 11, 9, 22, 59, 59).unwrap();
         let signals = RwLock::new(vec![sample_signal("one", now, false, "k")]);
         let config = RwLock::new(BotConfig::default());
         let first = stream.snapshot(&signals, &config, now).await.unwrap();

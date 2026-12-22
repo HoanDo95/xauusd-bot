@@ -20,7 +20,7 @@ const TELEGRAM_ERROR_MESSAGE: &str =
 const TELEGRAM_NOT_CONFIGURED_MESSAGE: &str =
     "Telegram chưa cấu hình token/chat ID — scenario view chỉ hiển thị trên dashboard.";
 const WEEKEND_START_MESSAGE: &str =
-    "🌙 Thị trường vàng đóng cửa cuối tuần. Scanner sẽ không gửi entry hay trade alert. Weekend brief (tin tức + đánh giá tuần tới) sẽ gửi lúc 07:00 Thứ Bảy/Chủ Nhật.";
+    "🌙 Thị trường vàng đóng cửa cuối tuần. Scanner sẽ không gửi entry hay trade alert. Weekend brief (tin tức + đánh giá tuần tới) sẽ gửi lúc 08:00 Thứ Bảy/Chủ Nhật.";
 
 /// Telegram simulator returns Ok(1001) when token/chat is empty, so the API
 /// must check configuration explicitly before reporting `telegramSent=true`.

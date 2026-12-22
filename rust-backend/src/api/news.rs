@@ -136,7 +136,7 @@ pub(super) async fn get_latest_macro_bias(State(state): State<AppState>) -> impl
     }))
 }
 
-/// Kích hoạt phiên chạy Daily Cron thủ công (07:00 AM Scan).
+/// Kích hoạt phiên chạy Daily Cron thủ công (08:00 AM Scan).
 /// POST /api/news/refresh
 ///
 /// Refresh this week + next week's ForexFactory calendar without running the
@@ -186,7 +186,7 @@ pub(super) async fn refresh_news_calendar(State(state): State<AppState>) -> impl
 }
 
 pub(super) async fn trigger_daily_macro_cron(State(state): State<AppState>) -> impl IntoResponse {
-    info!("⚡ [Manual Trigger] Kích hoạt phiên quét Daily Cron 07:00 AM...");
+    info!("⚡ [Manual Trigger] Kích hoạt phiên quét Daily Cron 08:00 AM...");
 
     // AI là tùy chọn; from_env tự chọn OpenCode Go/Gemini/OpenRouter hoặc EMA fallback.
     let scheduler = DailyScheduler::from_env();
@@ -247,14 +247,14 @@ pub(super) async fn trigger_daily_macro_cron(State(state): State<AppState>) -> i
         StatusCode::OK,
         Json(json!({
             "status": "success",
-            "message": "Đã chạy thành công phiên quét 07:00 AM: Cập nhật Lịch tin ForexFactory & Nhận định vĩ mô EMA!",
+            "message": "Đã chạy thành công phiên quét 08:00 AM: Cập nhật Lịch tin ForexFactory & Nhận định vĩ mô EMA!",
             "report": report,
             "events_synced": events.len()
         })),
     )
 }
 
-/// POST /api/daily-plan/telegram — gửi lại kế hoạch ngày 07:00 theo yêu cầu.
+/// POST /api/daily-plan/telegram — gửi lại kế hoạch ngày 08:00 theo yêu cầu.
 /// Read-only: không quota, không chèn signal, không đổi scanner.
 pub(super) async fn send_daily_plan_telegram(State(state): State<AppState>) -> impl IntoResponse {
     let report = state.daily_report.read().await.clone();

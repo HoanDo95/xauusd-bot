@@ -1,0 +1,16 @@
+{
+  "buildCommand": "npm run build:static",
+  "outputDirectory": "out",
+  "installCommand": "npm ci --no-audit --no-fund",
+  "framework": null,
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "https://laptop-69e6eiea.tailec308e.ts.net/api/:path*"
+    },
+    {
+      "source": "/health",
+      "destination": "https://laptop-69e6eiea.tailec308e.ts.net/api/health"
+    }
+  ]
+}

@@ -952,6 +952,6 @@ mod tests {
 
         let late = Utc.with_ymd_and_hms(2026, 11, 17, 14, 0, 0).unwrap(); // 21:00 VN
         let next = next_daily_slot(late);
-        assert_eq!(next.hour(), 0); // next day 07:00 VN = 00:00 UTC
+        assert_eq!(next.hour(), 1); // next day 08:00 VN = 01:00 UTC
     }
 }

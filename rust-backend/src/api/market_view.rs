@@ -1,10 +1,10 @@
 //! Read-only MARKET VIEW API + shared outlook computation.
 //!
 //! The view is deterministic and always available (including outside the
-//! 07:00–05:00 live session). Hard gates produce NO_TRADE; RSI/EMA never silence the
+//! 08:00-05:00 live session). Hard gates produce NO_TRADE; RSI/EMA never silence the
 //! view. This endpoint never sends Telegram, inserts a signal or consumes quota.
 
-use super::{current_scenarios, preview_scenarios_from_latest, AppState};
+use super::{current_scenarios, persist_state, preview_scenarios_from_latest, AppState};
 use crate::market_strategist::{review_market_strategist, volume_surge_ratio, StrategistView};
 use crate::market_view::{build_outlook, score_market, MarketOutlook, OutlookInput};
 use crate::models::{BotConfig, Candle, SignalStatus};
@@ -13,8 +13,10 @@ use crate::rsi::rsi_snapshot;
 use crate::scenarios::scenario_triggered;
 use crate::storage::PersistentStore;
 use crate::trigger_journal::{record, TriggerEvent};
-use axum::{extract::State, response::IntoResponse, Json};
+use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use chrono::{DateTime, Duration, Utc};
+use serde_json::json;
+use tracing::{info, warn};
 
 /// Frozen outlook for signals/Telegram. It never substitutes a preview plan.
 pub async fn compute_market_outlook(state: &AppState) -> MarketOutlook {
@@ -200,6 +202,122 @@ pub async fn refresh_market_strategist_view(State(state): State<AppState>) -> im
     let config = state.config.read().await.clone();
     let outlook = compute_market_outlook(&state).await;
     Json(refresh_market_strategist(&state, &outlook, &config).await)
+}
+
+/// Manual Daily View send/refresh for the current slot (dashboard notification
+/// only, never inserts a signal or consumes quota). Used when the automatic
+/// 30-minute slot window was missed (e.g. after a reset/restart) and the
+/// operator wants the current Daily View in the Notification Center.
+pub async fn send_daily_view_now(State(state): State<AppState>) -> impl IntoResponse {
+    let config = state.config.read().await.clone();
+    if !config.is_active || !config.market_view_telegram_enabled {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "status": "error",
+                "message": "Daily View đang tắt (market_view_telegram_enabled=false hoặc bot inactive)."
+            })),
+        )
+            .into_response();
+    }
+
+    let now = Utc::now();
+    let slot = crate::daily_plan::current_slot_with_lead(now, config.session_alert_lead_minutes);
+    let mut outlook = compute_market_outlook(&state).await;
+    let plan_ready = state
+        .daily_plan
+        .read()
+        .await
+        .as_ref()
+        .is_some_and(|plan| plan.slot_key == slot.key);
+    if !plan_ready {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "status": "error",
+                "message": "Chưa có Daily Plan cho slot hiện tại.",
+                "slot_key": slot.key
+            })),
+        )
+            .into_response();
+    }
+
+    let strategist = refresh_market_strategist(&state, &outlook, &config).await;
+    outlook.strategist = strategist;
+    let data_as_of = format!("{} VN", slot.data_label);
+    let telegram = state.telegram.read().await.clone();
+    let result = match outlook.primary.as_ref() {
+        Some(primary) if primary.confidence >= crate::market_view_worker::MIN_DAILY_CONFIDENCE => {
+            telegram
+                .send_daily_view(&outlook, &slot.data_label, &data_as_of, None)
+                .await
+        }
+        _ => {
+            let reason = crate::market_view_worker::no_plan_reason(&outlook);
+            telegram
+                .send_daily_view_no_plan(&slot.data_label, &reason, &data_as_of, None)
+                .await
+        }
+    };
+
+    match result {
+        Ok(msg_id) => {
+            let sent_at = Utc::now();
+            {
+                let mut sent = state.daily_view_sent.write().await;
+                sent.insert(slot.key.clone(), sent_at);
+                crate::market_view_worker::prune_daily_view_sent(&mut sent, sent_at);
+            }
+            if let Err(err) = persist_state(&state).await {
+                warn!(
+                    "⚠️ [Market View] Không lưu được slot Daily View thủ công: {}",
+                    err
+                );
+            }
+            info!(
+                "🧭 [Market View] MANUAL DAILY {} VN (slot {} · {}) · state {} · confidence {}% · ai={} · msg_id={}",
+                slot.data_label,
+                slot.label,
+                slot.session_label,
+                outlook.bot_state.as_str(),
+                outlook
+                    .primary
+                    .as_ref()
+                    .map(|primary| primary.confidence)
+                    .unwrap_or(0),
+                outlook.strategist.is_some(),
+                msg_id
+            );
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "ok",
+                    "slot_key": slot.key,
+                    "label": slot.label,
+                    "data_label": slot.data_label,
+                    "data_as_of": data_as_of,
+                    "session_label": slot.session_label,
+                    "sent_at": sent_at.to_rfc3339(),
+                    "ai": outlook.strategist.is_some(),
+                    "bot_state": outlook.bot_state.as_str(),
+                    "primary_confidence": outlook.primary.as_ref().map(|p| p.confidence),
+                    "msg_id": msg_id
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            warn!(
+                "⚠️ [Market View] Không gửi được Daily View thủ công: {}",
+                err
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"status": "error", "message": err})),
+            )
+                .into_response()
+        }
+    }
 }
 
 /// Call the strategist, cache the view and journal it. Shared by the H1 worker

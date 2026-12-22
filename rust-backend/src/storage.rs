@@ -3,6 +3,7 @@ use crate::retest_shadow::{RetestTrade, RetestWatch};
 use crate::scenarios::WatchedSetup;
 use crate::setup_state::SetupAlertStore;
 use chrono::{DateTime, Datelike, Duration, Timelike, Utc, Weekday};
+use chrono_tz::Europe::Prague;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -219,9 +220,10 @@ impl PersistentStore {
         })
     }
 
-    /// Khóa ngày giao dịch theo múi giờ Việt Nam (UTC+7), định dạng YYYY-MM-DD.
+    /// Khóa ngày giao dịch theo 00:00 CE(S)T (Europe/Prague) — mốc reset daily
+    /// loss/quota của FTMO, định dạng YYYY-MM-DD. Tự đổi CET/CEST theo DST.
     pub fn trading_day_key(dt: DateTime<Utc>) -> String {
-        (dt + Duration::hours(7)).format("%Y-%m-%d").to_string()
+        dt.with_timezone(&Prague).format("%Y-%m-%d").to_string()
     }
 
     /// Đếm số tín hiệu THẬT (bỏ qua simulation) đã phát trong ngày giao dịch hiện tại.
@@ -249,7 +251,35 @@ impl PersistentStore {
             .count()
     }
 
-    /// Đã chạm quota số fill thật/ngày hay chưa.
+    /// Number of live fills today inside one ledger (FTMO books are isolated).
+    pub fn count_live_fills_today_in_ledger(
+        signals: &[Signal],
+        now: DateTime<Utc>,
+        ledger: &str,
+    ) -> usize {
+        let today = Self::trading_day_key(now);
+        signals
+            .iter()
+            .filter(|signal| {
+                !signal.is_simulated
+                    && signal.is_entry_filled
+                    && signal.ledger() == ledger
+                    && Self::trading_day_key(signal.created_at) == today
+            })
+            .count()
+    }
+
+    /// Daily fill quota scoped to one ledger.
+    pub fn has_reached_daily_quota_in_ledger(
+        signals: &[Signal],
+        max_per_day: usize,
+        now: DateTime<Utc>,
+        ledger: &str,
+    ) -> bool {
+        Self::count_live_fills_today_in_ledger(signals, now, ledger) >= max_per_day
+    }
+
+    /// Đã chạm quota số fill thật/ngày hay chưa (legacy shared ledger).
     ///
     /// Quota counts fills, not alerts: a pending signal cancelled before entry
     /// must not consume one of the daily trade slots.
@@ -258,7 +288,12 @@ impl PersistentStore {
         max_per_day: usize,
         now: DateTime<Utc>,
     ) -> bool {
-        Self::count_live_fills_today(signals, now) >= max_per_day
+        Self::has_reached_daily_quota_in_ledger(
+            signals,
+            max_per_day,
+            now,
+            crate::models::LEDGER_LEGACY,
+        )
     }
 
     /// Quota tùy chọn có cho phép thêm một tín hiệu thật hay không.
@@ -330,11 +365,11 @@ impl PersistentStore {
         (13..=23).contains(&(vietnam_now.hour() as i64))
     }
 
-    /// Live split session: 07:00–05:00 VN (off 05:00–07:00).
+    /// Live split session: 08:00-05:00 VN (off 05:00–08:00).
     ///
     /// Includes the London–NY overlap 20:00–00:00; the only daily gap is the
-    /// low-liquidity 05:00–07:00 window. Weekends are always closed.
-    pub const LIVE_SESSION_LABEL: &'static str = "07:00–05:00 VN";
+    /// low-liquidity 05:00-08:00 window. Weekends are always closed.
+    pub const LIVE_SESSION_LABEL: &'static str = "08:00-05:00 VN";
 
     pub fn is_within_split_session(now: DateTime<Utc>, session_filter_enabled: bool) -> bool {
         if !session_filter_enabled {
@@ -347,7 +382,7 @@ impl PersistentStore {
         }
 
         let hour = vietnam_now.hour() as i64;
-        (7..24).contains(&hour) || hour < 5
+        (8..24).contains(&hour) || hour < 5
     }
 
     /// Hard weekend gate: XAU/USD is closed on Saturday/Sunday (Vietnam time),
@@ -428,6 +463,9 @@ pub(crate) mod tests {
             macro_flow_note: None,
             cancel_reason: None,
             management_note: None,
+            ledger_key: String::new(),
+            entry_reason: String::new(),
+            sl_reason: String::new(),
         }
     }
 
@@ -613,28 +651,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_trading_day_uses_vietnam_timezone() {
-        // 18:00 UTC ngày 09/11 = 01:00 sáng 10/11 giờ Việt Nam.
+    fn test_trading_day_uses_cest_timezone() {
+        // Mùa đông CET = UTC+1: 23:00 UTC 09/11 = 00:00 CET 10/11.
         assert_eq!(
-            PersistentStore::trading_day_key(at(2026, 11, 9, 18, 0)),
+            PersistentStore::trading_day_key(at(2026, 11, 9, 23, 0)),
             "2026-11-10"
         );
-        // 16:00 UTC ngày 09/11 = 23:00 giờ Việt Nam cùng ngày.
         assert_eq!(
-            PersistentStore::trading_day_key(at(2026, 11, 9, 16, 0)),
+            PersistentStore::trading_day_key(at(2026, 11, 9, 22, 59)),
             "2026-11-09"
+        );
+        // Mùa hè CEST = UTC+2: 22:00 UTC 15/07 = 00:00 CEST 16/07.
+        assert_eq!(
+            PersistentStore::trading_day_key(at(2026, 7, 15, 22, 0)),
+            "2026-07-16"
+        );
+        assert_eq!(
+            PersistentStore::trading_day_key(at(2026, 7, 15, 21, 59)),
+            "2026-07-15"
         );
     }
 
     #[test]
-    fn test_daily_quota_respects_vietnam_day_boundary() {
-        let now = at(2026, 11, 9, 18, 0); // 01:00 ngày 10/11 giờ VN
+    fn test_daily_quota_respects_cest_day_boundary() {
+        let now = at(2026, 11, 10, 0, 30); // 00:30 CET ngày 10/11
         let signals = vec![
-            sample_signal("SIG-OLD", at(2026, 11, 9, 15, 0), false, "key-old"),
-            sample_signal("SIG-NEW", at(2026, 11, 9, 17, 30), false, "key-new"),
+            sample_signal("SIG-OLD", at(2026, 11, 9, 22, 30), false, "key-old"), // 23:30 CET 09/11
+            sample_signal("SIG-NEW", at(2026, 11, 9, 23, 30), false, "key-new"), // 00:30 CET 10/11
         ];
 
-        // Chỉ tín hiệu lúc 17:30 UTC (00:30 VN ngày 10/11) thuộc ngày giao dịch hiện tại.
+        // Chỉ tín hiệu lúc 23:30 UTC (00:30 CET ngày 10/11) thuộc ngày giao dịch hiện tại.
         assert_eq!(PersistentStore::count_live_signals_today(&signals, now), 1);
     }
 
@@ -685,8 +731,10 @@ pub(crate) mod tests {
     fn test_split_session_filter_boundaries() {
         // UTC -> VN (+7h). Monday 09/11/2026.
         let cases = [
-            // 00:30 UTC = 07:30 VN -> in.
-            (0, 30, true),
+            // 00:30 UTC = 07:30 VN -> out.
+            (0, 30, false),
+            // 01:00 UTC = 08:00 VN -> in.
+            (1, 0, true),
             // 05:30 UTC = 12:30 VN -> in.
             (5, 30, true),
             // 12:59 UTC = 19:59 VN -> in.
@@ -705,8 +753,8 @@ pub(crate) mod tests {
             (22, 30, false),
             // 23:30 UTC = 06:30 VN next day -> out.
             (23, 30, false),
-            // 00:00 UTC next day = 07:00 VN -> in.
-            (0, 0, true),
+            // 00:00 UTC next day = 07:00 VN -> out.
+            (0, 0, false),
         ];
 
         for (hour, minute, expected) in cases {
@@ -976,5 +1024,44 @@ pub(crate) mod tests {
         assert_eq!(mode, 0o600);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn daily_fill_quota_scopes_to_ledger() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 22, 9, 0, 0).unwrap();
+        let mut fill = sample_signal("SIG-FILL", now, false, "LEGACY_A");
+        fill.ledger_key = crate::models::LEDGER_LEGACY.to_string();
+        let mut ftmo = sample_signal("SIG-FTMO", now, false, "SWFTMO_A");
+        ftmo.ledger_key = crate::models::LEDGER_SWING_FTMO_FIXED.to_string();
+        let signals = vec![fill, ftmo];
+
+        assert_eq!(
+            PersistentStore::count_live_fills_today_in_ledger(
+                &signals,
+                now,
+                crate::models::LEDGER_LEGACY
+            ),
+            1
+        );
+        assert!(PersistentStore::has_reached_daily_quota_in_ledger(
+            &signals,
+            1,
+            now,
+            crate::models::LEDGER_LEGACY
+        ));
+        assert!(!PersistentStore::has_reached_daily_quota_in_ledger(
+            &signals,
+            1,
+            now,
+            crate::models::LEDGER_SWING_FTMO_FILTER
+        ));
+        assert_eq!(
+            PersistentStore::count_live_fills_today_in_ledger(
+                &signals,
+                now,
+                crate::models::LEDGER_SWING_FTMO_FIXED
+            ),
+            1
+        );
     }
 }

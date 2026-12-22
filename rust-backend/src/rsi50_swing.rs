@@ -161,22 +161,17 @@ async fn evaluate(state: &AppState, store: &Rsi50ShadowStore) {
     }
 
     if config.rsi50_swing_direction_lock {
-        let opposite = state.signals.read().await.iter().any(|signal| {
-            !signal.is_simulated
-                && signal.dedup_key.starts_with("DAILY_")
-                && matches!(
-                    signal.status,
-                    SignalStatus::Active | SignalStatus::Target1Hit
-                )
-                && signal.signal_type != side
-        });
+        let opposite = {
+            let signals = state.signals.read().await;
+            crate::risk_guardrails::opposite_live_signal_exists(&signals, side)
+        };
         if opposite {
             warn!(
-                "⚡ [RSI50 Swing] Blocked {} {} — Daily View đang active ngược chiều.",
+                "⚡ [RSI50 Swing] Blocked {} {} — có live signal đang active ngược chiều.",
                 setup.direction, setup.id
             );
             swing_state.active = None;
-            swing_state.last_skip_reason = Some("DAILY_OPPOSITE_ACTIVE".to_string());
+            swing_state.last_skip_reason = Some("OPPOSITE_LIVE_ACTIVE".to_string());
             swing_state.last_skip_at = Some(now);
             let _ = store.save_state(&swing_state);
             return;
@@ -615,6 +610,23 @@ fn build_live_signal(
         candle_timestamp: last.timestamp,
         tp1_hit_candle_timestamp: None,
         is_simulated: false,
+        ledger_key: String::new(),
+        entry_reason: format!(
+            "{}: H4 RSI {} divergence → M15 RSI 45–55 pullback → rejection tại {}; H1 {} / H4 {} thuận hướng.",
+            side.as_str(),
+            setup.divergence_direction,
+            setup.zone_kind.as_deref().unwrap_or("EMA/S-R"),
+            context.h1.bias,
+            context.h4.bias
+        ),
+        sl_reason: format!(
+            "SL cấu trúc swing {:.2} (cách entry {:.2} giá) — bảo vệ dưới/trên swing + vùng rejection {}; TP1 {:.2} / TP2 {:.2}.",
+            stop_loss,
+            risk,
+            setup.zone_kind.as_deref().unwrap_or("EMA/S-R"),
+            take_profit_1,
+            take_profit_2
+        ),
         confluence_score: 70,
         outcome_at: None,
         invalidation_price: None,
@@ -793,6 +805,17 @@ mod tests {
             None,
             now,
         )
+    }
+
+    #[test]
+    fn live_signal_carries_entry_and_sl_reasons() {
+        let signal = live_signal(50.0).expect("live signal");
+        assert_eq!(signal.ledger(), crate::models::LEDGER_LEGACY);
+        assert!(signal.entry_reason.contains("H4 RSI"));
+        assert!(signal.entry_reason.contains("pullback"));
+        assert!(signal.entry_reason.contains("BULLISH"));
+        assert!(signal.sl_reason.contains("SL cấu trúc swing"));
+        assert!(signal.sl_reason.contains("risk") || signal.sl_reason.contains("cách entry"));
     }
 
     #[test]

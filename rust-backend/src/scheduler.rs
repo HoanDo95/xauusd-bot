@@ -5,16 +5,139 @@ use crate::models::{Candle, DailyMacroReport, MacroSuggestion};
 use crate::news_filter::{EconomicEvent, ImpactLevel, MacroBias};
 use chrono::{DateTime, Local, Utc};
 use reqwest::Client;
-use serde_json::json;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::{info, warn};
 
+const TRADINGVIEW_CALENDAR_URL: &str = "https://economic-calendar.tradingview.com/events";
+const TRADINGVIEW_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
 const FOREX_FACTORY_CALENDAR_URL: &str = "https://nfs.faireconomy.media/ff_calendar_thisweek.json";
 const FOREX_FACTORY_NEXT_WEEK_URL: &str = "https://nfs.faireconomy.media/ff_calendar_nextweek.json";
 /// ForexFactory/Cloudflare returns 429 for bot-like user agents; use a normal
 /// browser UA for the calendar requests only.
 const FOREX_FACTORY_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+const NEWS_CALENDAR_CACHE_PATH: &str = "data/news_calendar.json";
+const NEWS_CALENDAR_CACHE_CAP: usize = 500;
+
+fn calendar_cache_path() -> PathBuf {
+    std::env::var("NEWS_CALENDAR_CACHE_PATH")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(NEWS_CALENDAR_CACHE_PATH))
+}
+
+fn load_calendar_cache_from(path: &Path) -> Vec<EconomicEvent> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str::<Vec<EconomicEvent>>(&text).unwrap_or_else(|err| {
+            warn!(
+                "⚠️ Không parse được cache lịch tin {} ({}).",
+                path.display(),
+                err
+            );
+            Vec::new()
+        }),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn save_calendar_cache_to(path: &Path, events: &[EconomicEvent]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let payload = serde_json::to_string_pretty(events).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, payload)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn merge_calendar_events(existing: &mut Vec<EconomicEvent>, fresh: &[EconomicEvent]) -> usize {
+    let mut touched = 0usize;
+    for event in existing.iter_mut() {
+        let Some(update) = fresh.iter().find(|candidate| {
+            candidate.id == event.id
+                || (candidate.title == event.title
+                    && candidate.scheduled_time == event.scheduled_time)
+        }) else {
+            continue;
+        };
+        if update.forecast.is_some() {
+            event.forecast = update.forecast.clone();
+        }
+        if update.previous.is_some() {
+            event.previous = update.previous.clone();
+        }
+        if update.actual.is_some() {
+            event.actual = update.actual.clone();
+        }
+        touched += 1;
+    }
+    for candidate in fresh {
+        let exists = existing.iter().any(|event| {
+            event.id == candidate.id
+                || (event.title == candidate.title
+                    && event.scheduled_time == candidate.scheduled_time)
+        });
+        if !exists {
+            existing.push(candidate.clone());
+            touched += 1;
+        }
+    }
+    existing.sort_by_key(|event| event.scheduled_time);
+    touched
+}
+
+fn update_calendar_cache_at(path: &Path, fresh: &[EconomicEvent]) -> std::io::Result<usize> {
+    let mut existing = load_calendar_cache_from(path);
+    let touched = merge_calendar_events(&mut existing, fresh);
+    if existing.len() > NEWS_CALENDAR_CACHE_CAP {
+        let start = existing.len() - NEWS_CALENDAR_CACHE_CAP;
+        existing.drain(0..start);
+    }
+    save_calendar_cache_to(path, &existing)?;
+    Ok(touched)
+}
+
+fn update_calendar_cache(fresh: &[EconomicEvent]) {
+    if fresh.is_empty() {
+        return;
+    }
+    let path = calendar_cache_path();
+    if let Err(err) = update_calendar_cache_at(&path, fresh) {
+        warn!(
+            "⚠️ Không ghi được cache lịch tin {}: {}",
+            path.display(),
+            err
+        );
+    }
+}
+
+fn tradingview_value_string(value: Option<&Value>, unit: &str) -> Option<String> {
+    let value = value?;
+    let base = match value {
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() || trimmed == "-" {
+                return None;
+            }
+            trimmed.to_string()
+        }
+        _ => return None,
+    };
+    if unit.trim() == "%" && !base.ends_with('%') {
+        Some(format!("{base}%"))
+    } else {
+        Some(base)
+    }
+}
 const OPENCODE_GO_API_BASE: &str = "https://opencode.ai/inference/go/openai/v1";
 const GEMINI_API_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
 const OPENROUTER_API_BASE: &str = "https://openrouter.ai/api/v1";
@@ -163,7 +286,7 @@ fn resolve_model(value: &str, default: &str) -> String {
     }
 }
 
-/// Module lập lịch định kỳ 07:00 AM mỗi ngày (Daily Cron Job & Macro Connector)
+/// Module lập lịch định kỳ 08:00 AM mỗi ngày (Daily Cron Job & Macro Connector)
 pub struct DailyScheduler {
     http_client: Client,
     provider: AiProvider,
@@ -298,17 +421,47 @@ impl DailyScheduler {
 
     /// Nhãn nguồn báo cáo để log mà không lộ key.
     pub fn report_source(&self) -> &'static str {
-        // The 07:00/manual daily report is deterministic; AI is not used for
+        // The 08:00/manual daily report is deterministic; AI is not used for
         // production macro bias/rationale anymore.
         "D1 EMA + Macro/Flow (deterministic)"
     }
 
-    /// Đồng bộ lịch kinh tế tuần này từ ForexFactory Public JSON.
+    /// Đồng bộ lịch kinh tế: ưu tiên TradingView (current + next week),
+    /// fallback ForexFactory, cuối cùng dùng cache file để restart không mất lịch.
     ///
     /// Lọc USD High/Medium; ADP Low được promote lên Medium để hiển thị lịch.
     pub async fn fetch_daily_economic_events(&self) -> Vec<EconomicEvent> {
-        info!("📅 [Daily Cron 07:00 AM] Đang đồng bộ lịch tin ForexFactory...");
+        let now = Utc::now();
+        info!("📅 [Daily Cron 08:00 AM] Đang đồng bộ lịch tin (TradingView → ForexFactory fallback)...");
+        if let Some(events) = self
+            .fetch_tradingview_events(
+                now - chrono::Duration::days(1),
+                now + chrono::Duration::days(8),
+            )
+            .await
+        {
+            info!("✅ Đã đồng bộ {} sự kiện USD từ TradingView.", events.len());
+            update_calendar_cache(&events);
+            return events;
+        }
+        warn!("⚠️ TradingView không khả dụng — fallback ForexFactory.");
+        let events = self.fetch_forexfactory_this_week_events().await;
+        if !events.is_empty() {
+            update_calendar_cache(&events);
+            return events;
+        }
+        let cached = load_calendar_cache_from(&calendar_cache_path());
+        if !cached.is_empty() {
+            warn!(
+                "⚠️ Dùng cache lịch tin {} sự kiện — giữ lịch cũ, không tạo lịch giả.",
+                cached.len()
+            );
+            return cached;
+        }
+        Vec::new()
+    }
 
+    async fn fetch_forexfactory_this_week_events(&self) -> Vec<EconomicEvent> {
         match self
             .http_client
             .get(FOREX_FACTORY_CALENDAR_URL)
@@ -359,6 +512,58 @@ impl DailyScheduler {
         }
     }
 
+    async fn fetch_tradingview_events(
+        &self,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Option<Vec<EconomicEvent>> {
+        let from = from.format("%Y-%m-%dT%H:%M:%S.000Z").to_string();
+        let to = to.format("%Y-%m-%dT%H:%M:%S.000Z").to_string();
+        let response = self
+            .http_client
+            .get(TRADINGVIEW_CALENDAR_URL)
+            .query(&[
+                ("from", from.as_str()),
+                ("to", to.as_str()),
+                ("countries", "US"),
+            ])
+            .header(reqwest::header::USER_AGENT, TRADINGVIEW_USER_AGENT)
+            .header("Origin", "https://www.tradingview.com")
+            .header("Referer", "https://www.tradingview.com/")
+            .send()
+            .await;
+        match response {
+            Ok(response) if response.status().is_success() => {
+                match response.json::<serde_json::Value>().await {
+                    Ok(payload) => {
+                        let events = Self::parse_tradingview_events(&payload);
+                        if events.is_empty() {
+                            warn!("⚠️ TradingView calendar không có sự kiện USD High/Medium.");
+                            None
+                        } else {
+                            Some(events)
+                        }
+                    }
+                    Err(err) => {
+                        warn!("⚠️ Không parse được TradingView calendar JSON ({})", err);
+                        None
+                    }
+                }
+            }
+            Ok(response) => {
+                warn!("⚠️ TradingView calendar HTTP {}.", response.status());
+                None
+            }
+            Err(err) => {
+                warn!(
+                    "⚠️ Không kết nối được TradingView calendar ({}).",
+                    err.without_url()
+                );
+                None
+            }
+        }
+    }
+
     /// Upcoming USD High-Impact labels in Vietnam time. Used by the daily
     /// report so the dashboard never displays synthetic/hallucinated events.
     pub fn upcoming_high_impact_labels(
@@ -384,10 +589,22 @@ impl DailyScheduler {
             .collect()
     }
 
-    /// Fetch this week's ForexFactory calendar without the offline fallback.
-    /// Returns `None` on network/HTTP/parse failure or an empty USD list, so the
-    /// news-impact worker never merges mock events into the real calendar.
+    /// Fetch the current + next-week calendar without offline fallback.
+    /// TradingView first, then ForexFactory; returns `None` on network/HTTP/parse
+    /// failure or an empty USD list so the news-impact worker never merges mock data.
     pub async fn fetch_economic_events_strict(&self) -> Option<Vec<EconomicEvent>> {
+        let now = Utc::now();
+        if let Some(events) = self
+            .fetch_tradingview_events(
+                now - chrono::Duration::days(1),
+                now + chrono::Duration::days(8),
+            )
+            .await
+        {
+            update_calendar_cache(&events);
+            return Some(events);
+        }
+        warn!("⚠️ TradingView strict lỗi — fallback ForexFactory strict.");
         for attempt in 0..3u32 {
             let response = self
                 .http_client
@@ -402,6 +619,7 @@ impl DailyScheduler {
                     return if events.is_empty() {
                         None
                     } else {
+                        update_calendar_cache(&events);
                         Some(events)
                     };
                 }
@@ -427,10 +645,28 @@ impl DailyScheduler {
         None
     }
 
-    /// Đồng bộ lịch kinh tế tuần tới cho weekend brief. Không fallback lịch cũ;
-    /// trả rỗng nếu ForexFactory lỗi để brief ghi "chưa có tin".
+    /// Đồng bộ lịch kinh tế tuần tới cho weekend brief. TradingView trước,
+    /// fallback ForexFactory; trả rỗng nếu cả hai lỗi để brief ghi "chưa có tin".
     pub async fn fetch_next_week_economic_events(&self) -> Vec<EconomicEvent> {
-        info!("📅 [ForexFactory] Đang đồng bộ lịch tin tuần tới...");
+        let now = Utc::now();
+        info!(
+            "📅 [Calendar] Đang đồng bộ lịch tin tuần tới (TradingView → ForexFactory fallback)..."
+        );
+        if let Some(events) = self
+            .fetch_tradingview_events(
+                now - chrono::Duration::hours(2),
+                now + chrono::Duration::days(8),
+            )
+            .await
+        {
+            info!(
+                "✅ Đã đồng bộ {} sự kiện USD tuần tới từ TradingView.",
+                events.len()
+            );
+            update_calendar_cache(&events);
+            return events;
+        }
+        warn!("⚠️ TradingView tuần tới lỗi — fallback ForexFactory tuần tới.");
         match self
             .http_client
             .get(FOREX_FACTORY_NEXT_WEEK_URL)
@@ -450,6 +686,7 @@ impl DailyScheduler {
                                 "✅ Đã đồng bộ {} sự kiện USD tuần tới từ ForexFactory.",
                                 events.len()
                             );
+                            update_calendar_cache(&events);
                             events
                         }
                     }
@@ -474,6 +711,75 @@ impl DailyScheduler {
                 Vec::new()
             }
         }
+    }
+
+    /// Parse payload TradingView economic calendar (`{"status":"ok","result":[...]}`).
+    /// Importance: 1=High, 0=Medium, -1=Low (Low bị loại). Bỏ các dòng auction/bill
+    /// vụn để calendar gọn như ForexFactory.
+    pub fn parse_tradingview_events(payload: &serde_json::Value) -> Vec<EconomicEvent> {
+        let rows = payload
+            .get("result")
+            .and_then(|value| value.as_array())
+            .or_else(|| payload.as_array());
+        let Some(rows) = rows else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let country = row.get("country").and_then(|v| v.as_str()).unwrap_or("");
+            if !country.eq_ignore_ascii_case("US") {
+                continue;
+            }
+            let currency = row.get("currency").and_then(|v| v.as_str()).unwrap_or("");
+            if !currency.is_empty() && !currency.eq_ignore_ascii_case("USD") {
+                continue;
+            }
+            let impact = match row.get("importance").and_then(|v| v.as_i64()) {
+                Some(1) => ImpactLevel::High,
+                Some(0) => ImpactLevel::Medium,
+                _ => continue,
+            };
+            let Some(date_text) = row.get("date").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Ok(scheduled_time) = DateTime::parse_from_rfc3339(date_text) else {
+                continue;
+            };
+            let scheduled_time = scheduled_time.with_timezone(&Utc);
+            let title = row
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if title.is_empty() || title.to_lowercase().contains("auction") {
+                continue;
+            }
+            let id = row
+                .get("id")
+                .map(|value| match value {
+                    serde_json::Value::String(text) => text.clone(),
+                    other => other.to_string(),
+                })
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| format!("TV-{}", text.trim()))
+                .unwrap_or_else(|| {
+                    format!("TV-{}-{}", scheduled_time.format("%Y%m%dT%H%M"), index)
+                });
+            let unit = row.get("unit").and_then(|v| v.as_str()).unwrap_or("");
+            events.push(EconomicEvent {
+                id,
+                title,
+                currency: "USD".to_string(),
+                impact,
+                scheduled_time,
+                forecast: tradingview_value_string(row.get("forecast"), unit),
+                previous: tradingview_value_string(row.get("previous"), unit),
+                actual: tradingview_value_string(row.get("actual"), unit),
+            });
+        }
+        events.sort_by_key(|event| event.scheduled_time);
+        events
     }
 
     /// Parse mảng JSON ForexFactory thành EconomicEvent (chỉ USD, High/Medium; ADP promoted).
@@ -701,7 +1007,7 @@ impl DailyScheduler {
         let high = current_price + forecast_range;
 
         // Freeze the actual price and the nearest H4 levels at report time.
-        // Manual refresh and the 07:00 reset therefore produce different,
+        // Manual refresh and the 08:00 reset therefore produce different,
         // explicit suggestions instead of a timeless "Buy at support" line.
         let suggestion = market_context.and_then(|context| {
             let support = context.h4.nearest_support.or(context.d1.nearest_support);
@@ -793,7 +1099,7 @@ impl DailyScheduler {
         self.request_ai_report(&prompt, fallback).await
     }
 
-    /// D1 + Macro/Flow daily report. Used by the 07:00 scheduler and the manual
+    /// D1 + Macro/Flow daily report. Used by the 08:00 scheduler and the manual
     /// daily cron so the daily bias matches the entry engine's macro layer.
     pub async fn fetch_daily_macro_bias_from_context(
         &self,
@@ -952,10 +1258,10 @@ impl DailyScheduler {
         }
     }
 
-    /// 4. Tính toán thời gian ngủ cho tới 07:00:00 sáng hôm sau (local time).
-    pub fn seconds_until_next_seven_am() -> u64 {
+    /// 4. Tính toán thời gian ngủ cho tới 08:00:00 sáng hôm sau (local time).
+    pub fn seconds_until_next_eight_am() -> u64 {
         let now = Local::now();
-        let target_today = now.date_naive().and_hms_opt(7, 0, 0).unwrap_or_default();
+        let target_today = now.date_naive().and_hms_opt(8, 0, 0).unwrap_or_default();
 
         let target_datetime = if now.time() < target_today.time() {
             target_today
@@ -965,7 +1271,7 @@ impl DailyScheduler {
         } else {
             let tomorrow = now.date_naive() + chrono::Duration::days(1);
             tomorrow
-                .and_hms_opt(7, 0, 0)
+                .and_hms_opt(8, 0, 0)
                 .unwrap_or_default()
                 .and_local_timezone(Local)
                 .earliest()
@@ -1048,6 +1354,162 @@ mod tests {
         assert!(events
             .windows(2)
             .all(|pair| pair[0].scheduled_time <= pair[1].scheduled_time));
+    }
+
+    #[test]
+    fn test_parse_tradingview_events_maps_fields_and_filters_noise() {
+        let payload = json!({
+            "status": "ok",
+            "result": [
+                {
+                    "id": "1001653914807",
+                    "title": "Core PCE Price Index MoM",
+                    "country": "US",
+                    "currency": "USD",
+                    "importance": 1,
+                    "date": "2026-12-23T13:30:00.000Z",
+                    "actual": null,
+                    "forecast": 0.2,
+                    "previous": 0.3,
+                    "unit": "%"
+                },
+                {
+                    "id": "77",
+                    "title": "Michigan Consumer Sentiment Final",
+                    "country": "US",
+                    "currency": "USD",
+                    "importance": 0,
+                    "date": "2026-12-18T15:00:00.000Z",
+                    "actual": 56.4,
+                    "forecast": 55.7,
+                    "previous": 51.5,
+                    "unit": ""
+                },
+                {
+                    "id": "2",
+                    "title": "6-Month Bill Auction Bid-to-Cover",
+                    "country": "US",
+                    "currency": "USD",
+                    "importance": 0,
+                    "date": "2026-12-21T16:30:00.000Z",
+                    "previous": 1.2
+                },
+                {
+                    "id": "3",
+                    "title": "Low impact speech",
+                    "country": "US",
+                    "currency": "USD",
+                    "importance": -1,
+                    "date": "2026-12-21T17:00:00.000Z"
+                },
+                {
+                    "id": "4",
+                    "title": "ECB Speaks",
+                    "country": "EU",
+                    "currency": "EUR",
+                    "importance": 1,
+                    "date": "2026-12-21T18:00:00.000Z"
+                },
+                {
+                    "id": "5",
+                    "title": "ADP Employment Change Weekly",
+                    "country": "US",
+                    "currency": "USD",
+                    "importance": 0,
+                    "date": "2026-12-22T13:15:00.000Z",
+                    "forecast": null,
+                    "previous": 1250,
+                    "unit": "K"
+                }
+            ]
+        });
+
+        let events = DailyScheduler::parse_tradingview_events(&payload);
+        assert_eq!(events.len(), 3);
+        assert!(events.iter().all(|event| event.currency == "USD"));
+        assert!(events
+            .windows(2)
+            .all(|pair| pair[0].scheduled_time <= pair[1].scheduled_time));
+
+        let pce = events
+            .iter()
+            .find(|event| event.title == "Core PCE Price Index MoM")
+            .expect("PCE event");
+        assert_eq!(pce.id, "TV-1001653914807");
+        assert_eq!(pce.impact, ImpactLevel::High);
+        assert_eq!(pce.forecast.as_deref(), Some("0.2%"));
+        assert_eq!(pce.previous.as_deref(), Some("0.3%"));
+        assert_eq!(pce.actual, None);
+        assert_eq!(pce.scheduled_time.to_rfc3339(), "2026-12-23T13:30:00+00:00");
+
+        let michigan = events
+            .iter()
+            .find(|event| event.title == "Michigan Consumer Sentiment Final")
+            .expect("Michigan event");
+        assert_eq!(michigan.impact, ImpactLevel::Medium);
+        assert_eq!(michigan.actual.as_deref(), Some("56.4"));
+        assert_eq!(michigan.forecast.as_deref(), Some("55.7"));
+
+        let adp = events
+            .iter()
+            .find(|event| event.title == "ADP Employment Change Weekly")
+            .expect("ADP event");
+        assert_eq!(adp.previous.as_deref(), Some("1250"));
+        assert_eq!(adp.forecast, None);
+        assert!(events
+            .iter()
+            .all(|event| !event.title.to_lowercase().contains("auction")));
+    }
+
+    #[test]
+    fn test_calendar_cache_roundtrip_and_merge_actual() {
+        let path = std::env::temp_dir().join(format!(
+            "xauusd_calendar_cache_test_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let base = Utc
+            .with_ymd_and_hms(2026, 12, 23, 13, 30, 0)
+            .single()
+            .expect("valid");
+        let initial = vec![EconomicEvent {
+            id: "TV-1001653914807".to_string(),
+            title: "Core PCE Price Index MoM".to_string(),
+            currency: "USD".to_string(),
+            impact: ImpactLevel::High,
+            scheduled_time: base,
+            forecast: Some("0.2%".to_string()),
+            previous: Some("0.3%".to_string()),
+            actual: None,
+        }];
+        save_calendar_cache_to(&path, &initial).expect("save cache");
+        let loaded = load_calendar_cache_from(&path);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "TV-1001653914807");
+        assert_eq!(loaded[0].forecast.as_deref(), Some("0.2%"));
+
+        let mut fresh = initial.clone();
+        fresh[0].actual = Some("0.3%".to_string());
+        fresh.push(EconomicEvent {
+            id: "TV-200".to_string(),
+            title: "GDP Growth Rate QoQ Final".to_string(),
+            currency: "USD".to_string(),
+            impact: ImpactLevel::High,
+            scheduled_time: base + chrono::Duration::hours(1),
+            forecast: Some("4.3%".to_string()),
+            previous: Some("2.2%".to_string()),
+            actual: None,
+        });
+        let touched = update_calendar_cache_at(&path, &fresh).expect("merge cache");
+        assert!(touched >= 2);
+        let merged = load_calendar_cache_from(&path);
+        assert_eq!(merged.len(), 2);
+        let pce = merged
+            .iter()
+            .find(|event| event.id == "TV-1001653914807")
+            .expect("pce still cached");
+        assert_eq!(pce.actual.as_deref(), Some("0.3%"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

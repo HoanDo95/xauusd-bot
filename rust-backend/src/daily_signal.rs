@@ -351,6 +351,27 @@ fn build_signal(
         candle_timestamp: candle.timestamp,
         tp1_hit_candle_timestamp: None,
         is_simulated: false,
+        ledger_key: String::new(),
+        entry_reason: format!(
+            "{} {} ({}% confidence): M15 close {:.2} xác nhận trigger {} {:.2} tại {} — {}.",
+            scenario.role.trim().to_uppercase(),
+            scenario.id,
+            scenario.confidence,
+            candle.close,
+            scenario.trigger_direction,
+            scenario.trigger_price.unwrap_or(entry),
+            plan.session_label,
+            scenario.name
+        ),
+        sl_reason: format!(
+            "Zone SL 20 giá tại {:.2} = entry {:.2} {} 20 giá (invalidation {}); TP1 20 giá / TP2 40–50 giá.",
+            stop_loss,
+            entry,
+            if side == SignalType::Buy { "−" } else { "+" },
+            invalidation_price
+                .map(|price| format!("{price:.2}"))
+                .unwrap_or_else(|| "theo plan".to_string())
+        ),
         confluence_score: scenario.confidence,
         outcome_at: None,
         invalidation_price,
@@ -427,6 +448,7 @@ fn active_sides(signals: &[Signal], include_legacy: bool) -> Vec<SignalType> {
         .iter()
         .filter(|signal| {
             !signal.is_simulated
+                && signal.ledger() == crate::models::LEDGER_LEGACY
                 && matches!(
                     signal.status,
                     SignalStatus::Active | SignalStatus::Target1Hit
@@ -1259,6 +1281,11 @@ mod tests {
         assert!(signal.price_action_notes.contains("Daily View 14:00"));
         assert_eq!(signal.recommended_lot_size, 0.0);
         assert_eq!(signal.risk_amount_usd, 0.0);
+        assert_eq!(signal.ledger(), crate::models::LEDGER_LEGACY);
+        assert!(signal.entry_reason.contains("PRIMARY bearish_breakdown"));
+        assert!(signal.entry_reason.contains("M15 close"));
+        assert!(signal.sl_reason.contains("Zone SL 20"));
+        assert!(signal.sl_reason.contains("120.00"));
     }
 
     #[test]
@@ -1388,6 +1415,9 @@ mod tests {
             signal_type: SignalType::Sell,
             status: SignalStatus::Active,
             is_simulated: true,
+            ledger_key: String::new(),
+            entry_reason: String::new(),
+            sl_reason: String::new(),
             ..sample_signal_for_lock()
         };
         let signals = vec![daily, rsi50, simulated];
@@ -1426,6 +1456,9 @@ mod tests {
             candle_timestamp: 0,
             tp1_hit_candle_timestamp: None,
             is_simulated: false,
+            ledger_key: String::new(),
+            entry_reason: String::new(),
+            sl_reason: String::new(),
             confluence_score: 0,
             outcome_at: None,
             invalidation_price: None,
@@ -1461,7 +1494,8 @@ mod tests {
             (26, 22, 0, true, false),  // 05:00 VN
             (26, 22, 30, true, false), // 05:30 VN
             (26, 23, 59, true, false), // 06:59 VN
-            (27, 0, 0, true, true),    // 07:00 VN
+            (27, 0, 30, true, false),  // 07:30 VN
+            (27, 1, 0, true, true),    // 08:00 VN
             (26, 22, 30, false, true),
             (28, 0, 0, false, false), // Saturday even with filtering off
         ] {

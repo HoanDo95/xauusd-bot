@@ -195,6 +195,15 @@ pub fn signal_from_scenario(
         candle_timestamp: last_candle.timestamp,
         tp1_hit_candle_timestamp: None,
         is_simulated: false,
+        ledger_key: String::new(),
+        entry_reason: format!(
+            "Scenario {} {} ({}% confidence): entry tại trigger {} — {}.",
+            scenario.name, role, scenario.confidence, entry, scenario.trigger
+        ),
+        sl_reason: format!(
+            "SL cấu trúc {:.2} (risk {:.2} giá) theo scenario {}; TP1/TP2 phân tầng.",
+            stop_loss, risk_points, scenario.id
+        ),
         confluence_score: scenario.confidence,
         outcome_at: None,
         invalidation_price: None,

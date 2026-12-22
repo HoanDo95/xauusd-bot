@@ -19,6 +19,8 @@ import {
   ScenarioResponse,
   Signal,
   SupportResistanceZone,
+  SwingFtmoShadowResponse,
+  TopdownPaResponse,
   TrendBias,
   VolumeDeltaSnapshot,
 } from '../types';
@@ -34,7 +36,9 @@ import {
   fetchNewsCalendar,
   fetchNewsImpact,
   fetchRsi50Swing,
+  fetchSwingFtmoShadow,
   fetchSwingShadow,
+  fetchTopdownPa,
   fetchScenarios,
   fetchSignals,
   refreshMarketStrategist,
@@ -60,15 +64,14 @@ import { DivergenceAlertsCard } from '../components/DivergenceAlertsCard';
 import { HtfChartCard } from '../components/HtfChartCard';
 import { CandlestickChart } from '../components/CandlestickChart';
 import { SimulateToolbar } from '../components/SimulateToolbar';
-import { SignalCard } from '../components/SignalCard';
 import { SetupInboxPanel } from '../components/SetupInboxPanel';
 import { SignalModal } from '../components/SignalModal';
-import { WorkflowPanel } from '../components/WorkflowPanel';
 import { ConfigPanel } from '../components/ConfigPanel';
 import { NewsKillSwitchBanner } from '../components/NewsKillSwitchBanner';
 import { NewsImpactCard } from '../components/NewsImpactCard';
-import { Rsi50SwingCard } from '../components/Rsi50SwingCard';
-import { SwingShadowCard } from '../components/SwingShadowCard';
+import { NotificationChat } from '../components/NotificationChat';
+import { SignalAlertsTelegram } from '../components/SignalAlertsTelegram';
+import { SignalCard } from '../components/SignalCard';
 import { PositionSizeWidget } from '../components/PositionSizeWidget';
 import { WebhookAndMacroHub } from '../components/WebhookAndMacroHub';
 
@@ -172,6 +175,8 @@ const DEFAULT_CONFIG: BotConfig = {
   legacy_swing_shadow_deterministic: true,
   legacy_swing_shadow_rsi_regime_50: false,
   legacy_swing_live_enabled: false,
+  swing_ftmo_live_enabled: false,
+  topdown_pa_live_enabled: false,
   rsi50_shadow_enabled: true,
   rsi50_shadow_h4_only: true,
   rsi50_swing_enabled: true,
@@ -262,6 +267,8 @@ export default function DashboardPage() {
   const [marketView, setMarketView] = useState<MarketOutlook | null>(null);
   const [aiDecision, setAiDecision] = useState<AiDecision | null>(null);
   const [macroFlow, setMacroFlow] = useState<MacroFlowResponse | null>(null);
+  const [topdownPa, setTopdownPa] = useState<TopdownPaResponse | null>(null);
+  const [swingFtmoShadow, setSwingFtmoShadow] = useState<SwingFtmoShadowResponse | null>(null);
   const [scenarios, setScenarios] = useState<ScenarioResponse | null>(null);
 
   const [config, setConfig] = useState<BotConfig>(DEFAULT_CONFIG);
@@ -426,6 +433,26 @@ export default function DashboardPage() {
     }
   }, []);
 
+  // Fetch the read-only Top-Down PA + Momentum shadow snapshot (no quota impact).
+  const loadTopdownPa = useCallback(async () => {
+    try {
+      const data = await fetchTopdownPa(20);
+      setTopdownPa(data);
+    } catch (err) {
+      console.error('Lỗi tải Top-Down PA shadow:', err);
+    }
+  }, []);
+
+  // Fetch the read-only FTMO 0.05-lot shadow (two passing variants only; no quota impact).
+  const loadSwingFtmoShadow = useCallback(async () => {
+    try {
+      const data = await fetchSwingFtmoShadow(30);
+      setSwingFtmoShadow(data);
+    } catch (err) {
+      console.error('Lỗi tải Swing FTMO shadow:', err);
+    }
+  }, []);
+
   // Fetch the four read-only reference scenarios (never an entry confirmation).
   const loadScenarios = useCallback(async () => {
     try {
@@ -473,6 +500,8 @@ export default function DashboardPage() {
     void loadRsi50Swing();
     void loadSwingShadow();
     void loadMarketContext();
+    void loadTopdownPa();
+    void loadSwingFtmoShadow();
 
     // Keep the desk in sync with the 60-second backend scanner.
     const timer = setInterval(() => {
@@ -482,6 +511,8 @@ export default function DashboardPage() {
       void loadSwingShadow();
       void loadRsi50Swing();
       void loadMarketContext();
+      void loadTopdownPa();
+      void loadSwingFtmoShadow();
     }, 60_000);
 
     return () => clearInterval(timer);
@@ -494,6 +525,8 @@ export default function DashboardPage() {
     loadRsi50Swing,
     loadSwingShadow,
     loadMarketContext,
+    loadTopdownPa,
+    loadSwingFtmoShadow,
   ]);
 
   // Divergence alerts refresh every 30 seconds, independent of trade signals.
@@ -798,9 +831,6 @@ export default function DashboardPage() {
 
                 <NewsImpactCard data={newsImpact} />
 
-
-                <SwingShadowCard data={swingShadow} />
-
                 <SimulateToolbar
                   onSimulate={handleSimulate}
                   isLoading={isLoading}
@@ -925,165 +955,49 @@ export default function DashboardPage() {
           </div>
         )}
 
+        {/* Tab: Noti — Telegram-style chat ngay trong dashboard */}
+        {currentTab === 'noti' && (
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold uppercase tracking-wide text-white">Noti · Telegram-style Chat</h2>
+                <p className="text-[11px] font-mono text-neutral-500">
+                  Primary / Scalp · bubble chat · date divider · unread/read · SSE realtime · shadow FTMO nằm ở Scalp
+                </p>
+              </div>
+              <a
+                href="/notifications"
+                className="px-2.5 py-1.5 rounded-lg border border-neutral-700 bg-neutral-900 text-[11px] font-mono text-neutral-300 hover:text-white hover:border-neutral-600"
+              >
+                Mở trang riêng ↗
+              </a>
+            </div>
+            <NotificationChat className="lg:h-[calc(100vh-210px)] min-h-[620px]" />
+          </div>
+        )}
+
         {/* Tab 2: Full Signal Alerts Feed & Table */}
         {currentTab === 'inbox' && <SetupInboxPanel />}
 
         {currentTab === 'signals' && (
-          <div className="flex flex-col gap-5">
-            <WorkflowPanel
-              signals={signals}
-              liveConnected={sseConnected}
-              selectedSignalId={workflowSignalId}
-              onSelectSignal={setWorkflowSignalId}
-              onRefresh={() => {
-                void loadSignals();
-              }}
-            />
-            <Rsi50SwingCard data={rsi50Swing} />
-            <div className="bg-neutral-900 border border-neutral-800 rounded-xl p-5 flex flex-col gap-4">
-            <div className="flex flex-wrap items-center justify-between gap-4">
-              <div>
-                <h3 className="text-base font-bold text-white tracking-tight">
-                  Lịch sử Tín hiệu & Trạng thái Bắn Alert Telegram
-                </h3>
-                <p className="text-xs text-neutral-400 mt-0.5">
-                  Toàn bộ tín hiệu với Entry, Stop Loss 5–25$, Take Profit, R:R và cờ simulation (không tính lệnh thật).
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
-                <span className="px-2.5 py-1 rounded-md border bg-emerald-500/10 text-emerald-400 border-emerald-500/20">
-                  🎯 Lệnh thật hôm nay: {signalsToday} · view không tính
-                </span>
-                <span className="px-2.5 py-1 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 rounded-md">
-                  BUY: {signals.filter((s) => s.signal_type === 'BUY').length}
-                </span>
-                <span className="px-2.5 py-1 bg-rose-500/10 text-rose-400 border border-rose-500/20 rounded-md">
-                  SELL: {signals.filter((s) => s.signal_type === 'SELL').length}
-                </span>
-              </div>
-            </div>
-
-            {/* Table */}
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs font-mono border-collapse">
-                <thead>
-                  <tr className="border-b border-neutral-800 text-neutral-400 bg-neutral-950/40">
-                    <th className="py-3 px-3">Thời gian</th>
-                    <th className="py-3 px-3">Lệnh</th>
-                    <th className="py-3 px-3">Khung</th>
-                    <th className="py-3 px-3 text-right">Entry</th>
-                    <th className="py-3 px-3 text-right">Stop Loss</th>
-                    <th className="py-3 px-3 text-right">TP1 (1:2)</th>
-                    <th className="py-3 px-3 text-right">TP2 (1:3)</th>
-                    <th className="py-3 px-3 text-right">R:R</th>
-                    <th className="py-3 px-3 text-right">Volume</th>
-                    <th className="py-3 px-3 text-center">Trạng thái</th>
-                    <th className="py-3 px-3 text-right">Chi tiết</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-neutral-850">
-                  {signals.map((sig) => (
-                    <tr
-                      key={sig.id}
-                      className="hover:bg-neutral-850/50 transition-colors cursor-pointer"
-                      onClick={() => setInspectingSignal(sig)}
-                    >
-                      <td className="py-3 px-3 text-neutral-400">
-                        {new Date(sig.created_at).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                          second: '2-digit',
-                        })}
-                      </td>
-                      <td className="py-3 px-3">
-                        <span
-                          className={`px-2 py-0.5 rounded font-bold ${
-                            sig.signal_type === 'BUY'
-                              ? 'bg-emerald-500/20 text-emerald-400'
-                              : 'bg-rose-500/20 text-rose-400'
-                          }`}
-                        >
-                          {sig.signal_type}
-                        </span>
-                        {sig.is_simulated && (
-                          <span className="ml-1.5 px-1.5 py-0.5 rounded text-[9px] bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                            SIM
-                          </span>
-                        )}
-                        {sig.dedup_key?.startsWith('SWING_') && (
-                          <span className="ml-1.5 px-1.5 py-0.5 rounded text-[9px] bg-sky-500/20 text-sky-300 border border-sky-500/30">
-                            SWING
-                          </span>
-                        )}
-                        {sig.dedup_key?.startsWith('RSI50SWING_') && (
-                          <span className="ml-1.5 px-1.5 py-0.5 rounded text-[9px] bg-cyan-500/20 text-cyan-300 border border-cyan-500/30">
-                            RSI50-SWING
-                          </span>
-                        )}
-                        {sig.dedup_key?.startsWith('SWINGLIVE_') && (
-                          <span className="ml-1.5 px-1.5 py-0.5 rounded text-[9px] bg-rose-500/20 text-rose-300 border border-rose-500/30">
-                            SWING-LIVE
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-3 px-3 text-neutral-300">{sig.timeframe}</td>
-                      <td className="py-3 px-3 text-right text-white font-bold tabular-nums">
-                        ${sig.entry_price.toFixed(2)}
-                      </td>
-                      <td className="py-3 px-3 text-right text-rose-400 tabular-nums">
-                        ${sig.stop_loss.toFixed(2)}
-                      </td>
-                      <td className="py-3 px-3 text-right text-emerald-400 tabular-nums">
-                        ${sig.take_profit_1.toFixed(2)}
-                      </td>
-                      <td className="py-3 px-3 text-right text-emerald-300 tabular-nums">
-                        ${sig.take_profit_2.toFixed(2)}
-                      </td>
-                      <td className="py-3 px-3 text-right text-amber-400 font-bold tabular-nums">
-                        1:{sig.risk_reward_ratio.toFixed(2)}
-                      </td>
-                      <td className="py-3 px-3 text-right text-neutral-300 tabular-nums">
-                        {sig.volume_surge_ratio}x MA
-                      </td>
-                      <td className="py-3 px-3 text-center">
-                        <span className="px-2 py-0.5 rounded text-[11px] bg-neutral-800 text-neutral-300 border border-neutral-700">
-                          {sig.status}
-                        </span>
-                      </td>
-                      <td className="py-3 px-3 text-right">
-                        <div className="inline-flex items-center gap-2">
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setWorkflowSignalId(sig.id);
-                              document
-                                .getElementById('signal-workflow')
-                                ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                            }}
-                            className="text-cyan-400 hover:text-cyan-300 font-medium cursor-pointer"
-                          >
-                            Workflow
-                          </button>
-                          <span className="text-neutral-700">·</span>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setInspectingSignal(sig);
-                            }}
-                            className="text-amber-400 hover:text-amber-300 font-medium cursor-pointer"
-                          >
-                            Xem Alert
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            </div>
-          </div>
+          <SignalAlertsTelegram
+            signals={signals}
+            swingFtmoShadow={swingFtmoShadow}
+            swingShadow={swingShadow}
+            rsi50Swing={rsi50Swing}
+            topdownPa={topdownPa}
+            liveConnected={sseConnected}
+            selectedSignalId={workflowSignalId}
+            onSelectSignal={setWorkflowSignalId}
+            onRefresh={() => {
+              void loadSignals();
+              void loadSwingShadow();
+              void loadSwingFtmoShadow();
+              void loadRsi50Swing();
+              void loadTopdownPa();
+            }}
+            onInspectSignal={(sig) => setInspectingSignal(sig)}
+          />
         )}
 
         {/* Tab 3: ForexFactory News, EMA Macro & TradingView Webhook */}
