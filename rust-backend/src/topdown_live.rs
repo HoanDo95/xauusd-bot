@@ -15,6 +15,7 @@ use crate::models::{
     BotConfig, Candle, EntryType, Signal, SignalStatus, SignalType, Timeframe, LEDGER_TOPDOWN_V22,
 };
 use crate::risk_guardrails::{ftmo_ledger_block_reason, realized_r};
+use crate::storage::PersistentStore;
 use crate::topdown_pa::{
     evaluate_v2_bar_stateful, Side, TopDownConfig, TopDownGuardrailInput, VpInput, VpPlaybook,
     VpRecord, VpState, M15_MS,
@@ -142,6 +143,13 @@ fn prague_day_of_ms(ms: i64) -> Option<chrono::NaiveDate> {
         .map(|dt| dt.with_timezone(&Prague).date_naive())
 }
 
+/// Live market-session gate for Top-Down: weekday Exness session 08:00?05:00 VN
+/// (weekend always closed), using the confirmed bar close timestamp.
+pub fn topdown_session_allowed(at: DateTime<Utc>, session_filter_enabled: bool) -> bool {
+    !PersistentStore::is_market_closed_weekend(at)
+        && PersistentStore::is_within_split_session(at, session_filter_enabled)
+}
+
 /// Build the V2 guardrail input ONLY from live Signals in the TopDown ledger.
 /// Other ledgers (legacy, Swing FTMO) never consume TopDown quota/concurrency
 /// and TopDown never blocks them.
@@ -149,6 +157,8 @@ pub fn live_guardrails_from_signals(
     signals: &[Signal],
     ltf_bar_ts: i64,
     file: &ExnessFile,
+    session_allowed: bool,
+    news_kill_active: bool,
 ) -> TopDownGuardrailInput {
     let bar_close_ms = ltf_bar_ts + M15_MS;
     let today = prague_day_of_ms(bar_close_ms);
@@ -214,8 +224,8 @@ pub fn live_guardrails_from_signals(
         last_buy_signal_ts: last_buy,
         last_sell_signal_ts: last_sell,
         opposite_live_signal_exists: false,
-        news_kill_active: false,
-        session_allowed: true,
+        news_kill_active,
+        session_allowed,
         spread,
         spread_stale: !tick_fresh || spread.is_none(),
     }
@@ -418,6 +428,8 @@ pub fn plan_bar_signals(
     ltf_bar_ts: i64,
     created_at: DateTime<Utc>,
     data_source: &str,
+    session_allowed: bool,
+    news_kill_active: bool,
 ) -> Vec<Signal> {
     let close_ms = ltf_bar_ts + M15_MS;
     let m15_slice: Vec<Candle> = m15_history
@@ -430,7 +442,13 @@ pub fn plan_bar_signals(
     }
     let h1_closed = closed_prefix(h1, H1_MS, close_ms);
     let h4_closed = closed_prefix(h4, H4_MS, close_ms);
-    let guardrails = live_guardrails_from_signals(existing_signals, ltf_bar_ts, file);
+    let guardrails = live_guardrails_from_signals(
+        existing_signals,
+        ltf_bar_ts,
+        file,
+        session_allowed,
+        news_kill_active,
+    );
     let input = VpInput {
         h4: h4_closed,
         h1: h1_closed,
@@ -614,6 +632,13 @@ pub fn spawn_topdown_live_worker(state: AppState) {
                     let cfg = build_topdown_config(&bot);
                     let h1 = exness_candles(&file, "H1", Timeframe::H1, 500);
                     let h4 = exness_candles(&file, "H4", Timeframe::H4, 500);
+                    let session_allowed =
+                        topdown_session_allowed(created_at, bot.session_filter_enabled);
+                    let news_kill_active = !state
+                        .news_filter
+                        .read()
+                        .await
+                        .check_kill_switch(created_at, &bot);
                     let existing = state.signals.read().await.clone();
                     let planned = plan_bar_signals(
                         &mut live.vp_state,
@@ -626,6 +651,8 @@ pub fn spawn_topdown_live_worker(state: AppState) {
                         bar_ts,
                         created_at,
                         SOURCE_EXNESS,
+                        session_allowed,
+                        news_kill_active,
                     );
                     if !planned.is_empty() {
                         let inserted = insert_live_signals(&state, planned).await;
@@ -889,6 +916,8 @@ mod tests {
             &[top_buy.clone(), legacy_sell, swing_sell],
             bar_ts,
             &file,
+            true,
+            false,
         );
         assert_eq!(g.signals_today, 1);
         assert_eq!(g.live_open_signals, 1);
@@ -900,7 +929,7 @@ mod tests {
         let mut closed = top_buy.clone();
         closed.status = SignalStatus::Target2Hit;
         closed.outcome_at = Some(Utc.timestamp_millis_opt(bar_ts - 60_000).single().unwrap());
-        let g2 = live_guardrails_from_signals(&[closed], bar_ts, &file);
+        let g2 = live_guardrails_from_signals(&[closed], bar_ts, &file, true, false);
         assert_eq!(g2.live_open_signals, 0);
         assert!((g2.daily_realized_r - 2.0).abs() < 1e-9);
     }
@@ -924,7 +953,7 @@ mod tests {
             );
             filled.push(s);
         }
-        let g = live_guardrails_from_signals(&filled, bar_ts, &file);
+        let g = live_guardrails_from_signals(&filled, bar_ts, &file, true, false);
         assert_eq!(g.signals_today, 3);
         // 60m cooldown uses last same-side bar timestamp.
         assert_eq!(
@@ -947,7 +976,7 @@ mod tests {
         let mut loss2 = loss1.clone();
         loss2.id = "L2".to_string();
         loss2.outcome_at = Some(Utc.timestamp_millis_opt(bar_ts - 30_000).single().unwrap());
-        let g_loss = live_guardrails_from_signals(&[loss1, loss2], bar_ts, &file);
+        let g_loss = live_guardrails_from_signals(&[loss1, loss2], bar_ts, &file, true, false);
         assert!(g_loss.daily_realized_r <= -2.0 + 1e-9);
     }
 
@@ -981,6 +1010,8 @@ mod tests {
             bar_ts,
             created,
             SOURCE_EXNESS,
+            true,
+            false,
         );
         assert!(
             planned.is_empty(),
@@ -995,7 +1026,7 @@ mod tests {
             bar_ts - 2 * M15_MS,
         );
         existing.outcome_at = Some(Utc.timestamp_millis_opt(bar_ts - M15_MS).single().unwrap());
-        let g = live_guardrails_from_signals(&[existing], bar_ts, &file);
+        let g = live_guardrails_from_signals(&[existing], bar_ts, &file, true, false);
         assert!(!g.spread_stale);
         assert!(g.signals_today <= 1);
     }
@@ -1064,5 +1095,47 @@ mod tests {
         let risk = (signals[0].entry_price - signals[0].stop_loss).abs();
         let r = (signals[0].take_profit_1 - signals[0].entry_price).abs() / risk;
         assert!((r - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn session_gate_blocks_weekend_and_off_hours() {
+        let dt = |y, m, d, h, mi| Utc.with_ymd_and_hms(y, m, d, h, mi, 0).unwrap();
+        // Sunday UTC = weekend VN, always closed even when session filter disabled.
+        assert!(!topdown_session_allowed(dt(2026, 12, 20, 10, 0), true));
+        assert!(!topdown_session_allowed(dt(2026, 12, 20, 10, 0), false));
+        // Monday 23:00 UTC = Tuesday 06:00 VN -> outside 08:00-05:00 VN.
+        assert!(!topdown_session_allowed(dt(2026, 12, 21, 23, 0), true));
+        // Tuesday 03:00 UTC = 10:00 VN -> inside session.
+        assert!(topdown_session_allowed(dt(2026, 12, 22, 3, 0), true));
+        // Tuesday 21:30 UTC = Wednesday 04:30 VN -> inside session.
+        assert!(topdown_session_allowed(dt(2026, 12, 22, 21, 30), true));
+        // Tuesday 22:30 UTC = Wednesday 05:30 VN -> outside session.
+        assert!(!topdown_session_allowed(dt(2026, 12, 22, 22, 30), true));
+    }
+
+    #[test]
+    fn live_guardrails_apply_session_and_news_gates_to_engine() {
+        let bar_ts = ts(2026, 12, 22, 7, 0);
+        let file = feed_with_tick(bar_ts);
+        let blocked = live_guardrails_from_signals(&[], bar_ts, &file, false, true);
+        assert!(!blocked.session_allowed);
+        assert!(blocked.news_kill_active);
+        let evaluation =
+            crate::topdown_pa::evaluate_guardrails(&blocked, &TopDownConfig::default(), bar_ts);
+        assert!(evaluation
+            .failed
+            .iter()
+            .any(|gate| gate == "session_closed"));
+        assert!(evaluation.failed.iter().any(|gate| gate == "news_kill"));
+        assert!(!evaluation.all_ok);
+
+        let allowed = live_guardrails_from_signals(&[], bar_ts, &file, true, false);
+        let evaluation =
+            crate::topdown_pa::evaluate_guardrails(&allowed, &TopDownConfig::default(), bar_ts);
+        assert!(
+            evaluation.all_ok,
+            "unexpected gates: {:?}",
+            evaluation.failed
+        );
     }
 }

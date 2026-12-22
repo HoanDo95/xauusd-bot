@@ -4,7 +4,7 @@ use crate::macro_flow::{align_signal_with_macro_flow, MacroFlowSnapshot};
 use crate::market_context::{htf_allows_signal, MarketContext};
 use crate::market_feed::MarketDataFeed;
 use crate::market_strategist::StrategistView;
-use crate::models::{BotConfig, Candle, DailyMacroReport, Signal, SignalStatus};
+use crate::models::{BotConfig, Candle, DailyMacroReport, Signal, SignalStatus, Timeframe};
 use crate::news_filter::NewsFilterService;
 use crate::news_impact::{NewsImpactRecord, NewsImpactStore};
 use crate::rsi::{divergence_label, rsi_allows_signal, rsi_snapshot, RsiSnapshot};
@@ -12,7 +12,7 @@ use crate::scenarios::WatchedSetup;
 use crate::signal_review::{review_blocks_signal, review_signal};
 use crate::storage::{PersistentState, PersistentStore};
 use crate::telegram::TelegramNotifier;
-use crate::tracker::{evaluate_active_signals_with_recovery, PendingConfirmation};
+use crate::tracker::{evaluate_active_signals_with_sources, PendingConfirmation};
 use crate::trigger_journal::TriggerJournal;
 use crate::volume_delta::delta_allows_signal;
 use axum::{
@@ -321,11 +321,17 @@ pub fn create_router(state: AppState) -> Router {
 pub(crate) async fn evaluate_outcomes(state: &AppState) -> usize {
     let config = state.config.read().await.clone();
     let candles = state.candles.read().await.clone();
+    let primary_source = state.active_data_source.read().await.clone();
+    let exness_candles = state
+        .market_feed
+        .fresh_exness_candles("M15", Timeframe::M15, 300);
     let (updates, recovered_tp1) = {
         let mut signals = state.signals.write().await;
-        evaluate_active_signals_with_recovery(
+        evaluate_active_signals_with_sources(
             &mut signals,
             &candles,
+            &primary_source,
+            exness_candles.as_deref(),
             PendingConfirmation {
                 enabled: config.trigger_confirmation_enabled,
                 volume_ratio: config.quantum_volume_confirm_ratio,

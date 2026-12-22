@@ -336,6 +336,7 @@ fn create_candidates_for_analyzer(
     live_state: &mut SwingFtmoLiveState,
     existing_signals: &[Signal],
     config: &BotConfig,
+    news_allows: bool,
     analyzer_signal: Option<Signal>,
     context: &MarketContext,
     bar: &Candle,
@@ -343,6 +344,10 @@ fn create_candidates_for_analyzer(
     created_at: DateTime<Utc>,
     data_source: &str,
 ) -> Vec<Signal> {
+    if !news_allows {
+        debug!("[SwingFTMO-Live] tin đỏ High-Impact USD đang trong cửa sổ chặn — bỏ qua bar, không tiêu ngày.");
+        return Vec::new();
+    }
     let session_ok = Utc
         .timestamp_millis_opt(bar_ts)
         .single()
@@ -420,7 +425,12 @@ fn plan_bar_signals(
     bar_ts: i64,
     created_at: DateTime<Utc>,
     data_source: &str,
+    news_allows: bool,
 ) -> Vec<Signal> {
+    if !news_allows {
+        debug!("[SwingFTMO-Live] tin đỏ High-Impact USD đang trong cửa sổ chặn — bỏ qua bar, không tiêu ngày.");
+        return Vec::new();
+    }
     let Some(bar) = m15_window.last() else {
         return Vec::new();
     };
@@ -447,6 +457,7 @@ fn plan_bar_signals(
         live_state,
         existing_signals,
         config,
+        news_allows,
         analyzer_signal,
         &context,
         bar,
@@ -581,6 +592,11 @@ pub fn spawn_swing_ftmo_live_worker(state: AppState) {
                 let h1_closed = filter_closed(&h1, H1_MS, bar_close_ms);
                 let h4_closed = filter_closed(&h4, H4_MS, bar_close_ms);
                 let d1_closed = filter_closed(&d1, D1_MS, bar_close_ms);
+                let news_allows = state
+                    .news_filter
+                    .read()
+                    .await
+                    .check_kill_switch(created_at, &config);
                 let existing = state.signals.read().await.clone();
                 let planned = plan_bar_signals(
                     &mut live_state,
@@ -593,6 +609,7 @@ pub fn spawn_swing_ftmo_live_worker(state: AppState) {
                     bar_ts,
                     created_at,
                     &crate::exness_feed::SOURCE_EXNESS,
+                    news_allows,
                 );
                 if !planned.is_empty() {
                     let inserted = insert_live_signals(&state, planned).await;
@@ -771,6 +788,7 @@ mod tests {
             &mut live_state,
             &[],
             &config,
+            true,
             Some(analyzer.clone()),
             &ctx,
             &bar,
@@ -789,6 +807,7 @@ mod tests {
             &mut live_state,
             &signals,
             &config,
+            true,
             Some(analyzer.clone()),
             &ctx,
             &bar,
@@ -819,6 +838,7 @@ mod tests {
             &mut state_bear,
             &[],
             &config,
+            true,
             Some(sell),
             &context_with_trend("BULLISH", "BULLISH"),
             &bar,
@@ -836,6 +856,7 @@ mod tests {
             &mut existing_state,
             &[],
             &config,
+            true,
             Some(analyzer.clone()),
             &ctx,
             &bar,
@@ -853,6 +874,7 @@ mod tests {
             &mut next_state,
             std::slice::from_ref(&fixed_signal),
             &config,
+            true,
             Some(analyzer),
             &ctx,
             &bar,
@@ -919,6 +941,57 @@ mod tests {
             select_fresh_eval_bar(&[old], now_ms),
             None,
             "missed older bar is never evaluated retroactively"
+        );
+    }
+
+    #[test]
+    fn news_kill_blocks_candidates_without_consuming_day() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 22, 7, 15, 0).unwrap();
+        let bar_ts = now.timestamp_millis() - M15_MS;
+        let bar = base_bar(bar_ts, 4000.0);
+        let analyzer = sample_analyzer_signal();
+        let ctx = context_with_trend("BULLISH", "BULLISH");
+        let config = BotConfig {
+            account_balance: 10_000.0,
+            risk_percentage: 0.8,
+            ..BotConfig::default()
+        };
+        let mut live_state = SwingFtmoLiveState::default();
+
+        let blocked = create_candidates_for_analyzer(
+            &mut live_state,
+            &[],
+            &config,
+            false,
+            Some(analyzer.clone()),
+            &ctx,
+            &bar,
+            bar_ts,
+            now,
+            SOURCE_EXNESS,
+        );
+        assert!(blocked.is_empty(), "news kill window must block live entry");
+        assert!(
+            live_state.last_signal_day.is_none(),
+            "news-blocked bar must not consume the one-signal-per-day slot"
+        );
+
+        let allowed = create_candidates_for_analyzer(
+            &mut live_state,
+            &[],
+            &config,
+            true,
+            Some(analyzer),
+            &ctx,
+            &bar,
+            bar_ts,
+            now,
+            SOURCE_EXNESS,
+        );
+        assert_eq!(
+            allowed.len(),
+            2,
+            "same day can still trigger after news window"
         );
     }
 }
