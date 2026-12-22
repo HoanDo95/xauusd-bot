@@ -1,0 +1,630 @@
+//! Persistent dashboard notification center (replaces Telegram delivery).
+//!
+//! Two logical channels mirror the old Telegram routing:
+//! - `primary`: main channel (daily plan/view, briefs, legacy signals, divergence, ...)
+//! - `scalp`: actionable scalp mirror (Daily signals + outcomes, RSI50/Swing signals,
+//!   news impact alerts, mirrored actionable views)
+//!
+//! Storage is append-only JSONL at `data/notifications.jsonl` (bounded to the
+//! latest 5000 records; compacted atomically above 4 MiB). Read state is stored
+//! in the same records and rewritten atomically when marked read.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::{broadcast, RwLock};
+use tracing::warn;
+
+pub const MAX_NOTIFICATIONS: usize = 5000;
+const COMPACT_BYTES: u64 = 4 * 1024 * 1024;
+
+static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NotificationRecord {
+    pub id: String,
+    pub created_at: DateTime<Utc>,
+    pub channel: String,
+    pub category: String,
+    pub severity: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub signal_id: Option<String>,
+    #[serde(default)]
+    pub read: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UnreadCounts {
+    pub primary: usize,
+    pub scalp: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NotificationList {
+    pub items: Vec<NotificationRecord>,
+    pub total: usize,
+    pub unread: UnreadCounts,
+}
+
+struct Inner {
+    records: Vec<NotificationRecord>,
+}
+
+pub struct NotificationStore {
+    path: PathBuf,
+    inner: RwLock<Inner>,
+    tx: broadcast::Sender<NotificationRecord>,
+}
+
+impl NotificationStore {
+    pub fn from_env() -> Self {
+        let path = std::env::var("NOTIFICATIONS_PATH")
+            .unwrap_or_else(|_| "data/notifications.jsonl".to_string());
+        Self::new(path)
+    }
+
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let mut records = load_records(&path);
+        if records.len() > MAX_NOTIFICATIONS {
+            let start = records.len() - MAX_NOTIFICATIONS;
+            records.drain(0..start);
+        }
+        let (tx, _) = broadcast::channel(256);
+        Self {
+            path,
+            inner: RwLock::new(Inner { records }),
+            tx,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<NotificationRecord> {
+        self.tx.subscribe()
+    }
+
+    /// Record one HTML/text alert on a channel. `channel` is normalized to
+    /// `primary` or `scalp`; `category_hint` overrides keyword inference.
+    pub async fn push(
+        &self,
+        channel: &str,
+        category_hint: Option<&str>,
+        html: &str,
+        signal_id: Option<&str>,
+    ) -> NotificationRecord {
+        let channel = normalize_channel(channel);
+        let (body, first_line) = html_to_plain(html);
+        let category = category_hint
+            .map(str::to_string)
+            .unwrap_or_else(|| infer_category(&body));
+        let severity = infer_severity(&category, &body);
+        let title = if first_line.is_empty() {
+            category_title(&category).to_string()
+        } else {
+            truncate_chars(&first_line, 120)
+        };
+        let now = Utc::now();
+        let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let record = NotificationRecord {
+            id: format!("NOTIF-{}-{}", now.timestamp_millis(), seq),
+            created_at: now,
+            channel,
+            category,
+            severity,
+            title,
+            body,
+            signal_id: signal_id.map(str::to_string),
+            read: false,
+        };
+
+        {
+            let mut inner = self.inner.write().await;
+            inner.records.push(record.clone());
+            if inner.records.len() > MAX_NOTIFICATIONS + 200 {
+                let start = inner.records.len() - MAX_NOTIFICATIONS;
+                inner.records.drain(0..start);
+                let snapshot = inner.records.clone();
+                let path = self.path.clone();
+                let _ = tokio::task::spawn_blocking(move || rewrite_atomic(&path, &snapshot)).await;
+            } else {
+                let line = serde_json::to_string(&record).unwrap_or_default();
+                let path = self.path.clone();
+                let needs_compact = append_line(&path, &line);
+                if needs_compact {
+                    let snapshot = inner.records.clone();
+                    let path2 = self.path.clone();
+                    let _ = tokio::task::spawn_blocking(move || rewrite_atomic(&path2, &snapshot))
+                        .await;
+                }
+            }
+        }
+        let _ = self.tx.send(record.clone());
+        record
+    }
+
+    pub async fn list(
+        &self,
+        channel: Option<&str>,
+        category: Option<&str>,
+        unread_only: bool,
+        query: Option<&str>,
+        limit: usize,
+    ) -> NotificationList {
+        let inner = self.inner.read().await;
+        let channel_filter = channel
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("all"))
+            .map(normalize_channel);
+        let category_filter = category
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("all"));
+        let q = query
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| v.to_lowercase());
+
+        let mut unread = UnreadCounts {
+            primary: 0,
+            scalp: 0,
+            total: 0,
+        };
+        for record in &inner.records {
+            if !record.read {
+                if record.channel == "scalp" {
+                    unread.scalp += 1;
+                } else {
+                    unread.primary += 1;
+                }
+                unread.total += 1;
+            }
+        }
+
+        let mut items: Vec<NotificationRecord> = inner
+            .records
+            .iter()
+            .rev()
+            .filter(|record| {
+                channel_filter
+                    .as_ref()
+                    .map(|ch| &record.channel == ch)
+                    .unwrap_or(true)
+                    && category_filter
+                        .map(|cat| record.category == *cat)
+                        .unwrap_or(true)
+                    && (!unread_only || !record.read)
+                    && q.as_ref()
+                        .map(|needle| {
+                            record.title.to_lowercase().contains(needle)
+                                || record.body.to_lowercase().contains(needle)
+                                || record.category.to_lowercase().contains(needle)
+                        })
+                        .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        let total = items.len();
+        let limit = limit.clamp(1, 500);
+        items.truncate(limit);
+        NotificationList {
+            items,
+            total,
+            unread,
+        }
+    }
+
+    /// Mark notifications read by explicit ids and/or by channel/all.
+    pub async fn mark_read(
+        &self,
+        ids: Option<&[String]>,
+        channel: Option<&str>,
+        all: bool,
+    ) -> usize {
+        let channel_filter = channel
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("all"))
+            .map(normalize_channel);
+        let mut inner = self.inner.write().await;
+        let mut updated = 0usize;
+        for record in inner.records.iter_mut() {
+            if record.read {
+                continue;
+            }
+            let by_id = ids
+                .map(|list| list.iter().any(|id| id == &record.id))
+                .unwrap_or(false);
+            let by_scope = all
+                && channel_filter
+                    .as_ref()
+                    .map(|ch| &record.channel == ch)
+                    .unwrap_or(true);
+            if by_id || by_scope {
+                record.read = true;
+                updated += 1;
+            }
+        }
+        if updated > 0 {
+            let snapshot = inner.records.clone();
+            let path = self.path.clone();
+            drop(inner);
+            let _ = tokio::task::spawn_blocking(move || rewrite_atomic(&path, &snapshot)).await;
+        }
+        updated
+    }
+
+    pub async fn push_plain(
+        &self,
+        channel: &str,
+        category: &str,
+        title: &str,
+        body: &str,
+        signal_id: Option<&str>,
+    ) -> NotificationRecord {
+        let html = format!("<b>{}</b>\n{}", escape_plain(title), body);
+        let mut record = self.push(channel, Some(category), &html, signal_id).await;
+        if !title.trim().is_empty() {
+            record.title = truncate_chars(title.trim(), 120);
+        }
+        // Persist the explicit title by rewriting the last line is overkill; the
+        // explicit title only matters for callers that pass a structured title,
+        // so update in memory + rewrite atomically.
+        {
+            let mut inner = self.inner.write().await;
+            if let Some(last) = inner.records.last_mut() {
+                if last.id == record.id {
+                    last.title = record.title.clone();
+                }
+            }
+            let snapshot = inner.records.clone();
+            let path = self.path.clone();
+            drop(inner);
+            let _ = tokio::task::spawn_blocking(move || rewrite_atomic(&path, &snapshot)).await;
+        }
+        // Broadcast the corrected record.
+        let _ = self.tx.send(record.clone());
+        record
+    }
+}
+
+pub fn normalize_channel(channel: &str) -> String {
+    if channel.trim().eq_ignore_ascii_case("scalp") {
+        "scalp".to_string()
+    } else {
+        "primary".to_string()
+    }
+}
+
+fn load_records(path: &Path) -> Vec<NotificationRecord> {
+    let Ok(content) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(
+            |line| match serde_json::from_str::<NotificationRecord>(line) {
+                Ok(record) => Some(record),
+                Err(err) => {
+                    warn!(
+                        "⚠️ [Notifications] Bỏ qua dòng lỗi trong {}: {}",
+                        path.display(),
+                        err
+                    );
+                    None
+                }
+            },
+        )
+        .collect()
+}
+
+fn append_line(path: &Path, line: &str) -> bool {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let write_result = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| {
+            file.write_all(line.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.flush()
+        });
+    if let Err(err) = write_result {
+        warn!(
+            "⚠️ [Notifications] Không ghi được {}: {}",
+            path.display(),
+            err
+        );
+        return false;
+    }
+    fs::metadata(path)
+        .map(|meta| meta.len() > COMPACT_BYTES)
+        .unwrap_or(false)
+}
+
+fn rewrite_atomic(path: &Path, records: &[NotificationRecord]) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut payload = String::new();
+    for record in records {
+        if let Ok(line) = serde_json::to_string(record) {
+            payload.push_str(&line);
+            payload.push('\n');
+        }
+    }
+    let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("jsonl.tmp.{}.{}", std::process::id(), seq));
+    if fs::write(&tmp, payload.as_bytes()).is_ok() {
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// Convert Telegram-flavoured HTML into readable plain text; returns
+/// `(body, first_non_empty_line)`.
+pub fn html_to_plain(input: &str) -> (String, String) {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    let decoded = out
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    let body = decoded.trim().to_string();
+    let first_line = body
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("")
+        .to_string();
+    (body, first_line)
+}
+
+fn escape_plain(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+pub fn infer_category(body: &str) -> String {
+    let upper = body.to_uppercase();
+    let has = |needle: &str| upper.contains(needle);
+    if has("DAILY VIEW SIGNAL")
+        || has("RSI50 SWING SIGNAL")
+        || has("SWING VIEW")
+        || has("GOLD SIGNAL")
+        || has("ZONE ALERT")
+    {
+        return "signal".to_string();
+    }
+    if has("TP1") && (has("HIT") || has("CHẠM") || has("CHAM"))
+        || has("TP2") && (has("HIT") || has("CHẠM") || has("CHAM"))
+        || has("STOP LOSS")
+        || has("CANCELLED")
+        || has("ĐÃ HỦY")
+    {
+        return "outcome".to_string();
+    }
+    if has("DAILY VIEW") {
+        return "daily_view".to_string();
+    }
+    if has("KẾ HOẠCH NGÀY") || has("KE HOACH NGAY") || has("DAILY PLAN") {
+        return "daily_plan".to_string();
+    }
+    if has("WEEKEND BRIEF") {
+        return "weekend_brief".to_string();
+    }
+    if has("NEWS IMPACT") {
+        return "news_impact".to_string();
+    }
+    if has("PHÂN KỲ") || has("PHAN KY") || has("DIVERGENCE") {
+        return "divergence".to_string();
+    }
+    if has("MORNING BRIEFING")
+        || has("PRE-SESSION")
+        || has("TRƯỚC NYSE")
+        || has("TRƯỚC PHIÊN")
+        || has("TRUOC PHIEN")
+        || has("SESSION")
+    {
+        return "session".to_string();
+    }
+    if has("PRE_ALERT") || has("TRIGGERED") || has("INVALIDATED") || has("SETUP") {
+        return "setup".to_string();
+    }
+    if has("KỊCH BẢN") || has("SCENARIO") {
+        return "scenario".to_string();
+    }
+    if has("ENTRY CHECK") || has("START-ENTRY") || has("START ENTRY") {
+        return "entry_check".to_string();
+    }
+    if has("AI BRIEF") || has("AI MARKET BRIEF") {
+        return "ai_brief".to_string();
+    }
+    "message".to_string()
+}
+
+pub fn infer_severity(category: &str, body: &str) -> String {
+    let upper = body.to_uppercase();
+    let has = |needle: &str| upper.contains(needle);
+    if category == "outcome" {
+        if has("TP1") || has("TP2") {
+            return "success".to_string();
+        }
+        if has("SL") || has("STOP LOSS") || has("CANCELLED") {
+            return "danger".to_string();
+        }
+    }
+    if category == "shadow_outcome" {
+        let first_line = body.lines().next().unwrap_or("").to_uppercase();
+        if first_line.contains("· TP1") || first_line.contains("· TP2") {
+            return "success".to_string();
+        }
+        if first_line.contains("· SL") {
+            return "danger".to_string();
+        }
+        return "info".to_string();
+    }
+    if category == "shadow" {
+        let first_line = body.lines().next().unwrap_or("").to_uppercase();
+        if first_line.contains("BLOCKED") {
+            return "warning".to_string();
+        }
+        return "info".to_string();
+    }
+    match category {
+        "signal" | "daily_plan" => "info".to_string(),
+        "divergence" | "setup" | "news_impact" => "warning".to_string(),
+        "entry_check" => "info".to_string(),
+        _ => "info".to_string(),
+    }
+}
+
+pub fn category_title(category: &str) -> &'static str {
+    match category {
+        "signal" => "Tín hiệu",
+        "outcome" => "Kết quả lệnh",
+        "daily_view" => "Daily View",
+        "daily_plan" => "Kế hoạch ngày",
+        "weekend_brief" => "Weekend Brief",
+        "session" => "Session Brief",
+        "news_impact" => "News Impact",
+        "divergence" => "Phân kỳ RSI",
+        "setup" => "Setup",
+        "scenario" => "Kịch bản",
+        "entry_check" => "Start Entry",
+        "ai_brief" => "AI Brief",
+        "shadow" => "Shadow",
+        "shadow_outcome" => "Shadow outcome",
+        _ => "Thông báo",
+    }
+}
+
+fn truncate_chars(input: &str, max: usize) -> String {
+    if input.chars().count() <= max {
+        return input.to_string();
+    }
+    let mut out: String = input.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xauusd-notifications-{label}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir.join("notifications.jsonl")
+    }
+
+    #[test]
+    fn html_to_plain_strips_tags_and_escapes() {
+        let (body, first) =
+            html_to_plain("<b>DAILY VIEW SIGNAL — XAU/USD BUY</b>\nEntry &lt; 3670 &amp; SL 3650");
+        assert_eq!(first, "DAILY VIEW SIGNAL — XAU/USD BUY");
+        assert!(body.contains("Entry < 3670 & SL 3650"));
+        assert!(!body.contains("<b>"));
+    }
+
+    #[test]
+    fn infers_categories_from_titles() {
+        assert_eq!(
+            infer_category("DAILY VIEW SIGNAL — XAU/USD BUY\nEntry 1"),
+            "signal"
+        );
+        assert_eq!(infer_category("📊 DAILY VIEW — 08:15 VN"), "daily_view");
+        assert_eq!(infer_category("📅 KẾ HOẠCH NGÀY 08:00"), "daily_plan");
+        assert_eq!(infer_category("⚠️ PHÂN KỲ BEARISH — H4"), "divergence");
+        assert_eq!(infer_category("TP1 HIT — XAU/USD"), "outcome");
+    }
+
+    #[tokio::test]
+    async fn push_persists_and_filters_by_channel() {
+        let path = temp_path("push");
+        let store = NotificationStore::new(&path);
+        let a = store
+            .push(
+                "primary",
+                Some("daily_view"),
+                "<b>DAILY VIEW — 08:15 VN</b>\nBody",
+                None,
+            )
+            .await;
+        let b = store
+            .push(
+                "scalp",
+                Some("signal"),
+                "<b>DAILY VIEW SIGNAL — XAU/USD SELL</b>\nEntry 3670",
+                Some("SIG-1"),
+            )
+            .await;
+        assert_eq!(a.channel, "primary");
+        assert_eq!(b.channel, "scalp");
+        assert_eq!(b.signal_id.as_deref(), Some("SIG-1"));
+        assert_eq!(b.title, "DAILY VIEW SIGNAL — XAU/USD SELL");
+
+        let reloaded = NotificationStore::new(&path);
+        let primary = reloaded.list(Some("primary"), None, false, None, 50).await;
+        assert_eq!(primary.items.len(), 1);
+        assert_eq!(primary.items[0].id, a.id);
+        assert_eq!(primary.unread.primary, 1);
+        assert_eq!(primary.unread.scalp, 1);
+        assert_eq!(primary.unread.total, 2);
+
+        let all = reloaded.list(None, None, true, Some("xau"), 50).await;
+        assert_eq!(all.total, 1);
+        assert_eq!(all.items[0].id, b.id);
+    }
+
+    #[tokio::test]
+    async fn mark_read_updates_counts_and_persists() {
+        let path = temp_path("read");
+        let store = NotificationStore::new(&path);
+        let a = store
+            .push("primary", Some("signal"), "<b>Signal A</b>\nBody", None)
+            .await;
+        let b = store
+            .push("scalp", Some("signal"), "<b>Signal B</b>\nBody", None)
+            .await;
+        assert_eq!(store.mark_read(Some(&[a.id.clone()]), None, false).await, 1);
+        let list = store.list(None, None, false, None, 50).await;
+        assert_eq!(list.unread.primary, 0);
+        assert_eq!(list.unread.scalp, 1);
+        assert_eq!(store.mark_read(None, Some("scalp"), true).await, 1);
+        let list = store.list(None, None, false, None, 50).await;
+        assert_eq!(list.unread.total, 0);
+        assert!(list.items.iter().all(|record| record.read));
+        let reloaded = NotificationStore::new(&path);
+        let list = reloaded.list(None, None, false, None, 50).await;
+        assert_eq!(list.unread.total, 0);
+        assert_eq!(list.items.len(), 2);
+        assert_ne!(a.id, b.id);
+    }
+}

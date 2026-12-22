@@ -23,6 +23,7 @@ use crate::models::{BotConfig, Candle, Signal, Timeframe};
 use crate::news_filter::EconomicEvent;
 use crate::risk_guardrails::{
     buy_rsi_h1_block_reason, counter_macro_block_reason, evaluate_risk_guardrails,
+    opposite_live_signal_exists,
 };
 use crate::rsi::{divergence_label, rsi_allows_signal, rsi_series, rsi_snapshot};
 use crate::scenario_signal::best_confirmed_scenario;
@@ -936,10 +937,11 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
 
             // 6.3 Daily quota là tùy chọn. Mặc định TẮT: phát mọi setup đủ điều kiện.
             if config.daily_quota_enabled
-                && PersistentStore::has_reached_daily_quota(
+                && PersistentStore::has_reached_daily_quota_in_ledger(
                     &signals_snapshot,
                     config.max_signals_per_day,
                     now,
+                    crate::models::LEDGER_LEGACY,
                 )
             {
                 record_scanner_gate(
@@ -954,7 +956,7 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                 continue;
             }
 
-            // 6.4 Chỉ quét trong split session 07:00–05:00 VN (off 05:00–07:00).
+            // 6.4 Chỉ quét trong split session 08:00-05:00 VN (off 05:00-08:00).
             if !PersistentStore::is_within_split_session(now, config.session_filter_enabled) {
                 record_scanner_gate(
                     &state,
@@ -1385,10 +1387,11 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                     continue;
                 }
                 if config.daily_quota_enabled
-                    && PersistentStore::has_reached_daily_quota(
+                    && PersistentStore::has_reached_daily_quota_in_ledger(
                         &signals_now,
                         config.max_signals_per_day,
                         Utc::now(),
+                        crate::models::LEDGER_LEGACY,
                     )
                 {
                     warn!(
@@ -1447,21 +1450,10 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                 );
 
                 if swing_live {
-                    // Shared direction lock with the other live streams.
+                    // Shared direction lock with every other live stream.
                     let opposite_live = {
                         let signals = state.signals.read().await;
-                        signals.iter().any(|existing| {
-                            !existing.is_simulated
-                                && matches!(
-                                    existing.status,
-                                    crate::models::SignalStatus::Active
-                                        | crate::models::SignalStatus::Target1Hit
-                                )
-                                && existing.signal_type != signal.signal_type
-                                && (existing.dedup_key.starts_with("DAILY_")
-                                    || existing.dedup_key.starts_with("RSI50SWING_")
-                                    || existing.dedup_key.starts_with("SWINGLIVE_"))
-                        })
+                        opposite_live_signal_exists(&signals, signal.signal_type)
                     };
                     if opposite_live {
                         warn!(
@@ -1613,12 +1605,12 @@ pub fn spawn_htf_context(state: AppState) {
     });
 }
 
-/// Daily Cron 07:00 AM — đồng bộ ForexFactory + báo cáo EMA.
+/// Daily Cron 08:00 AM — đồng bộ ForexFactory + báo cáo EMA.
 pub fn spawn_daily_scheduler(state: AppState, scheduler: DailyScheduler) {
     tokio::spawn(async move {
-        info!("⏰ [Daily Scheduler] Khởi động Cron Job 07:00 AM mỗi ngày...");
+        info!("⏰ [Daily Scheduler] Khởi động Cron Job 08:00 AM mỗi ngày...");
         loop {
-            let sleep_seconds = DailyScheduler::seconds_until_next_seven_am();
+            let sleep_seconds = DailyScheduler::seconds_until_next_eight_am();
             info!(
                 "⏳ [Daily Scheduler] Lần chạy tiếp theo sau {} giây.",
                 sleep_seconds
@@ -1674,7 +1666,7 @@ pub fn spawn_daily_scheduler(state: AppState, scheduler: DailyScheduler) {
                 warn!("⚠️ Không lưu được Daily Macro report: {}", err);
             }
 
-            // 07:00: weekday = daily plan; weekend = news + weekly assessment.
+            // 08:00: weekday = daily plan; weekend = news + weekly assessment.
             // Both are read-only/advisory, no quota, no signal insertion.
             let config = state.config.read().await.clone();
             let live_view = crate::api::current_live_view(&state).await;
@@ -1687,13 +1679,13 @@ pub fn spawn_daily_scheduler(state: AppState, scheduler: DailyScheduler) {
                         .await
                     {
                         Ok(message_id) => info!(
-                            "🌙 [Weekend Brief 07:00] Đã gửi tin tức + đánh giá tuần tới (message_id={}).",
+                            "🌙 [Weekend Brief 08:00] Đã gửi tin tức + đánh giá tuần tới (message_id={}).",
                             message_id
                         ),
                         Err(err) => warn!("⚠️ Không gửi được weekend brief: {}", err),
                     }
                 } else {
-                    info!("🌙 [Weekend Brief 07:00] Weekend brief đang tắt.");
+                    info!("🌙 [Weekend Brief 08:00] Weekend brief đang tắt.");
                 }
             } else if config.daily_plan_enabled {
                 match telegram
@@ -1701,15 +1693,15 @@ pub fn spawn_daily_scheduler(state: AppState, scheduler: DailyScheduler) {
                     .await
                 {
                     Ok(message_id) => info!(
-                        "📅 [Daily Scheduler 07:00 AM] Đã gửi kế hoạch ngày tới Telegram (message_id={}).",
+                        "📅 [Daily Scheduler 08:00 AM] Đã gửi kế hoạch ngày tới Telegram (message_id={}).",
                         message_id
                     ),
                     Err(err) => warn!("⚠️ Không gửi được daily plan Telegram: {}", err),
                 }
             } else {
-                info!("📅 [Daily Scheduler 07:00 AM] Daily plan Telegram đang tắt.");
+                info!("📅 [Daily Scheduler 08:00 AM] Daily plan Telegram đang tắt.");
             }
-            info!("✅ [Daily Scheduler 07:00 AM] Đã cập nhật lịch tin & xu hướng EMA.");
+            info!("✅ [Daily Scheduler 08:00 AM] Đã cập nhật lịch tin & xu hướng EMA.");
         }
     });
 }

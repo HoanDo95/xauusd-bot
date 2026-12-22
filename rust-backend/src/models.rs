@@ -158,6 +158,11 @@ pub enum ZoneType {
     Resistance,
 }
 
+pub const LEDGER_LEGACY: &str = "LEGACY";
+pub const LEDGER_SWING_FTMO_FILTER: &str = "SWING_FTMO_FILTER_STRUCT_15_20";
+pub const LEDGER_SWING_FTMO_FIXED: &str = "SWING_FTMO_FIXED_SL_15";
+pub const LEDGER_TOPDOWN_V22: &str = "TOPDOWN_V22_BREAKOUT_VA";
+
 /// Thực thể Tín hiệu hoàn chỉnh sinh ra từ thuật toán
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Signal {
@@ -272,6 +277,27 @@ pub struct Signal {
     /// Gợi ý quản lý lệnh sau TP1 (break-even, partial, trailing).
     #[serde(default)]
     pub management_note: Option<String>,
+    /// Khóa sổ độc lập; rỗng = sổ LEGACY dùng chung cho Daily/RSI50/legacy.
+    #[serde(default)]
+    pub ledger_key: String,
+    /// Tóm tắt định lượng vì sao vào lệnh tại mức giá này.
+    #[serde(default)]
+    pub entry_reason: String,
+    /// Tóm tắt định lượng vì sao đặt Stop Loss tại mức này.
+    #[serde(default)]
+    pub sl_reason: String,
+}
+
+impl Signal {
+    /// Ledger hiệu lực: signal cũ (rỗng) thuộc sổ LEGACY.
+    pub fn ledger(&self) -> &str {
+        let key = self.ledger_key.trim();
+        if key.is_empty() {
+            LEDGER_LEGACY
+        } else {
+            key
+        }
+    }
 }
 
 fn default_entry_filled() -> bool {
@@ -393,7 +419,7 @@ pub struct BotConfig {
     /// Volume ratio cho trigger confirmation. Mặc định 1.2.
     #[serde(default = "default_quantum_volume_confirm_ratio")]
     pub quantum_volume_confirm_ratio: f64,
-    /// Bật split session 07:00–05:00 GMT+7 (live scanner; off 05:00–07:00).
+    /// Bật split session 08:00-05:00 GMT+7 (live scanner; off 05:00-08:00).
     #[serde(default = "default_session_filter_enabled")]
     pub session_filter_enabled: bool,
     /// Nguồn dữ liệu giá đang sử dụng: "BINANCE_PAXG" hoặc "TWELVEDATA"
@@ -572,7 +598,7 @@ pub struct BotConfig {
     /// Bật dashboard Macro & Flow read-only (FRED/Yahoo/CFTC). Mặc định true.
     #[serde(default = "default_true")]
     pub macro_flow_enabled: bool,
-    /// Bật gửi kế hoạch ngày 07:00 qua Telegram (read-only, không tiêu hao quota).
+    /// Bật gửi kế hoạch ngày 08:00 qua Telegram (read-only, không tiêu hao quota).
     /// Mặc định true.
     #[serde(default = "default_true")]
     pub daily_plan_enabled: bool,
@@ -608,6 +634,12 @@ pub struct BotConfig {
     /// deterministic HTF H4/D1 swing. Mặc định TẮT; bật sau khi duyệt.
     #[serde(default)]
     pub legacy_swing_live_enabled: bool,
+    /// Bật 2 variant Swing FTMO 0.05 lot lên live view-only (ledger riêng).
+    #[serde(default)]
+    pub swing_ftmo_live_enabled: bool,
+    /// Bật Top-Down PA V2.2 candidate (BREAKOUT_VA single TP strong-trend) lên live view-only.
+    #[serde(default)]
+    pub topdown_pa_live_enabled: bool,
     /// RSI50 divergence shadow research đã ngừng dùng, mặc định tắt.
     #[serde(default)]
     pub rsi50_shadow_enabled: bool,
@@ -633,7 +665,7 @@ pub struct BotConfig {
     /// journal-only). Mặc định TẮT; bật sau khi duyệt.
     #[serde(default)]
     pub ict_shadow_enabled: bool,
-    /// Bật brief cuối tuần 07:00 Thứ Bảy/Chủ Nhật: tin tức tuần tới + đánh giá,
+    /// Bật brief cuối tuần 08:00 Thứ Bảy/Chủ Nhật: tin tức tuần tới + đánh giá,
     /// không gửi entry/SL/TP. Mặc định true.
     #[serde(default = "default_true")]
     pub weekend_brief_enabled: bool,
@@ -932,6 +964,8 @@ impl Default for BotConfig {
             legacy_swing_shadow_deterministic: true,
             legacy_swing_shadow_rsi_regime_50: false,
             legacy_swing_live_enabled: false,
+            swing_ftmo_live_enabled: false,
+            topdown_pa_live_enabled: false,
             rsi50_shadow_enabled: false,
             rsi50_shadow_h4_only: true,
             rsi50_swing_enabled: true,
@@ -2024,6 +2058,49 @@ mod tests {
         .sanitized();
         assert!(!disabled.weekend_brief_enabled);
     }
+
+    #[test]
+    fn live_stream_flags_default_off_and_legacy_json_compatible() {
+        let defaults = BotConfig::default();
+        assert!(!defaults.swing_ftmo_live_enabled);
+        assert!(!defaults.topdown_pa_live_enabled);
+
+        let mut value = serde_json::to_value(BotConfig::default()).expect("serialize config");
+        let object = value.as_object_mut().expect("config object");
+        object.remove("swing_ftmo_live_enabled");
+        object.remove("topdown_pa_live_enabled");
+        let legacy: BotConfig = serde_json::from_value(value).expect("deserialize legacy config");
+        assert!(!legacy.swing_ftmo_live_enabled);
+        assert!(!legacy.topdown_pa_live_enabled);
+    }
+
+    #[test]
+    fn signal_ledger_and_reasons_default_for_legacy_state() {
+        use crate::storage::tests::sample_signal;
+        use chrono::{TimeZone, Utc};
+
+        let base = sample_signal(
+            "SIG-OLD",
+            Utc.with_ymd_and_hms(2026, 12, 22, 8, 0, 0).unwrap(),
+            false,
+            "DAILY_OLD",
+        );
+        assert_eq!(base.ledger(), LEDGER_LEGACY);
+
+        let mut value = serde_json::to_value(&base).expect("serialize signal");
+        let object = value.as_object_mut().expect("signal object");
+        object.remove("ledger_key");
+        object.remove("entry_reason");
+        object.remove("sl_reason");
+        let legacy: Signal = serde_json::from_value(value).expect("deserialize legacy signal");
+        assert_eq!(legacy.ledger(), LEDGER_LEGACY);
+        assert!(legacy.entry_reason.is_empty());
+        assert!(legacy.sl_reason.is_empty());
+
+        let mut tagged = base;
+        tagged.ledger_key = LEDGER_SWING_FTMO_FIXED.to_string();
+        assert_eq!(tagged.ledger(), LEDGER_SWING_FTMO_FIXED);
+    }
 }
 
 /// Dữ liệu đầu vào cho Webhook nhận nến mới từ sàn / TradingView
@@ -2063,7 +2140,7 @@ pub struct TradingViewWebhookPayload {
     pub timestamp: Option<i64>,
 }
 
-/// Báo cáo vĩ mô định kỳ 1 lần/ngày lúc 07:00 AM (AI tùy chọn: Gemini/OpenRouter,
+/// Báo cáo vĩ mô định kỳ 1 lần/ngày lúc 08:00 AM (AI tùy chọn: Gemini/OpenRouter,
 /// luôn có fallback định lượng EMA50/200 miễn phí)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DailyMacroReport {
@@ -2076,7 +2153,7 @@ pub struct DailyMacroReport {
     pub recommended_action: String,
     pub updated_at: DateTime<Utc>,
     /// Price/levels snapshot at the moment this report was generated. Manual
-    /// refresh and the 07:00 reset each produce their own snapshot.
+    /// refresh and the 08:00 reset each produce their own snapshot.
     #[serde(default)]
     pub suggestion: Option<MacroSuggestion>,
 }

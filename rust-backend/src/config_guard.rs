@@ -78,7 +78,7 @@ pub fn evaluate(config: &BotConfig) -> Vec<ConfigWarning> {
     if !config.session_filter_enabled {
         warnings.push(ConfigWarning::warning(
             "session_filter_disabled",
-            "session_filter_enabled=false; live split session (07:00–05:00 VN) is disabled.",
+            "session_filter_enabled=false; live split session (08:00-05:00 VN) is disabled.",
         ));
     }
     if !config.action_trigger_alert_enabled {

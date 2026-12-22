@@ -220,15 +220,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     news_filter.update_events(initial_events);
 
     // 5. Khởi tạo Shared State
+    let notification_store =
+        Arc::new(gold_signal_bot::notifications::NotificationStore::from_env());
+    let telegram_notifier = TelegramNotifier::new(
+        config.telegram_bot_token.clone(),
+        config.telegram_chat_id.clone(),
+    )
+    .with_notifications(notification_store.clone());
     let state = AppState {
         config: Arc::new(RwLock::new(config.clone())),
         candles: Arc::new(RwLock::new(initial_candles)),
         signals: Arc::new(RwLock::new(persisted.signals)),
         signal_stream: Arc::default(),
-        telegram: Arc::new(RwLock::new(TelegramNotifier::new(
-            config.telegram_bot_token.clone(),
-            config.telegram_chat_id.clone(),
-        ))),
+        notifications: notification_store,
+        telegram: Arc::new(RwLock::new(telegram_notifier)),
         news_filter: Arc::new(RwLock::new(news_filter)),
         daily_report: Arc::new(RwLock::new(persisted.daily_report)),
         store: Arc::new(store),
@@ -267,6 +272,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         last_ai_decision: Arc::new(RwLock::new(None)),
         news_impact: Arc::new(RwLock::new(initial_news_impact)),
         news_impact_store: Arc::new(news_impact_store),
+        topdown_shadow: Arc::new(RwLock::new(
+            gold_signal_bot::topdown_shadow::TopDownApiSnapshot::default(),
+        )),
+        swing_ftmo_shadow: Arc::new(RwLock::new(
+            gold_signal_bot::swing_ftmo_shadow::SwingFtmoApiSnapshot::default(),
+        )),
     };
 
     let profile = std::env::var("BOT_PROFILE").unwrap_or_else(|_| "swing".to_string());
@@ -292,6 +303,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     gold_signal_bot::rsi50_shadow::spawn_rsi50_shadow_worker(state.clone());
     gold_signal_bot::rsi50_swing::spawn_rsi50_swing_worker(state.clone());
     gold_signal_bot::telegram_commands::spawn_telegram_command_worker(state.clone());
+    gold_signal_bot::topdown_pa_worker::spawn_topdown_shadow_worker(state.clone());
+    gold_signal_bot::swing_ftmo_shadow::spawn_swing_ftmo_shadow_worker(state.clone());
+    gold_signal_bot::swing_ftmo_live::spawn_swing_ftmo_live_worker(state.clone());
+    gold_signal_bot::topdown_live::spawn_topdown_live_worker(state.clone());
 
     // 9. CORS + Router
     // Same-origin dashboard không cần CORS; chỉ mở cho các origin được cấu hình.

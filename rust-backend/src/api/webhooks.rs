@@ -731,6 +731,15 @@ pub(super) async fn receive_tradingview_webhook(
         candle_timestamp,
         tp1_hit_candle_timestamp: None,
         is_simulated: false,
+        ledger_key: String::new(),
+        entry_reason: format!(
+            "TradingView Webhook {} xác nhận tại {:.2}; entry theo alert.",
+            action_upper, entry_price
+        ),
+        sl_reason: format!(
+            "SL webhook {:.2} = entry ± buffer {:.1} giá (risk {:.2} giá).",
+            stop_loss, sl_buffer, risk_points
+        ),
         confluence_score: 90,
         outcome_at: None,
         invalidation_price: None,
@@ -1085,13 +1094,13 @@ mod tests {
     }
 
     #[test]
-    fn weekday_session_break_is_optional_and_ends_at_seven_vietnam_time() {
+    fn weekday_session_break_is_optional_and_ends_at_eight_vietnam_time() {
         assert_eq!(session_block_at("2026-11-09T04:59:59+07:00", true), None);
-        for time in ["2026-11-09T05:00:00+07:00", "2026-11-09T06:59:59+07:00"] {
+        for time in ["2026-11-09T05:00:00+07:00", "2026-11-09T07:59:59+07:00"] {
             assert_eq!(session_block_at(time, true), Some("outside_session"));
             assert_eq!(session_block_at(time, false), None);
         }
-        assert_eq!(session_block_at("2026-11-09T07:00:00+07:00", true), None);
+        assert_eq!(session_block_at("2026-11-09T08:00:00+07:00", true), None);
     }
 
     #[test]

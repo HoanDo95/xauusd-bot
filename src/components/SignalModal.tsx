@@ -64,6 +64,10 @@ export const SignalModal: React.FC<Props> = ({
         signal.macro_flow_note ? ` — ${signal.macro_flow_note}` : ''
       }`
     : '';
+  const reasonLines =
+    signal.entry_reason || signal.sl_reason
+      ? `\n🧭 Vì sao Entry: ${signal.entry_reason || '—'}\n🛑 Vì sao SL: ${signal.sl_reason || '—'}`
+      : '';
 
   const baseTelegramMessage = `${simulationPrefix}🚨 GOLD SIGNAL ALERT | ${signal.symbol} 🚨
 ━━━━━━━━━━━━━━━━━━━━━━
@@ -78,7 +82,7 @@ export const SignalModal: React.FC<Props> = ({
 ━━━━━━━━━━━━━━━━━━━━━━
 🔍 Phân tích Kỹ thuật & Volume:
 • Price Action: ${signal.price_action_notes}
-• Volume Absorption: ${signal.volume_analysis_notes}${volumeDeltaLine}${rsiTelegramLine}${macroTelegramLine}
+• Volume Absorption: ${signal.volume_analysis_notes}${volumeDeltaLine}${rsiTelegramLine}${macroTelegramLine}${reasonLines}
 • Đánh giá: ${signal.full_rationale}${aiTelegramLine}
 ━━━━━━━━━━━━━━━━━━━━━━
 ⚠️ Quản lý rủi ro tối đa 1-2% tài khoản. Chúc bạn giao dịch kỷ luật!
@@ -117,7 +121,11 @@ export const SignalModal: React.FC<Props> = ({
                 ? `RSI50 SWING · ${signal.signal_type}`
                 : signal.dedup_key?.startsWith('SWINGLIVE_')
                   ? `GOLD SIGNAL — SWING VIEW · ${signal.signal_type}`
-                  : `${signal.signal_type} SIGNAL`}
+                  : signal.dedup_key?.startsWith('SWFTMO_')
+                    ? `SWING FTMO 0.05 · ${signal.signal_type}`
+                    : signal.dedup_key?.startsWith('TOPDOWN_')
+                      ? `TOP-DOWN V2.2 · ${signal.signal_type}`
+                      : `${signal.signal_type} SIGNAL`}
             </span>
             <span className="text-lg font-bold text-white font-mono">{signal.symbol}</span>
             <span className="text-xs text-neutral-400 font-mono">· {signal.timeframe}</span>
@@ -391,6 +399,16 @@ export const SignalModal: React.FC<Props> = ({
               Thuật toán xác nhận tín hiệu (Signal Logic)
             </h4>
             <div className="bg-neutral-950/70 p-3.5 rounded-xl border border-neutral-800 text-xs text-neutral-300 flex flex-col gap-2 leading-relaxed">
+              {signal.entry_reason && (
+                <div>
+                  <strong className="text-emerald-400 font-mono">Vì sao Entry:</strong> {signal.entry_reason}
+                </div>
+              )}
+              {signal.sl_reason && (
+                <div>
+                  <strong className="text-rose-400 font-mono">Vì sao SL:</strong> {signal.sl_reason}
+                </div>
+              )}
               <div>
                 <strong className="text-amber-400 font-mono">1. Price Action:</strong> {signal.price_action_notes}
               </div>

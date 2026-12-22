@@ -476,7 +476,7 @@ mod tests {
         assert!(prompt.contains("source=TEST_PROXY"));
         assert!(prompt.contains("Tin đỏ USD 21:30"));
         assert!(prompt.contains("Current price: 2700.00"));
-        assert!(prompt.contains("Session 07:00–05:00 VN: IN"));
+        assert!(prompt.contains("Session 08:00-05:00 VN: IN"));
     }
 
     #[test]

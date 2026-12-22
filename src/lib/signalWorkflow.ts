@@ -12,11 +12,15 @@ export interface WorkflowNode {
 
 const TERMINAL = new Set(['Target2Hit', 'StopLossHit', 'Cancelled']);
 
-export function workflowKind(signal?: Signal | null): 'daily' | 'rsi50' | 'swing' | 'swing_live' | 'generic' {
+export function workflowKind(
+  signal?: Signal | null
+): 'daily' | 'rsi50' | 'swing' | 'swing_live' | 'swing_ftmo' | 'topdown' | 'generic' {
   if (!signal) return 'daily';
   if (signal.dedup_key?.startsWith('DAILY_')) return 'daily';
   if (signal.dedup_key?.startsWith('RSI50SWING_')) return 'rsi50';
   if (signal.dedup_key?.startsWith('SWINGLIVE_')) return 'swing_live';
+  if (signal.dedup_key?.startsWith('SWFTMO_')) return 'swing_ftmo';
+  if (signal.dedup_key?.startsWith('TOPDOWN_')) return 'topdown';
   if (signal.dedup_key?.startsWith('SWING_')) return 'swing';
   return 'generic';
 }
@@ -29,6 +33,10 @@ export function workflowKindLabel(signal?: Signal | null): string {
       return 'RSI50-SWING';
     case 'swing_live':
       return 'SWING VIEW';
+    case 'swing_ftmo':
+      return 'SWING FTMO 0.05';
+    case 'topdown':
+      return 'TOPDOWN V2.2';
     case 'swing':
       return 'SWING-SHADOW';
     default:
@@ -238,7 +246,7 @@ function rsi50Nodes(signal: Signal): WorkflowNode[] {
 }
 
 function genericNodes(signal: Signal): WorkflowNode[] {
-  return [
+  const nodes: WorkflowNode[] = [
     {
       id: 'setup',
       title: 'Setup detected',
@@ -253,6 +261,16 @@ function genericNodes(signal: Signal): WorkflowNode[] {
       time: fmtIso(signal.created_at),
       state: 'done',
     },
+  ];
+  if (signal.entry_reason || signal.sl_reason) {
+    nodes.push({
+      id: 'reasons',
+      title: 'Vì sao Entry / SL',
+      detail: `Entry: ${signal.entry_reason || '—'} · SL: ${signal.sl_reason || '—'}`,
+      state: 'done',
+    });
+  }
+  nodes.push(
     telegramNode(signal),
     {
       id: 'tracking',
@@ -267,8 +285,9 @@ function genericNodes(signal: Signal): WorkflowNode[] {
       detail: TERMINAL.has(signal.status) ? signal.status : 'Chờ TP1/TP2/SL',
       time: fmtIso(signal.outcome_at),
       state: TERMINAL.has(signal.status) ? 'done' : 'waiting',
-    },
-  ];
+    }
+  );
+  return nodes;
 }
 
 export function buildWorkflow(signal?: Signal | null): WorkflowNode[] {
@@ -330,6 +349,8 @@ export function buildWorkflow(signal?: Signal | null): WorkflowNode[] {
     case 'rsi50':
       return rsi50Nodes(signal);
     case 'swing_live':
+    case 'swing_ftmo':
+    case 'topdown':
     case 'swing':
     case 'generic':
       return genericNodes(signal);

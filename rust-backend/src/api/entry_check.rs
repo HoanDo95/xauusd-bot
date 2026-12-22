@@ -35,7 +35,7 @@ pub(crate) const AI_DECISION_UNAVAILABLE_MESSAGE: &str =
     "AI tạm thời không phản hồi (có thể bị giới hạn tần suất). Thử lại sau 1–2 phút.";
 pub(crate) const STANDBY_PLAN_NOTE: &str = "AI STANDBY — kế hoạch tham khảo, chưa phải entry";
 pub(crate) const MARKET_CLOSED_MESSAGE: &str =
-    "Thị trường vàng đóng cửa cuối tuần — không có entry check. Weekend brief 07:00.";
+    "Thị trường vàng đóng cửa cuối tuần — không có entry check. Weekend brief 08:00.";
 
 /// Zone-advisory reference plan derived from a deterministic candidate or
 /// scenario. Levels use the fixed zone profile (SL 20, TP1 20, TP2 40–50), not
@@ -711,15 +711,22 @@ pub(crate) async fn run_entry_check(state: &AppState) -> Result<EntryCheckResult
 /// `{"status":"unavailable","message":"..."}`. No Telegram, signal or quota.
 pub(super) async fn entry_check(State(state): State<AppState>) -> impl IntoResponse {
     match run_entry_check(&state).await {
-        Ok(result) => (
-            StatusCode::OK,
-            Json(json!({
-                "status": "ok",
-                "is_signal": false,
-                "source": "MANUAL_ENTRY_CHECK",
-                "result": result
-            })),
-        ),
+        Ok(result) => {
+            let text = crate::telegram::TelegramNotifier::format_entry_check(&result);
+            state
+                .notifications
+                .push("primary", Some("entry_check"), &text, None)
+                .await;
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "status": "ok",
+                    "is_signal": false,
+                    "source": "MANUAL_ENTRY_CHECK",
+                    "result": result
+                })),
+            )
+        }
         Err(message) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -786,6 +793,9 @@ mod tests {
             candle_timestamp: 1,
             tp1_hit_candle_timestamp: None,
             is_simulated: false,
+            ledger_key: String::new(),
+            entry_reason: String::new(),
+            sl_reason: String::new(),
             confluence_score: 90,
             outcome_at: None,
             invalidation_price: None,

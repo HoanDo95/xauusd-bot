@@ -20,6 +20,8 @@ import {
 import { BotConfig, DailyMacroReport, NewsCalendarData } from '../types';
 import { refreshNewsCalendar } from '../lib/api';
 
+const NEWS_PAGE_SIZE = 10;
+
 interface WebhookAndMacroHubProps {
   config: BotConfig;
   newsData: NewsCalendarData | null;
@@ -41,17 +43,20 @@ export const WebhookAndMacroHub: React.FC<WebhookAndMacroHubProps> = ({
   const [isRefreshingNews, setIsRefreshingNews] = useState<boolean>(false);
   const [newsRefreshMsg, setNewsRefreshMsg] = useState<string | null>(null);
   const [newsListMode, setNewsListMode] = useState<'upcoming' | 'past'>('upcoming');
+  const [newsPage, setNewsPage] = useState(1);
 
   const upcomingNews = (newsData?.events ?? [])
     .filter((event) => event.status !== 'PAST')
-    .sort((a, b) => new Date(a.scheduled_time).getTime() - new Date(b.scheduled_time).getTime())
-    .slice(0, 8);
+    .sort((a, b) => new Date(a.scheduled_time).getTime() - new Date(b.scheduled_time).getTime());
   const pastNews = (newsData?.events ?? [])
     .filter((event) => event.status === 'PAST')
-    .sort((a, b) => new Date(b.scheduled_time).getTime() - new Date(a.scheduled_time).getTime())
-    .slice(0, 8);
-  const pastNewsCount = (newsData?.events ?? []).filter((event) => event.status === 'PAST').length;
+    .sort((a, b) => new Date(b.scheduled_time).getTime() - new Date(a.scheduled_time).getTime());
+  const pastNewsCount = pastNews.length;
   const activeNewsList = newsListMode === 'upcoming' ? upcomingNews : pastNews;
+  const newsPageCount = Math.max(1, Math.ceil(activeNewsList.length / NEWS_PAGE_SIZE));
+  const safeNewsPage = Math.min(Math.max(1, newsPage), newsPageCount);
+  const newsPageStart = (safeNewsPage - 1) * NEWS_PAGE_SIZE;
+  const pagedNewsList = activeNewsList.slice(newsPageStart, newsPageStart + NEWS_PAGE_SIZE);
   const nextHigh = newsData?.nextHighImpactEvent ?? null;
   const nextHighMinutes = newsData?.nextHighImpactInMinutes ?? null;
   const highImpactUpcoming = (newsData?.events ?? [])
@@ -107,6 +112,14 @@ export const WebhookAndMacroHub: React.FC<WebhookAndMacroHubProps> = ({
     loadMacroReport();
   }, []);
 
+  useEffect(() => {
+    setNewsPage(1);
+  }, [newsListMode]);
+
+  useEffect(() => {
+    setNewsPage((page) => Math.min(Math.max(1, page), newsPageCount));
+  }, [newsPageCount]);
+
   const handleRefreshNews = async () => {
     setIsRefreshingNews(true);
     setNewsRefreshMsg(null);
@@ -123,7 +136,7 @@ export const WebhookAndMacroHub: React.FC<WebhookAndMacroHubProps> = ({
     }
   };
 
-  // Trigger manual 07:00 AM Cron run
+  // Trigger manual 08:00 AM Cron run
   const handleTriggerDailyCron = async () => {
     setIsTriggeringCron(true);
     setCronSuccessMsg(null);
@@ -204,7 +217,7 @@ if (sellCondition)
               </span>
             </div>
             <p className="text-xs text-zinc-400">
-              Đồng bộ lịch tin ForexFactory lúc 07:00 / 13:00 / 20:00 (giờ VN), tính xu hướng EMA50/200 miễn phí, đồng thời tiếp nhận tín hiệu từ TradingView Webhook.
+              Đồng bộ lịch tin ForexFactory lúc 08:00 / 13:00 / 20:00 (giờ VN), tính xu hướng EMA50/200 miễn phí, đồng thời tiếp nhận tín hiệu từ TradingView Webhook.
             </p>
           </div>
         </div>
@@ -245,11 +258,11 @@ if (sellCondition)
               <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
               <span className="text-zinc-300 font-medium">Lịch trình tự động:</span>
               <span className="font-mono text-amber-400 font-semibold">
-                07:00 · 13:00 · 20:00 (giờ VN)
+                08:00 · 13:00 · 20:00 (giờ VN)
               </span>
               <span className="text-zinc-500 hidden md:inline">|</span>
               <span className="text-zinc-400 hidden md:inline">
-                07:00 gửi daily plan; 13:00/20:00 refresh lịch tin — không tốn phí API/AI
+                08:00 gửi daily plan; 13:00/20:00 refresh lịch tin — không tốn phí API/AI
               </span>
             </div>
 
@@ -259,7 +272,7 @@ if (sellCondition)
               className="text-xs font-semibold px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-zinc-950 transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${isTriggeringCron ? 'animate-spin' : ''}`} />
-              <span>{isTriggeringCron ? 'Đang phân tích vĩ mô...' : 'Chạy Quét Thủ Công (07:00 AM Run)'}</span>
+              <span>{isTriggeringCron ? 'Đang phân tích vĩ mô...' : 'Chạy Quét Thủ Công (08:00 AM Run)'}</span>
             </button>
           </div>
 
@@ -361,55 +374,86 @@ if (sellCondition)
               </div>
 
               {activeNewsList.length > 0 ? (
-                <div className="mt-3 overflow-x-auto">
-                  <table className="w-full text-left text-[11px] font-mono">
-                    <thead>
-                      <tr className="border-b border-zinc-800 text-zinc-500">
-                        <th className="py-1.5 pr-2 font-medium">Thời gian (VN)</th>
-                        <th className="py-1.5 pr-2 font-medium">Impact</th>
-                        <th className="py-1.5 pr-2 font-medium">Sự kiện</th>
-                        <th className="py-1.5 pr-2 text-right font-medium">Forecast</th>
-                        <th className="py-1.5 pr-2 text-right font-medium">Previous</th>
-                        <th className="py-1.5 pr-2 text-right font-medium">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-zinc-900">
-                      {activeNewsList.map((event) => (
-                        <tr key={event.id} className="text-zinc-300">
-                          <td className="py-2 pr-2 whitespace-nowrap text-zinc-400">
-                            {new Date(event.scheduled_time).toLocaleString('vi-VN', {
-                              day: '2-digit',
-                              month: '2-digit',
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
-                          </td>
-                          <td className="py-2 pr-2">
-                            <span
-                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
-                                event.impact === 'High'
-                                  ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
-                                  : event.impact === 'Medium'
-                                    ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-                                    : 'bg-zinc-800 text-zinc-400 border border-zinc-700'
-                              }`}
-                            >
-                              {event.impact.toUpperCase()}
-                            </span>
-                          </td>
-                          <td className="py-2 pr-2 text-zinc-200">{event.title}</td>
-                          <td className="py-2 pr-2 text-right text-zinc-400">{event.forecast ?? '—'}</td>
-                          <td className="py-2 pr-2 text-right text-zinc-400">{event.previous ?? '—'}</td>
-                          <td className="py-2 pr-2 text-right text-[9px] text-zinc-500">{event.status ?? '—'}</td>
+                <>
+                  <div className="mt-3 overflow-x-auto">
+                    <table className="w-full text-left text-[11px] font-mono">
+                      <thead>
+                        <tr className="border-b border-zinc-800 text-zinc-500">
+                          <th className="py-1.5 pr-2 font-medium">Thời gian (VN)</th>
+                          <th className="py-1.5 pr-2 font-medium">Impact</th>
+                          <th className="py-1.5 pr-2 font-medium">Sự kiện</th>
+                          <th className="py-1.5 pr-2 text-right font-medium">Forecast</th>
+                          <th className="py-1.5 pr-2 text-right font-medium">Previous</th>
+                          <th className="py-1.5 pr-2 text-right font-medium">Status</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-900">
+                        {pagedNewsList.map((event) => (
+                          <tr key={event.id} className="text-zinc-300">
+                            <td className="py-2 pr-2 whitespace-nowrap text-zinc-400">
+                              {new Date(event.scheduled_time).toLocaleString('vi-VN', {
+                                day: '2-digit',
+                                month: '2-digit',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </td>
+                            <td className="py-2 pr-2">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
+                                  event.impact === 'High'
+                                    ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                                    : event.impact === 'Medium'
+                                      ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                                      : 'bg-zinc-800 text-zinc-400 border border-zinc-700'
+                                }`}
+                              >
+                                {event.impact.toUpperCase()}
+                              </span>
+                            </td>
+                            <td className="py-2 pr-2 text-zinc-200">{event.title}</td>
+                            <td className="py-2 pr-2 text-right text-zinc-400">{event.forecast ?? '—'}</td>
+                            <td className="py-2 pr-2 text-right text-zinc-400">{event.previous ?? '—'}</td>
+                            <td className="py-2 pr-2 text-right text-[9px] text-zinc-500">{event.status ?? '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  {newsPageCount > 1 && (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-zinc-500">
+                      <span>
+                        Hiển thị {newsPageStart + 1}–{Math.min(newsPageStart + NEWS_PAGE_SIZE, activeNewsList.length)} /{' '}
+                        {activeNewsList.length} tin
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={safeNewsPage <= 1}
+                          onClick={() => setNewsPage((page) => Math.max(1, page - 1))}
+                          className="px-2 py-1 rounded border border-zinc-700 bg-zinc-950 text-zinc-300 hover:border-zinc-600 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          ‹ Trước
+                        </button>
+                        <span className="px-2 text-zinc-400">
+                          Trang {safeNewsPage} / {newsPageCount}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={safeNewsPage >= newsPageCount}
+                          onClick={() => setNewsPage((page) => Math.min(newsPageCount, page + 1))}
+                          className="px-2 py-1 rounded border border-zinc-700 bg-zinc-950 text-zinc-300 hover:border-zinc-600 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                        >
+                          Sau ›
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
               ) : (
                 <div className="mt-3 rounded-lg border border-dashed border-zinc-800 p-4 text-[11px] text-zinc-400">
                   {newsListMode === 'upcoming'
-                    ? 'Không có sự kiện sắp tới trong lịch hiện tại. Lịch tự refresh lúc 07:00 / 13:00 / 20:00 VN; từ tối thứ Sáu sẽ nạp thêm tuần tới.'
+                    ? 'Không có sự kiện sắp tới trong lịch hiện tại. Lịch tự refresh lúc 08:00 / 13:00 / 20:00 VN; từ tối thứ Sáu sẽ nạp thêm tuần tới.'
                     : 'Chưa có sự kiện đã qua trong lịch hiện tại.'}
                   {newsListMode === 'upcoming' && pastNews.length > 0 && (
                     <button

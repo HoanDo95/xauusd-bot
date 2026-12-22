@@ -1,0 +1,15 @@
+{
+  "name": "xauusd-exness-api-exporter",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Read-only Exness Trading API exporter (candles REST + ticks WebSocket) for the XAUUSD bot sidebar feed.",
+  "main": "exness_api_exporter.mjs",
+  "scripts": {
+    "start": "node exness_api_exporter.mjs",
+    "once": "node exness_api_exporter.mjs --once"
+  },
+  "dependencies": {
+    "ws": "^8.18.3"
+  }
+}

@@ -387,9 +387,9 @@ pub(crate) fn build_decision_prompt(
         now,
         config.session_filter_enabled,
     ) {
-        "IN live session 07:00–05:00 VN"
+        "IN live session 08:00-05:00 VN"
     } else {
-        "OUTSIDE live session 07:00–05:00 VN"
+        "OUTSIDE live session 08:00-05:00 VN"
     };
     let price = format_optional_price(current_price(candidate, context, scenarios));
     let price_source = context_price_source(context, candidate);
@@ -672,6 +672,9 @@ mod tests {
             candle_timestamp: 1,
             tp1_hit_candle_timestamp: None,
             is_simulated: false,
+            ledger_key: String::new(),
+            entry_reason: String::new(),
+            sl_reason: String::new(),
             confluence_score: 90,
             outcome_at: None,
             invalidation_price: None,
@@ -928,7 +931,7 @@ mod tests {
         assert!(prompt.contains("Candidate technical setup"));
         assert!(prompt.contains("side=BUY"));
         assert!(prompt.contains("US Core CPI m/m"));
-        assert!(prompt.contains("IN live session 07:00–05:00 VN"));
+        assert!(prompt.contains("IN live session 08:00-05:00 VN"));
         assert!(prompt.contains("Hard rules enforced by code"));
         assert!(prompt.contains("Early entry before the M15 trigger is DISABLED"));
         assert!(prompt.contains("entry gate is a closed M15 candle"));
@@ -990,7 +993,7 @@ mod tests {
 
     #[test]
     fn prompt_handles_missing_candidate_and_data() {
-        // 23:30 UTC = 06:30 VN, inside the 05:00–07:00 session gap.
+        // 23:30 UTC = 06:30 VN, inside the 05:00-08:00 session gap.
         let now = Utc
             .with_ymd_and_hms(2026, 11, 12, 23, 30, 0)
             .single()
@@ -1014,7 +1017,7 @@ mod tests {
         assert!(prompt.contains("Volume Delta/CVD: unavailable"));
         assert!(prompt.contains("Scenario view unavailable"));
         assert!(prompt.contains("No deterministic candidate"));
-        assert!(prompt.contains("OUTSIDE live session 07:00–05:00 VN"));
+        assert!(prompt.contains("OUTSIDE live session 08:00-05:00 VN"));
     }
 
     #[test]

@@ -18,6 +18,8 @@ import type {
   NewsImpactResponse,
   Rsi50SwingResponse,
   SwingShadowResponse,
+  SwingFtmoShadowResponse,
+  TopdownPaResponse,
   WorkflowEventsResponse,
   ScenarioResponse,
   Signal,
@@ -181,7 +183,7 @@ export interface HealthResponse {
   divergenceAlertEnabled?: boolean;
   /** PRIMARY-scenario trigger Telegram alert state (default true). */
   actionTriggerAlertEnabled?: boolean;
-  /** 07:00 Daily Plan Telegram state (default true). */
+  /** 08:00 Daily Plan Telegram state (default true). */
   dailyPlanEnabled?: boolean;
   /** True only when the live feed is fresh and not a fallback seed. */
   feedOk?: boolean;
@@ -359,6 +361,32 @@ export async function fetchMacroFlow(): Promise<MacroFlowResponse> {
     return { status: 'loading' };
   } catch {
     return { status: 'loading' };
+  }
+}
+
+/** GET /api/swing-ftmo-shadow — read-only shadow for the two passing FTMO 0.05-lot variants. */
+export async function fetchSwingFtmoShadow(limit = 50): Promise<SwingFtmoShadowResponse | null> {
+  try {
+    const res = await fetch(`/api/swing-ftmo-shadow?limit=${Math.max(1, Math.min(200, limit))}`);
+    if (!res.ok) return null;
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) return null;
+    return (await res.json()) as SwingFtmoShadowResponse;
+  } catch {
+    return null;
+  }
+}
+
+/** GET /api/topdown-pa — read-only shadow journal for the Top-Down PA v1 engine. */
+export async function fetchTopdownPa(limit = 20): Promise<TopdownPaResponse | null> {
+  try {
+    const res = await fetch(`/api/topdown-pa?limit=${Math.max(1, Math.min(200, limit))}`);
+    if (!res.ok) return null;
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) return null;
+    return (await res.json()) as TopdownPaResponse;
+  } catch {
+    return null;
   }
 }
 
@@ -669,4 +697,71 @@ export function sendTradingViewWebhook(
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+export interface NotificationRecord {
+  id: string;
+  created_at: string;
+  channel: 'primary' | 'scalp' | string;
+  category: string;
+  severity: string;
+  title: string;
+  body: string;
+  signal_id?: string | null;
+  read: boolean;
+}
+
+export interface NotificationUnread {
+  primary: number;
+  scalp: number;
+  total: number;
+}
+
+export interface NotificationListResponse {
+  items: NotificationRecord[];
+  total: number;
+  unread: NotificationUnread;
+}
+
+/** GET /api/notifications — persistent dashboard notification center archive. */
+export async function fetchNotifications(params?: {
+  channel?: 'primary' | 'scalp' | 'all';
+  category?: string;
+  unreadOnly?: boolean;
+  q?: string;
+  limit?: number;
+}): Promise<NotificationListResponse> {
+  const search = new URLSearchParams();
+  if (params?.channel && params.channel !== 'all') search.set('channel', params.channel);
+  if (params?.category && params.category !== 'all') search.set('category', params.category);
+  if (params?.unreadOnly) search.set('unread_only', 'true');
+  if (params?.q?.trim()) search.set('q', params.q.trim());
+  if (params?.limit) search.set('limit', String(params.limit));
+  const query = search.toString();
+  const res = await fetch(`/api/notifications${query ? `?${query}` : ''}`, {
+    cache: 'no-store',
+    credentials: 'same-origin',
+  });
+  if (!res.ok) throw new Error(`API request failed: /api/notifications (${res.status})`);
+  return (await res.json()) as NotificationListResponse;
+}
+
+/** POST /api/notifications/read — mark notifications read by id/channel/all. */
+export async function markNotificationsRead(payload: {
+  ids?: string[];
+  channel?: 'primary' | 'scalp';
+  all?: boolean;
+}): Promise<{ status: string; updated: number; unread: NotificationUnread }> {
+  const res = await fetch('/api/notifications/read', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`API request failed: /api/notifications/read (${res.status})`);
+  return await res.json();
+}
+
+export function notificationsStreamUrl(channel?: 'primary' | 'scalp'): string {
+  return `/api/notifications/stream${channel ? `?channel=${channel}` : ''}`;
 }

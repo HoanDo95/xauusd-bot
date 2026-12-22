@@ -683,7 +683,7 @@ export const ConfigPanel: React.FC<Props> = ({
                   className="accent-emerald-500 w-4 h-4 rounded cursor-pointer mt-0.5"
                 />
                 <span className="text-[11px] text-neutral-300 leading-snug">
-                  Ưu tiên split session <span className="font-mono text-emerald-400">07:00–05:00 VN</span>; chỉ bỏ 05:00–07:00 (bao gồm overlap 20:00–00:00)
+                  Ưu tiên split session <span className="font-mono text-emerald-400">08:00–05:00 VN</span>; chỉ bỏ 05:00–08:00 (bao gồm overlap 20:00–00:00)
                 </span>
               </label>
               <span className="text-[11px] text-neutral-500">Tắt nếu muốn quét cả ngày (không khuyến nghị)</span>
@@ -740,8 +740,8 @@ export const ConfigPanel: React.FC<Props> = ({
               </div>
               <span className="text-[11px] text-neutral-500">
                 Mặc định 60 phút (1 giờ) — cho phép 15–120 phút. Daily View chờ nến M15
-                đóng đầu tiên sau mốc phiên: Sáng 07:15; brief sau Daily 10 phút
-                (07:25 / 14:25 / 20:55 VN, mùa hè 13:25 / 19:55). NY brief neo NYSE:
+                đóng đầu tiên sau mốc phiên: Sáng 08:15; brief sau Daily 10 phút
+                (08:25 / 14:25 / 20:55 VN, mùa hè 13:25 / 19:55). NY brief neo NYSE:
                 FX NY mở 20:00, tin Mỹ 20:30, NYSE 21:30 (mùa hè 19:00 / 19:30 / 20:30).
               </span>
             </div>
@@ -1026,8 +1026,8 @@ export const ConfigPanel: React.FC<Props> = ({
             </span>
           </label>
           <p className="text-[11px] text-neutral-500 leading-relaxed -mt-2">
-            3 Daily View mỗi ngày, gửi sau nến M15 đóng đầu tiên: 07:15 / 14:15 / 20:45 VN
-            (mùa hè 07:15 / 13:15 / 19:45; DST-aware). Chỉ đọc: không tự vào lệnh. Signal chỉ
+            3 Daily View mỗi ngày, gửi sau nến M15 đóng đầu tiên: 08:15 / 14:15 / 20:45 VN
+            (mùa hè 08:15 / 13:15 / 19:45; DST-aware). Chỉ đọc: không tự vào lệnh. Signal chỉ
             được tạo bởi Daily View signal engine bên dưới.
           </p>
 
@@ -1157,6 +1157,38 @@ export const ConfigPanel: React.FC<Props> = ({
             <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
               <input
                 type="checkbox"
+                checked={formData.swing_ftmo_live_enabled ?? false}
+                onChange={(e) =>
+                  setFormData({
+                    ...formData,
+                    swing_ftmo_live_enabled: e.target.checked,
+                  })
+                }
+                className="accent-emerald-500 w-4 h-4 rounded cursor-pointer"
+              />
+              <span className="font-semibold text-emerald-200">
+                Swing FTMO 0.05 live view-only (2 variant, sổ FTMO riêng, fixed 0.05 lot)
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
+              <input
+                type="checkbox"
+                checked={formData.topdown_pa_live_enabled ?? false}
+                onChange={(e) =>
+                  setFormData({
+                    ...formData,
+                    topdown_pa_live_enabled: e.target.checked,
+                  })
+                }
+                className="accent-amber-500 w-4 h-4 rounded cursor-pointer"
+              />
+              <span className="font-semibold text-amber-200">
+                Top-Down PA V2.2 live view-only (BREAKOUT_VA single TP, sổ FTMO riêng)
+              </span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
+              <input
+                type="checkbox"
                 checked={formData.rsi50_swing_enabled ?? true}
                 onChange={(e) =>
                   setFormData({ ...formData, rsi50_swing_enabled: e.target.checked })
@@ -1227,7 +1259,7 @@ export const ConfigPanel: React.FC<Props> = ({
               className="accent-sky-500 w-4 h-4 rounded cursor-pointer"
             />
             <span className="font-semibold text-white">
-              Bật weekend brief 07:00 (Thứ Bảy/Chủ Nhật)
+              Bật weekend brief 08:00 (Thứ Bảy/Chủ Nhật)
             </span>
           </label>
           <p className="text-[11px] text-neutral-500 leading-relaxed -mt-2">
@@ -1849,7 +1881,7 @@ export const ConfigPanel: React.FC<Props> = ({
               <p className="text-[11px] text-neutral-400 leading-relaxed max-w-2xl">
                 Gửi Market Outlook dạng trade plan: cấu trúc, Primary/Alternative zones,
                 trigger, SL/TP, invalidation và risk notes. Bot gửi đúng 3 slot
-                <strong className="text-neutral-200"> 07:00 + 60 phút trước London/NY open</strong>{' '}
+                <strong className="text-neutral-200"> 08:00 + 60 phút trước London/NY open</strong>{' '}
                 (DST-aware, T2–T6), mỗi lần đều qua AI Strategist; chỉ gửi plan khi PRIMARY
                 confidence ≥ 60%. Daily View/Brief chỉ gửi kênh chính.
               </p>

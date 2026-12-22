@@ -536,6 +536,12 @@ export interface Signal {
   cancel_reason?: string | null;
   /** Backend management note for the trade lifecycle. */
   management_note?: string | null;
+  /** Isolated FTMO ledger key (empty/absent = legacy shared ledger). */
+  ledger_key?: string;
+  /** Quantified Entry rationale shown on live signals. */
+  entry_reason?: string;
+  /** Quantified Stop Loss rationale shown on live signals. */
+  sl_reason?: string;
 }
 
 /** Exact workflow event persisted by the backend for one signal. */
@@ -965,7 +971,7 @@ export interface BotConfig {
   structural_sl_atr_cap?: number;
   /** Use Yahoo GC=F COMEX futures volume proxy. Default true. */
   yahoo_futures_volume_enabled?: boolean;
-  /** Prefer the split Vietnam session 07:00–05:00 (GMT+7; off 05:00–07:00). */
+  /** Prefer the split Vietnam session 08:00–05:00 (GMT+7; off 05:00–08:00). */
   session_filter_enabled: boolean;
   /** Send informational Telegram briefings after each Daily View (Morning/London/New York, Mon–Fri, DST-aware). */
   session_alerts_enabled: boolean;
@@ -1076,7 +1082,7 @@ export interface BotConfig {
   max_spread_proxy_atr?: number;
   /** Read-only Macro & Flow dashboard (FRED/Yahoo/CFTC). Default true; never affects signals. */
   macro_flow_enabled?: boolean;
-  /** Send the read-only 07:00 daily plan to Telegram. Default true; no quota impact. */
+  /** Send the read-only 08:00 daily plan to Telegram. Default true; no quota impact. */
   daily_plan_enabled?: boolean;
   /** Live signal from Daily View PRIMARY/ALTERNATE trigger. Default true. */
   daily_plan_signal_enabled?: boolean;
@@ -1094,6 +1100,10 @@ export interface BotConfig {
   legacy_swing_shadow_rsi_regime_50?: boolean;
   /** GOLD SIGNAL — SWING VIEW live, scalp view-only. Default false. */
   legacy_swing_live_enabled?: boolean;
+  /** Swing FTMO 0.05 live view-only (2 variants, isolated FTMO ledgers). */
+  swing_ftmo_live_enabled?: boolean;
+  /** Top-Down PA V2.2 live view-only (BREAKOUT_VA single TP candidate). */
+  topdown_pa_live_enabled?: boolean;
   /** RSI50 divergence-pullback shadow research (journal only). Default true. */
   rsi50_shadow_enabled?: boolean;
   /** Use H4 divergence only (drop H1 fallback). Default true for the forward variant. */
@@ -1108,7 +1118,7 @@ export interface BotConfig {
   rsi50_swing_require_htf_alignment?: boolean;
   /** ICT V2-S forward shadow (SELL-only strict D1/H4, journal only). Default false. */
   ict_shadow_enabled?: boolean;
-  /** Send the weekend brief (news + next-week assessment) at 07:00 Sat/Sun. Default true. */
+  /** Send the weekend brief (news + next-week assessment) at 08:00 Sat/Sun. Default true. */
   weekend_brief_enabled?: boolean;
   /** News impact/reaction journal (advisory, measurement-only). Default true. */
   news_reaction_enabled?: boolean;
@@ -1221,6 +1231,177 @@ export interface Rsi50SwingResponse {
   lastSkipAt?: string | null;
   lastEvalCandle?: number | null;
   note: string;
+}
+
+export interface SwingFtmoMetrics {
+  trades: number;
+  wins: number;
+  losses: number;
+  winRate?: number | null;
+  netR: number;
+  avgR?: number | null;
+  profitFactor?: number | null;
+  maxDrawdownR: number;
+  netUsd: number;
+  returnPct: number;
+  maxDrawdownUsd: number;
+  maxDrawdownPct: number;
+}
+
+export interface SwingFtmoVariantSummary {
+  raw: SwingFtmoMetrics;
+  rawStress: SwingFtmoMetrics;
+  guarded: SwingFtmoMetrics;
+  guardedStress: SwingFtmoMetrics;
+  open: number;
+  acceptedOpen: number;
+  blocked: number;
+}
+
+export interface SwingFtmoRecord {
+  id: string;
+  variant: string;
+  side: 'BUY' | 'SELL';
+  ltfBarTs: number;
+  signalCloseTs: number;
+  createdAt: string;
+  entry: number;
+  stopLoss: number;
+  takeProfit1: number;
+  takeProfit2: number;
+  riskPoints: number;
+  tp1R: number;
+  tp2R: number;
+  tp1Hit: boolean;
+  accepted: boolean;
+  blockedReason?: string | null;
+  status: string;
+  exitPrice?: number | null;
+  closedAt?: string | null;
+  closedAtMs?: number | null;
+  grossR?: number | null;
+  netR?: number | null;
+  netRStress?: number | null;
+  h4Bias?: string | null;
+  d1Bias?: string | null;
+}
+
+export interface SwingFtmoShadowResponse {
+  mode: string;
+  enabled: boolean;
+  updatedAt?: string | null;
+  totalRecords: number;
+  summary: {
+    lot: number;
+    usdPerPriceUnit: number;
+    costUsdBase: number;
+    costUsdStress: number;
+    variants: Record<string, SwingFtmoVariantSummary>;
+  };
+  records: SwingFtmoRecord[];
+}
+
+export interface TopdownPaSetup {
+  playbook?: string;
+  side: 'BUY' | 'SELL';
+  entry: number;
+  stop_loss: number;
+  take_profit_1: number;
+  take_profit_2: number;
+  risk_distance: number;
+  reward_tp1: number;
+  reward_tp2: number;
+  rr_tp1: number;
+  rr_tp2: number;
+  risk_usd: number;
+  lot: number;
+  trigger_type: string;
+  confirmation: string;
+  tp_mode: string;
+  min_rr: number;
+}
+
+export interface TopdownVpProfile {
+  kind: string;
+  source?: string;
+  reference_date_utc: string;
+  window_start_utc_ms?: number;
+  window_end_utc_ms?: number;
+  bars_used: number;
+  bins: number;
+  poc: number;
+  vah: number;
+  val: number;
+  min_low?: number;
+  max_high?: number;
+}
+
+export interface TopdownVpTrend {
+  h4_bias: string;
+  h4_ema50: number;
+  h4_ema200: number;
+  h4_slope_3?: number;
+  h4_atr14: number;
+  h1_bias: string;
+  h1_ema50: number;
+  h1_ema200: number;
+  h1_slope_3?: number;
+  h1_atr14: number;
+  trend: string;
+}
+
+export interface TopdownPaRecord {
+  id: string;
+  evaluated_at: string;
+  ltf_bar_ts: number;
+  playbook?: string;
+  decision: string;
+  side?: 'BUY' | 'SELL' | null;
+  confirmation?: string;
+  failed_gates: string[];
+  reference?: TopdownVpProfile;
+  trend?: TopdownVpTrend;
+  price_location?: string;
+  atr14_m15?: number;
+  volume_ratio?: number | null;
+  spread_usd?: number;
+  setup?: TopdownPaSetup | null;
+  status?: string;
+  entry_fill?: number | null;
+  opened_at_ms?: number | null;
+  closed_at_ms?: number | null;
+  tp1_hit?: boolean;
+  outcome_r?: number | null;
+}
+
+export interface TopdownPaPlaybookSummary {
+  triggered: number;
+  blocked: number;
+  open: number;
+  closed: number;
+  netR: number;
+  profitFactor?: number | null;
+}
+
+export interface TopdownPaSummary {
+  totalTriggered: number;
+  totalBlocked: number;
+  totalClosed: number;
+  playbooks?: Record<string, TopdownPaPlaybookSummary>;
+}
+
+export interface TopdownPaResponse {
+  mode: string;
+  enabled: boolean;
+  updatedAt: string | null;
+  state?:
+    | { state?: string; side?: string | null; armed_at_bar_ts?: number | null; reference_day?: string; triggered?: Record<string, number> }
+    | string
+    | null;
+  config: Record<string, unknown>;
+  summary?: TopdownPaSummary;
+  totalRecords: number;
+  records: TopdownPaRecord[];
 }
 
 export interface SwingShadowResponse {

@@ -506,6 +506,15 @@ fn confirmed_setup_signal(
         candle_timestamp: candle.timestamp,
         tp1_hit_candle_timestamp: None,
         is_simulated: false,
+        ledger_key: String::new(),
+        entry_reason: format!(
+            "Scenario {} TRIGGERED: M15 close {:.2} xác nhận trigger {:.2}; entry theo scenario.",
+            scenario.name, candle.close, candle.close
+        ),
+        sl_reason: format!(
+            "SL cấu trúc scenario {:.2} (risk {:.2} giá); TP1/TP2 phân tầng.",
+            stop_loss, risk_points
+        ),
         confluence_score: scenario.confidence,
         outcome_at: None,
         invalidation_price: None,
@@ -752,7 +761,7 @@ async fn evaluate_once(state: &AppState) -> Result<(), String> {
     }
     let market = scenarios.market.as_ref();
     // Judge the session at the bar close, not at the 30-second polling tick, so
-    // a bar closing at 20:00 is OUT and one closing at 07:00 is IN.
+    // a bar closing at 20:00 is OUT and one closing at 08:00 is IN.
     let candle_close = DateTime::<Utc>::from_timestamp_millis(
         candle
             .timestamp

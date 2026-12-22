@@ -16,3 +16,13 @@ target/
 # Python research caches
 __pycache__/
 *.pyc
+
+# Local MT5 exporter runtime (installed packages / lock / clock offset cache)
+scripts/local-mt5/pylibs/
+scripts/local-mt5/exporter.lock
+scripts/local-mt5/.exness_server_offset
+
+# Local auto-start opt-in (created on the machine that should start the bot)
+.opencode/xauusd-autostart.enabled
+
+.vercel

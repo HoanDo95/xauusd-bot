@@ -5,11 +5,11 @@
 //! explicit invalidation) may replace it.
 //!
 //! Slots are DST-aware:
-//! - 07:00 VN morning slot (fixed)
+//! - 08:00 VN morning slot (fixed)
 //! - 30 minutes before London open
 //! - 30 minutes before NYSE open
 //!
-//! Winter: 07:00 / 14:30 / 19:30 VN. Summer: 07:00 / 13:30 / 18:30 VN.
+//! Winter: 08:00 / 14:30 / 19:30 VN. Summer: 08:00 / 13:30 / 18:30 VN.
 
 use crate::models::{Candle, Timeframe};
 use crate::scenarios::ScenarioResponse;
@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::warn;
 
-pub const MORNING_HOUR_VN: u32 = 7;
+pub const MORNING_HOUR_VN: u32 = 8;
 pub const DEFAULT_SESSION_LEAD_MINUTES: i64 = 30;
 /// The Daily View waits for the first M15 bar that closes after the nominal
 /// slot (14:30 slot -> 14:30 bar closes 14:45). This gives it the freshest
@@ -164,7 +164,7 @@ fn slots_for_vn_date(date: NaiveDate, lead_minutes: i64) -> Vec<PlanSlot> {
     let lead = lead_minutes.max(0);
     let mut raw: Vec<(DateTime<Utc>, String, String)> = Vec::new();
 
-    // 07:00 VN morning slot.
+    // 08:00 VN morning slot.
     if let Some(local) = date.and_hms_opt(MORNING_HOUR_VN, 0, 0) {
         let generated_at = Utc.from_utc_datetime(&local) - Duration::hours(7);
         raw.push((
@@ -282,17 +282,17 @@ mod tests {
         let slot = current_slot_with_lead(utc(2026, 11, 22, 23, 0), 30);
         assert_eq!(slot.key, "2026-11-20:2100");
         assert_eq!(slot.session_label, "New York brief");
-        assert_eq!(slot.valid_until, utc(2026, 11, 23, 0, 0)); // Monday 07:00 VN
+        assert_eq!(slot.valid_until, utc(2026, 11, 23, 1, 0)); // Monday 08:00 VN = 01:00 UTC
     }
 
     #[test]
     fn monday_after_open_uses_monday_morning_slot() {
-        // Monday 07:01 VN = Monday 00:01 UTC.
-        let slot = current_slot_with_lead(utc(2026, 11, 23, 0, 1), 30);
-        assert_eq!(slot.key, "2026-11-23:0700");
+        // Monday 08:01 VN = Monday 01:01 UTC.
+        let slot = current_slot_with_lead(utc(2026, 11, 23, 1, 1), 30);
+        assert_eq!(slot.key, "2026-11-23:0800");
         assert_eq!(slot.session_label, "Morning");
-        assert_eq!(slot.label, "07:00");
-        assert_eq!(slot.data_label, "07:15");
+        assert_eq!(slot.label, "08:00");
+        assert_eq!(slot.data_label, "08:15");
         assert_eq!(slot.valid_until, utc(2026, 11, 23, 7, 30)); // 14:30 VN
     }
 
@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(new_york.session_label, "New York brief");
         assert_eq!(new_york.label, "21:00");
         assert_eq!(new_york.data_label, "21:15");
-        assert_eq!(new_york.valid_until, utc(2026, 11, 27, 0, 0)); // next 07:00 VN
+        assert_eq!(new_york.valid_until, utc(2026, 11, 27, 1, 0)); // next 08:00 VN = 01:00 UTC
     }
 
     #[test]
@@ -341,14 +341,14 @@ mod tests {
         // Saturday 03:00 VN = Friday 20:00 UTC -> Friday 21:00 slot.
         let slot = current_slot_with_lead(utc(2026, 11, 20, 20, 0), 30);
         assert_eq!(slot.key, "2026-11-20:2100");
-        assert_eq!(slot.valid_until, utc(2026, 11, 23, 0, 0)); // Monday 07:00 VN
+        assert_eq!(slot.valid_until, utc(2026, 11, 23, 1, 0)); // Monday 08:00 VN = 01:00 UTC
     }
 
     #[test]
     fn next_slot_crosses_the_weekend() {
-        // Friday 20:30 VN -> Monday 07:00 VN.
+        // Friday 20:30 VN -> Monday 08:00 VN.
         let next = next_slot_with_lead(utc(2026, 11, 20, 13, 30), 60);
-        assert_eq!(next, utc(2026, 11, 23, 0, 0));
+        assert_eq!(next, utc(2026, 11, 23, 1, 0));
     }
 
     fn candle_at(y: i32, m: u32, d: u32, h: u32, min: u32) -> Candle {

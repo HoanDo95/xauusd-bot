@@ -51,12 +51,14 @@ pub(super) async fn update_config(
         let mut config = state.config.write().await;
         *config = new_config.clone();
     }
+    let notifications = state.notifications.clone();
     {
         let mut telegram = state.telegram.write().await;
         *telegram = TelegramNotifier::new(
             new_config.telegram_bot_token.clone(),
             new_config.telegram_chat_id.clone(),
-        );
+        )
+        .with_notifications(notifications.clone());
     }
 
     if let Err(err) = persist_state(&state).await {
@@ -65,7 +67,8 @@ pub(super) async fn update_config(
         *state.telegram.write().await = TelegramNotifier::new(
             current_config.telegram_bot_token.clone(),
             current_config.telegram_chat_id.clone(),
-        );
+        )
+        .with_notifications(notifications);
         warn!(
             "⚠️ Không lưu được config xuống đĩa (đã rollback RAM): {}",
             err

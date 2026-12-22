@@ -98,9 +98,9 @@ pub const SESSION_BRIEF_AFTER_DAILY_MINUTES: i64 = 10;
 /// whole session.
 pub const SESSION_BRIEF_WINDOW_MINUTES: i64 = 20;
 
-/// The 07:00 VN Morning Daily View has no exchange open to anchor to, so its
+/// The 08:00 VN Morning Daily View has no exchange open to anchor to, so its
 /// briefing is fixed 10 minutes after the Daily slot.
-pub const MORNING_OPEN_HOUR_VN: u32 = 7;
+pub const MORNING_OPEN_HOUR_VN: u32 = 8;
 pub const MORNING_OPEN_MINUTE_VN: u32 = 0;
 
 /// Brief S/R uses the last 12h of M15 bars (current session) instead of the
@@ -124,7 +124,7 @@ pub fn brief_lead_minutes(daily_lead_minutes: i64) -> i64 {
 
 /// Trả về các briefing đang nằm trong cửa sổ gửi và chưa gửi.
 ///
-/// Morning is the fixed 07:10 VN follow-up to the 07:00 Daily View. London and
+/// Morning is the fixed 08:10 VN follow-up to the 08:00 Daily View. London and
 /// London uses its FX open 08:00 local; New York uses the NYSE open 09:30
 /// local, minus the configured brief lead, so they are DST-aware
 /// (London GMT/BST, New York EST/EDT). New York uses the same 09:30 NYSE
@@ -169,7 +169,7 @@ pub fn check_due_session_alerts(
 
         let open_utc = open_local.with_timezone(&Utc);
         let alert_utc = match session {
-            // Morning has no exchange open: Daily View at 07:15, brief 10m later.
+            // Morning has no exchange open: Daily View at 08:15, brief 10m later.
             TradingSession::Morning => {
                 open_utc
                     + Duration::minutes(
@@ -702,7 +702,7 @@ mod tests {
 
     /// M15 bars around the 3661 support on 2026-11-30 (indices are 15m slots
     /// from 00:00 UTC). Mirrors the production case: wicks test the same zone
-    /// on 02:00–03:00, 03:30–04:00 and 06:00–06:15, while 07:15 is still testing.
+    /// on 02:00–03:00, 03:30–04:00 and 06:00–06:15, while 08:15 is still testing.
     fn build_3661_series() -> Vec<Candle> {
         let mut lows = vec![3668.0; 30];
         let mut closes = vec![3670.0; 30];
@@ -741,16 +741,16 @@ mod tests {
     #[test]
     fn winter_alerts_use_standard_time() {
         let morning =
-            check_due_session_alerts(utc(2026, 11, 9, 0, 25), brief_lead_minutes(30), &[]);
+            check_due_session_alerts(utc(2026, 11, 9, 1, 25), brief_lead_minutes(30), &[]);
         assert_eq!(morning.len(), 1);
         assert_eq!(morning[0].session, TradingSession::Morning);
         assert_eq!(morning[0].dedup_key, "SESSION_MORNING_2026-11-09");
-        assert_eq!(morning[0].open_utc, utc(2026, 11, 9, 0, 0));
-        assert_eq!(morning[0].alert_utc, utc(2026, 11, 9, 0, 25));
-        assert_eq!(morning[0].open_vn_label, "07:00 VN (UTC+7)");
+        assert_eq!(morning[0].open_utc, utc(2026, 11, 9, 1, 0));
+        assert_eq!(morning[0].alert_utc, utc(2026, 11, 9, 1, 25));
+        assert_eq!(morning[0].open_vn_label, "08:00 VN (UTC+7)");
         assert!(morning[0]
             .open_local_label
-            .starts_with("07:00 Asia/Ho_Chi_Minh"));
+            .starts_with("08:00 Asia/Ho_Chi_Minh"));
 
         let london = check_due_session_alerts(utc(2026, 11, 9, 7, 55), brief_lead_minutes(30), &[]);
         assert_eq!(london.len(), 1);
@@ -794,7 +794,7 @@ mod tests {
     fn weekends_have_no_alerts() {
         // Thứ Bảy và Chủ Nhật, thử đúng giờ alert của cả ba phiên.
         for day in [14, 15] {
-            for (hour, minute) in [(0, 25), (7, 55), (14, 25)] {
+            for (hour, minute) in [(1, 25), (7, 55), (14, 25)] {
                 assert!(check_due_session_alerts(
                     utc(2026, 11, day, hour, minute),
                     brief_lead_minutes(30),
@@ -859,9 +859,9 @@ mod tests {
 
     #[test]
     fn morning_brief_follows_morning_daily() {
-        let daily = crate::daily_plan::current_slot_with_lead(utc(2026, 11, 9, 0, 25), 30);
-        let brief = check_due_session_alerts(utc(2026, 11, 9, 0, 25), brief_lead_minutes(30), &[]);
-        assert_eq!(daily.key, "2026-11-09:0700");
+        let daily = crate::daily_plan::current_slot_with_lead(utc(2026, 11, 9, 1, 25), 30);
+        let brief = check_due_session_alerts(utc(2026, 11, 9, 1, 25), brief_lead_minutes(30), &[]);
+        assert_eq!(daily.key, "2026-11-09:0800");
         assert_eq!(brief.len(), 1);
         assert_eq!(brief[0].session, TradingSession::Morning);
         assert!(brief[0].alert_utc > daily.generated_at);

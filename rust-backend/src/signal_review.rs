@@ -312,9 +312,9 @@ fn build_review_prompt(
         now,
         config.session_filter_enabled,
     ) {
-        "IN live session 07:00–05:00 VN"
+        "IN live session 08:00-05:00 VN"
     } else {
-        "OUTSIDE live session 07:00–05:00 VN"
+        "OUTSIDE live session 08:00-05:00 VN"
     };
 
     let context_lines = match context {
@@ -954,6 +954,9 @@ mod tests {
             candle_timestamp: 1,
             tp1_hit_candle_timestamp: None,
             is_simulated: false,
+            ledger_key: String::new(),
+            entry_reason: String::new(),
+            sl_reason: String::new(),
             confluence_score: 90,
             outcome_at: None,
             invalidation_price: None,
@@ -1254,7 +1257,7 @@ mod tests {
 
         assert!(prompt.contains("side=BUY"));
         assert!(prompt.contains("Upcoming High-Impact USD events: US Core CPI m/m"));
-        assert!(prompt.contains("IN live session 07:00–05:00 VN"));
+        assert!(prompt.contains("IN live session 08:00-05:00 VN"));
         assert!(prompt.contains("\"action\":\"BUY\"|"));
         assert!(prompt.contains("VETO-ONLY"));
     }

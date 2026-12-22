@@ -36,6 +36,13 @@ const HELP_TEXT: &str = "🤖 <b>XAUUSD Bot commands</b>\n\
 /// restart does not replay commands issued while the API was down.
 pub fn spawn_telegram_command_worker(state: AppState) {
     tokio::spawn(async move {
+        {
+            let telegram = state.telegram.read().await;
+            if telegram.dashboard_mode() {
+                info!("Telegram command worker skipped (dashboard notifications mode).");
+                return;
+            }
+        }
         info!("🤖 Telegram command worker đã khởi chạy.");
         let env_admin = env_admin_chat_id();
         let env_allowed_users = env_admin_user_ids();
@@ -167,7 +174,7 @@ async fn handle_update(
                 }
             }
             let reply = if result.market_closed {
-                "🌙 Thị trường đóng cửa cuối tuần — không gửi entry/trade alert. Weekend brief sẽ gửi lúc 07:00."
+                "🌙 Thị trường đóng cửa cuối tuần — không gửi entry/trade alert. Weekend brief sẽ gửi lúc 08:00."
             } else if result.was_active {
                 "Scanner đã bật sẵn — đã gửi lại scenario view."
             } else {
@@ -194,7 +201,7 @@ async fn handle_update(
             if PersistentStore::is_market_closed_weekend(Utc::now()) {
                 if let Err(err) = notifier
                     .send_html_message(
-                        "🌙 Thị trường đóng cửa cuối tuần — không gửi entry/scenario. Weekend brief sẽ gửi lúc 07:00.",
+                        "🌙 Thị trường đóng cửa cuối tuần — không gửi entry/scenario. Weekend brief sẽ gửi lúc 08:00.",
                     )
                     .await
                 {
@@ -222,7 +229,7 @@ async fn handle_update(
             if PersistentStore::is_market_closed_weekend(Utc::now()) {
                 if let Err(err) = notifier
                     .send_html_message(
-                        "🌙 Thị trường đóng cửa cuối tuần — không có market panorama. Weekend brief sẽ gửi lúc 07:00.",
+                        "🌙 Thị trường đóng cửa cuối tuần — không có market panorama. Weekend brief sẽ gửi lúc 08:00.",
                     )
                     .await
                 {
