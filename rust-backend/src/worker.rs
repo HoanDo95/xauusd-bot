@@ -36,7 +36,7 @@ use crate::session_alerts::evaluate_and_dispatch;
 use crate::signal_review::{review_blocks_signal, review_signal};
 use crate::signal_validation::validate_signal_levels;
 use crate::storage::PersistentStore;
-use crate::tracker::{evaluate_active_signals_with_recovery, PendingConfirmation};
+use crate::tracker::{evaluate_active_signals_with_sources, PendingConfirmation};
 use crate::trigger_journal::{record, regime_label, TriggerEvent, TriggerJournal};
 use crate::volume_delta::{compute_delta, delta_allows_signal};
 use chrono::{DateTime, Utc};
@@ -872,11 +872,19 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
             let fresh_candles = snapshot.candles;
             if !fresh_candles.is_empty() {
                 // Cập nhật TP1/TP2/SL cho các tín hiệu đang mở trước khi ghi đè nến.
+                // EXNESS signals use ONLY raw fresh Exness candles (same feed
+                // the live workers read), never fallback/other-provider candles.
+                let exness_track_owned =
+                    state
+                        .market_feed
+                        .fresh_exness_candles("M15", Timeframe::M15, 300);
                 let (updates, recovered_tp1) = {
                     let mut signals = state.signals.write().await;
-                    evaluate_active_signals_with_recovery(
+                    evaluate_active_signals_with_sources(
                         &mut signals,
                         &fresh_candles,
+                        &snapshot.source,
+                        exness_track_owned.as_deref(),
                         PendingConfirmation {
                             enabled: config.trigger_confirmation_enabled,
                             volume_ratio: config.quantum_volume_confirm_ratio,

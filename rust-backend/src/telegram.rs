@@ -128,13 +128,11 @@ impl TelegramNotifier {
         category: Option<&str>,
         text: &str,
         signal_id: Option<&str>,
-    ) -> bool {
+    ) -> Result<(), String> {
         if let Some(store) = &self.notifications {
-            store.push(channel, category, text, signal_id).await;
-            true
-        } else {
-            false
+            store.try_push(channel, category, text, signal_id).await?;
         }
+        Ok(())
     }
 
     /// Long-poll `getUpdates` for the command worker. Empty token is a no-op so
@@ -192,8 +190,8 @@ impl TelegramNotifier {
     /// Send one HTML-formatted message to the configured chat. Empty
     /// token/chat keeps the simulator behavior used by the rest of the bot.
     pub async fn send_html_message(&self, text: &str) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
-            store.push("primary", None, text, None).await;
+        if self.dashboard_mode() {
+            self.record_dashboard("primary", None, text, None).await?;
             return Ok(0);
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
@@ -238,9 +236,9 @@ impl TelegramNotifier {
     /// token. Used by the setup-alert fan-out so the primary channel and the
     /// optional secondary channel receive the same event.
     pub async fn send_html_message_to(&self, chat_id: &str, text: &str) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let channel = self.channel_for_chat(chat_id);
-            store.push(channel, None, text, None).await;
+            self.record_dashboard(channel, None, text, None).await?;
             return Ok(0);
         }
         if self.bot_token.is_empty() || chat_id.trim().is_empty() {
@@ -290,7 +288,7 @@ impl TelegramNotifier {
         text: &str,
         chat_ids: &[String],
     ) -> Result<Vec<(String, i64)>, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let mut sent = Vec::new();
             let mut seen: Vec<String> = Vec::new();
             for chat_id in chat_ids {
@@ -300,7 +298,7 @@ impl TelegramNotifier {
                 }
                 seen.push(trimmed.to_string());
                 let channel = self.channel_for_chat(trimmed);
-                store.push(channel, None, text, None).await;
+                self.record_dashboard(channel, None, text, None).await?;
                 sent.push((trimmed.to_string(), 0));
             }
             return Ok(sent);
@@ -346,14 +344,15 @@ impl TelegramNotifier {
         text: &str,
         extra_chat_ids: &[String],
     ) -> Result<Vec<(String, i64)>, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let mut targets: Vec<String> = Vec::new();
             if !self.chat_id.trim().is_empty() {
                 targets.push(self.chat_id.trim().to_string());
             }
             targets.extend(extra_chat_ids.iter().cloned());
             if targets.is_empty() {
-                store.push("primary", Some("setup"), text, None).await;
+                self.record_dashboard("primary", Some("setup"), text, None)
+                    .await?;
                 return Ok(Vec::new());
             }
             return self.send_html_message_to_chats(text, &targets).await;
@@ -465,11 +464,10 @@ impl TelegramNotifier {
         record: &NewsImpactRecord,
         stage: &str,
     ) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let text = Self::format_news_impact_message(record, stage);
-            store
-                .push("primary", Some("news_impact"), &text, None)
-                .await;
+            self.record_dashboard("primary", Some("news_impact"), &text, None)
+                .await?;
             return Ok(0);
         }
         let text = Self::format_news_impact_message(record, stage);
@@ -483,10 +481,11 @@ impl TelegramNotifier {
         stage: &str,
         chat_ids: &[String],
     ) -> Result<Vec<(String, i64)>, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let text = Self::format_news_impact_message(record, stage);
             if chat_ids.is_empty() {
-                store.push("scalp", Some("news_impact"), &text, None).await;
+                self.record_dashboard("scalp", Some("news_impact"), &text, None)
+                    .await?;
                 return Ok(vec![("scalp".to_string(), 0)]);
             }
             return self.send_html_message_to_chats(&text, chat_ids).await;
@@ -739,11 +738,10 @@ impl TelegramNotifier {
     }
 
     pub async fn send_signal_alert(&self, signal: &Signal) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let message_text = Self::format_signal_message(signal);
-            store
-                .push("primary", Some("signal"), &message_text, Some(&signal.id))
-                .await;
+            self.record_dashboard("primary", Some("signal"), &message_text, Some(&signal.id))
+                .await?;
             return Ok(0);
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
@@ -838,11 +836,10 @@ impl TelegramNotifier {
     /// Gửi cảnh báo phân kỳ RSI. Token/Chat trống = simulator thành công (Ok(1001)).
     /// Hàm này không đụng tới quota hay danh sách tín hiệu giao dịch.
     pub async fn send_divergence_alert(&self, alert: &DivergenceAlert) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let message_text = Self::format_divergence_message(alert);
-            store
-                .push("primary", Some("divergence"), &message_text, None)
-                .await;
+            self.record_dashboard("primary", Some("divergence"), &message_text, None)
+                .await?;
             return Ok(0);
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
@@ -1133,11 +1130,10 @@ impl TelegramNotifier {
         price: f64,
         distance: f64,
     ) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let message_text = Self::format_setup_watching_message(scenario, price, distance);
-            store
-                .push("primary", Some("setup"), &message_text, None)
-                .await;
+            self.record_dashboard("primary", Some("setup"), &message_text, None)
+                .await?;
             return Ok(0);
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
@@ -1452,12 +1448,11 @@ impl TelegramNotifier {
         data_as_of: &str,
         carry_note: Option<&str>,
     ) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let message_text =
                 Self::format_daily_view_message(outlook, slot, data_as_of, carry_note);
-            store
-                .push("primary", Some("daily_view"), &message_text, None)
-                .await;
+            self.record_dashboard("primary", Some("daily_view"), &message_text, None)
+                .await?;
             return Ok(0);
         }
         let message_text = Self::format_daily_view_message(outlook, slot, data_as_of, carry_note);
@@ -1474,16 +1469,14 @@ impl TelegramNotifier {
         carry_note: Option<&str>,
         extra_chat_ids: &[String],
     ) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let message_text =
                 Self::format_daily_view_message(outlook, slot, data_as_of, carry_note);
-            store
-                .push("primary", Some("daily_view"), &message_text, None)
-                .await;
+            self.record_dashboard("primary", Some("daily_view"), &message_text, None)
+                .await?;
             if daily_view_is_actionable(outlook) && !extra_chat_ids.is_empty() {
-                store
-                    .push("scalp", Some("daily_view"), &message_text, None)
-                    .await;
+                self.record_dashboard("scalp", Some("daily_view"), &message_text, None)
+                    .await?;
             }
             return Ok(0);
         }
@@ -1507,12 +1500,11 @@ impl TelegramNotifier {
         data_as_of: &str,
         carry_note: Option<&str>,
     ) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let message_text =
                 Self::format_daily_view_no_plan(slot, reason, data_as_of, carry_note);
-            store
-                .push("primary", Some("daily_view"), &message_text, None)
-                .await;
+            self.record_dashboard("primary", Some("daily_view"), &message_text, None)
+                .await?;
             return Ok(0);
         }
         let message_text = Self::format_daily_view_no_plan(slot, reason, data_as_of, carry_note);
@@ -1524,11 +1516,10 @@ impl TelegramNotifier {
         scenario: &Scenario,
         candle_close: f64,
     ) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let message_text = Self::format_action_trigger_message(scenario, candle_close);
-            store
-                .push("primary", Some("setup"), &message_text, None)
-                .await;
+            self.record_dashboard("primary", Some("setup"), &message_text, None)
+                .await?;
             return Ok(0);
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
@@ -1935,11 +1926,10 @@ impl TelegramNotifier {
         events: &[EconomicEvent],
         report: &DailyMacroReport,
     ) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let message_text = Self::format_daily_plan(live_view, scenarios, events, report);
-            store
-                .push("primary", Some("daily_plan"), &message_text, None)
-                .await;
+            self.record_dashboard("primary", Some("daily_plan"), &message_text, None)
+                .await?;
             return Ok(0);
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
@@ -1994,15 +1984,13 @@ impl TelegramNotifier {
         report: &DailyMacroReport,
         extra_chat_ids: &[String],
     ) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let message_text = Self::format_daily_plan(live_view, scenarios, events, report);
-            store
-                .push("primary", Some("daily_plan"), &message_text, None)
-                .await;
+            self.record_dashboard("primary", Some("daily_plan"), &message_text, None)
+                .await?;
             if scenarios_are_actionable(scenarios) && !extra_chat_ids.is_empty() {
-                store
-                    .push("scalp", Some("daily_plan"), &message_text, None)
-                    .await;
+                self.record_dashboard("scalp", Some("daily_plan"), &message_text, None)
+                    .await?;
             }
             return Ok(0);
         }
@@ -2150,11 +2138,10 @@ impl TelegramNotifier {
         events: &[EconomicEvent],
         report: &DailyMacroReport,
     ) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let message_text = Self::format_weekend_brief(live_view, scenarios, events, report);
-            store
-                .push("primary", Some("weekend_brief"), &message_text, None)
-                .await;
+            self.record_dashboard("primary", Some("weekend_brief"), &message_text, None)
+                .await?;
             return Ok(0);
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
@@ -2206,11 +2193,10 @@ impl TelegramNotifier {
         live_view: &serde_json::Value,
         scenarios: &ScenarioResponse,
     ) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let message_text = Self::format_scenario_summary(live_view, scenarios);
-            store
-                .push("primary", Some("scenario"), &message_text, None)
-                .await;
+            self.record_dashboard("primary", Some("scenario"), &message_text, None)
+                .await?;
             return Ok(0);
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
@@ -2263,15 +2249,13 @@ impl TelegramNotifier {
         scenarios: &ScenarioResponse,
         extra_chat_ids: &[String],
     ) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let message_text = Self::format_scenario_summary(live_view, scenarios);
-            store
-                .push("primary", Some("scenario"), &message_text, None)
-                .await;
+            self.record_dashboard("primary", Some("scenario"), &message_text, None)
+                .await?;
             if scenarios_are_actionable(scenarios) && !extra_chat_ids.is_empty() {
-                store
-                    .push("scalp", Some("scenario"), &message_text, None)
-                    .await;
+                self.record_dashboard("scalp", Some("scenario"), &message_text, None)
+                    .await?;
             }
             return Ok(0);
         }
@@ -2899,11 +2883,10 @@ impl TelegramNotifier {
     /// Gửi AI Entry Check thủ công tới Telegram. Token/Chat trống = simulator
     /// thành công. Không đụng quota, tín hiệu hay trạng thái giao dịch.
     pub async fn send_entry_check(&self, result: &EntryCheckResult) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let message_text = Self::format_entry_check(result);
-            store
-                .push("primary", Some("entry_check"), &message_text, None)
-                .await;
+            self.record_dashboard("primary", Some("entry_check"), &message_text, None)
+                .await?;
             return Ok(0);
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
@@ -2956,11 +2939,10 @@ impl TelegramNotifier {
         scenarios: &ScenarioResponse,
         live_view: &serde_json::Value,
     ) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let message_text = Self::format_ai_market_brief(decision, scenarios, live_view);
-            store
-                .push("primary", Some("ai_brief"), &message_text, None)
-                .await;
+            self.record_dashboard("primary", Some("ai_brief"), &message_text, None)
+                .await?;
             return Ok(0);
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
@@ -3014,19 +2996,17 @@ impl TelegramNotifier {
         live_view: &serde_json::Value,
         extra_chat_ids: &[String],
     ) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let message_text = Self::format_ai_market_brief(decision, scenarios, live_view);
-            store
-                .push("primary", Some("ai_brief"), &message_text, None)
-                .await;
+            self.record_dashboard("primary", Some("ai_brief"), &message_text, None)
+                .await?;
             let actionable = matches!(
                 decision.action.trim().to_uppercase().as_str(),
                 "BUY" | "SELL"
             ) || scenarios_are_actionable(scenarios);
             if actionable && !extra_chat_ids.is_empty() {
-                store
-                    .push("scalp", Some("ai_brief"), &message_text, None)
-                    .await;
+                self.record_dashboard("scalp", Some("ai_brief"), &message_text, None)
+                    .await?;
             }
             return Ok(0);
         }
@@ -3181,11 +3161,10 @@ impl TelegramNotifier {
 
     /// Gửi briefing trước phiên tới Telegram. Token/Chat trống = dry-run thành công.
     pub async fn send_session_alert(&self, briefing: &SessionBriefing) -> Result<i64, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let message_text = Self::format_session_alert(briefing);
-            store
-                .push("primary", Some("session"), &message_text, None)
-                .await;
+            self.record_dashboard("primary", Some("session"), &message_text, None)
+                .await?;
             return Ok(0);
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
@@ -3354,11 +3333,10 @@ impl TelegramNotifier {
         if signal.status == SignalStatus::Active {
             return Ok(1001);
         }
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let text = Self::format_outcome_message(signal);
-            store
-                .push("primary", Some("outcome"), &text, Some(&signal.id))
-                .await;
+            self.record_dashboard("primary", Some("outcome"), &text, Some(&signal.id))
+                .await?;
             return Ok(0);
         }
         if signal.status == SignalStatus::Active {
@@ -3459,11 +3437,10 @@ impl TelegramNotifier {
         signal: &Signal,
         chat_ids: &[String],
     ) -> Result<Vec<(String, i64)>, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let text = Self::format_swing_view_signal_message(signal);
-            store
-                .push("scalp", Some("signal"), &text, Some(&signal.id))
-                .await;
+            self.record_dashboard("scalp", Some("signal"), &text, Some(&signal.id))
+                .await?;
             return Ok(vec![("scalp".to_string(), 0)]);
         }
         if chat_ids.is_empty() {
@@ -3480,11 +3457,10 @@ impl TelegramNotifier {
         citation: &str,
         chat_ids: &[String],
     ) -> Result<Vec<(String, i64)>, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let text = Self::format_rsi50_swing_signal_message(signal, citation);
-            store
-                .push("scalp", Some("signal"), &text, Some(&signal.id))
-                .await;
+            self.record_dashboard("scalp", Some("signal"), &text, Some(&signal.id))
+                .await?;
             return Ok(vec![("scalp".to_string(), 0)]);
         }
         if chat_ids.is_empty() {
@@ -3501,11 +3477,10 @@ impl TelegramNotifier {
         citation: &str,
         chat_ids: &[String],
     ) -> Result<Vec<(String, i64)>, String> {
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let text = Self::format_daily_signal_message(signal, citation);
-            store
-                .push("scalp", Some("signal"), &text, Some(&signal.id))
-                .await;
+            self.record_dashboard("scalp", Some("signal"), &text, Some(&signal.id))
+                .await?;
             return Ok(vec![("scalp".to_string(), 0)]);
         }
         if chat_ids.is_empty() {
@@ -3524,11 +3499,10 @@ impl TelegramNotifier {
         if signal.status == SignalStatus::Active {
             return Ok(Vec::new());
         }
-        if let Some(store) = &self.notifications {
+        if self.dashboard_mode() {
             let text = Self::format_outcome_message(signal);
-            store
-                .push("scalp", Some("outcome"), &text, Some(&signal.id))
-                .await;
+            self.record_dashboard("scalp", Some("outcome"), &text, Some(&signal.id))
+                .await?;
             return Ok(vec![("scalp".to_string(), 0)]);
         }
         if signal.status == SignalStatus::Active || chat_ids.is_empty() {
@@ -3549,6 +3523,14 @@ impl TelegramNotifier {
             ✅ Kết nối Telegram Bot API thành công!\n\
             Hệ thống phân tích XAU/USD M15/H1 đã sẵn sàng quét tín hiệu và tự động gửi cảnh báo.";
 
+        if self.dashboard_mode() {
+            self.record_dashboard("primary", None, text, None).await?;
+            return Ok(
+                "Đã lưu thông báo test vào Dashboard (dashboard-only) — không gửi Telegram thật."
+                    .to_string(),
+            );
+        }
+
         let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
         let payload = json!({
             "chat_id": self.chat_id,
@@ -3565,7 +3547,7 @@ impl TelegramNotifier {
                     Err(format!("Lỗi từ Telegram API: {}", err))
                 }
             }
-            Err(e) => Err(format!("Lỗi kết nối mạng: {}", e.without_url())),
+            Err(e) => Err(format!("L?i k?t n?i m?ng: {}", e.without_url())),
         }
     }
 }
@@ -5504,5 +5486,53 @@ mod tests {
         let message = TelegramNotifier::format_news_impact_message(&record, "15m");
         assert!(message.contains("Core CPI &lt;m/m&gt; &amp; revisions"));
         assert!(message.contains("SƠ BỘ +15m"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_send_signal_fails_when_notification_store_cannot_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory path cannot be opened as a JSONL file, so persistence fails.
+        let store = Arc::new(NotificationStore::new(dir.path()));
+        let notifier = TelegramNotifier::new("invalid-token".to_string(), "123".to_string())
+            .with_notifications(store);
+        let result = notifier.send_signal_alert(&sample_signal()).await;
+        assert!(
+            result.is_err(),
+            "dashboard Telegram send must not report success when notification was not saved"
+        );
+    }
+
+    #[tokio::test]
+    async fn dashboard_test_ping_persists_internal_notification_without_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notifications.jsonl");
+        let store = Arc::new(NotificationStore::new(&path));
+        let notifier = TelegramNotifier::new("invalid-token".to_string(), "123".to_string())
+            .with_notifications(store.clone());
+        let result = notifier.send_test_ping().await;
+        assert!(
+            result.is_ok(),
+            "dashboard test ping should persist internally, got: {result:?}"
+        );
+        let list = store.list(None, None, false, None, 10).await;
+        assert_eq!(list.total, 1, "test ping must be stored internally");
+        let reloaded = NotificationStore::new(&path);
+        assert_eq!(reloaded.list(None, None, false, None, 10).await.total, 1);
+    }
+
+    #[tokio::test]
+    async fn dashboard_test_ping_fails_when_notification_store_cannot_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(NotificationStore::new(dir.path()));
+        let notifier = TelegramNotifier::new("invalid-token".to_string(), "123".to_string())
+            .with_notifications(store);
+        let result = notifier.send_test_ping().await;
+        match result {
+            Ok(_) => panic!("test ping must not succeed when internal persistence fails"),
+            Err(err) => assert!(
+                err.to_lowercase().contains("không lưu"),
+                "error should mention internal persistence failure, got: {err}"
+            ),
+        }
     }
 }

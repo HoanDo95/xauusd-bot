@@ -925,6 +925,26 @@ impl MarketDataFeed {
         Some(snapshot)
     }
 
+    /// Closed M15 candles from the fresh Exness feed only. Never falls back to
+    /// another provider; callers use `None` to skip rather than mix price feeds.
+    pub fn fresh_exness_candles(
+        &self,
+        label: &str,
+        timeframe: Timeframe,
+        limit: usize,
+    ) -> Option<Vec<Candle>> {
+        let file = load_exness_file(&self.exness_path)?;
+        if !file.is_fresh(Utc::now(), EXNESS_MAX_AGE_SECS) {
+            return None;
+        }
+        let candles = exness_candles(&file, label, timeframe, limit);
+        if candles.is_empty() {
+            None
+        } else {
+            Some(candles)
+        }
+    }
+
     fn exness_htf_candles(
         &self,
         label: &str,

@@ -204,6 +204,59 @@ pub(crate) fn evaluate_active_signals_with_recovery(
     candles: &[Candle],
     confirmation: PendingConfirmation,
 ) -> (Vec<Signal>, bool) {
+    evaluate_active_signals_with_recovery_matching(signals, candles, confirmation, |_| true)
+}
+
+/// Evaluate active signals against the candles of their own price source:
+/// EXNESS-sourced signals use only `exness_candles` (never the scanner's
+/// fallback/other provider candles); other signals use `primary_candles` only
+/// when their recorded source matches `primary_source` (or is empty legacy).
+pub(crate) fn evaluate_active_signals_with_sources(
+    signals: &mut [Signal],
+    primary_candles: &[Candle],
+    primary_source: &str,
+    exness_candles: Option<&[Candle]>,
+    confirmation: PendingConfirmation,
+) -> (Vec<Signal>, bool) {
+    let exness_source = crate::exness_feed::SOURCE_EXNESS;
+    let (mut updates, recovered_tp1) = match exness_candles.filter(|c| !c.is_empty()) {
+        Some(candles) => evaluate_active_signals_with_recovery_matching(
+            signals,
+            candles,
+            confirmation,
+            |signal| {
+                signal
+                    .data_source
+                    .trim()
+                    .eq_ignore_ascii_case(exness_source)
+            },
+        ),
+        None => (Vec::new(), false),
+    };
+    let primary_source = primary_source.trim();
+    let (mut primary_updates, recovered_primary) = evaluate_active_signals_with_recovery_matching(
+        signals,
+        primary_candles,
+        confirmation,
+        |signal| {
+            let source = signal.data_source.trim();
+            !source.eq_ignore_ascii_case(exness_source)
+                && (source.is_empty() || source.eq_ignore_ascii_case(primary_source))
+        },
+    );
+    updates.append(&mut primary_updates);
+    (updates, recovered_tp1 || recovered_primary)
+}
+
+fn evaluate_active_signals_with_recovery_matching<F>(
+    signals: &mut [Signal],
+    candles: &[Candle],
+    confirmation: PendingConfirmation,
+    include: F,
+) -> (Vec<Signal>, bool)
+where
+    F: Fn(&Signal) -> bool,
+{
     const MAX_FILL_CANDLES: usize = 8;
 
     if candles.is_empty() {
@@ -214,6 +267,9 @@ pub(crate) fn evaluate_active_signals_with_recovery(
     let mut recovered_tp1 = false;
 
     for signal in signals.iter_mut() {
+        if !include(signal) {
+            continue;
+        }
         // RSI50 Swing is managed by its own worker so a runner stop after TP1
         // books TP1 (+2R) instead of turning into a full -1R stop.
         if signal.dedup_key.starts_with("RSI50SWING_") {
@@ -1195,5 +1251,76 @@ mod tests {
         assert_eq!(stats.closed, 1);
         assert_eq!(stats.net_r, -0.3);
         assert_eq!(stats.avg_r, -0.3);
+    }
+
+    #[test]
+    fn price_source_tracker_never_uses_primary_fallback_candles_for_exness_signal() {
+        let mut exness = signal(SignalType::Buy, 100.0, 90.0, 110.0, 120.0, 1);
+        exness.data_source = crate::exness_feed::SOURCE_EXNESS.to_string();
+        let mut primary = signal(SignalType::Buy, 100.0, 90.0, 110.0, 120.0, 1);
+        primary.data_source = "BINANCE_PAXG".to_string();
+
+        // Primary candles would hit SL; Exness candles stay safe.
+        let primary_candles = vec![candle(2, 100.0, 105.0, 80.0, 99.0)];
+        let exness_candles = vec![candle(2, 100.0, 105.0, 95.0, 101.0)];
+        let mut signals = vec![exness, primary];
+        let (updates, _) = evaluate_active_signals_with_sources(
+            &mut signals,
+            &primary_candles,
+            "BINANCE_PAXG",
+            Some(&exness_candles),
+            PendingConfirmation::default(),
+        );
+        assert_eq!(
+            signals[0].status,
+            SignalStatus::Active,
+            "EXNESS signal must not be stopped by fallback-primary candles"
+        );
+        assert_eq!(
+            signals[1].status,
+            SignalStatus::StopLossHit,
+            "non-EXNESS signal still uses its matching primary candles"
+        );
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].id, signals[1].id);
+    }
+
+    #[test]
+    fn exness_signal_stays_untouched_when_exness_candles_unavailable() {
+        let mut exness = signal(SignalType::Buy, 100.0, 90.0, 110.0, 120.0, 1);
+        exness.data_source = crate::exness_feed::SOURCE_EXNESS.to_string();
+        let primary_candles = vec![candle(2, 100.0, 105.0, 80.0, 99.0)];
+        let mut signals = vec![exness];
+        let (updates, recovered) = evaluate_active_signals_with_sources(
+            &mut signals,
+            &primary_candles,
+            "TWELVEDATA",
+            None,
+            PendingConfirmation::default(),
+        );
+        assert_eq!(signals[0].status, SignalStatus::Active);
+        assert!(updates.is_empty());
+        assert!(!recovered);
+    }
+
+    #[test]
+    fn exness_signal_updates_from_exness_candles_and_legacy_uses_primary() {
+        let mut exness = signal(SignalType::Buy, 100.0, 90.0, 110.0, 120.0, 1);
+        exness.data_source = crate::exness_feed::SOURCE_EXNESS.to_string();
+        let mut legacy = signal(SignalType::Buy, 100.0, 90.0, 110.0, 120.0, 1);
+        legacy.data_source = String::new();
+        let primary_candles = vec![candle(2, 100.0, 105.0, 80.0, 99.0)];
+        let exness_candles = vec![candle(2, 100.0, 121.0, 99.0, 120.0)];
+        let mut signals = vec![exness, legacy];
+        let (updates, _) = evaluate_active_signals_with_sources(
+            &mut signals,
+            &primary_candles,
+            "TWELVEDATA",
+            Some(&exness_candles),
+            PendingConfirmation::default(),
+        );
+        assert_eq!(signals[0].status, SignalStatus::Target2Hit);
+        assert_eq!(signals[1].status, SignalStatus::StopLossHit);
+        assert_eq!(updates.len(), 2);
     }
 }

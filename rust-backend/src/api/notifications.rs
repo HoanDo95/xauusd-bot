@@ -4,12 +4,16 @@ use super::AppState;
 use crate::notifications::NotificationList;
 use axum::{
     extract::{Query, State},
-    response::sse::{Event, KeepAlive, Sse},
+    http::StatusCode,
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse,
+    },
     Json,
 };
 use futures_util::stream::unfold;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::convert::Infallible;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -52,23 +56,38 @@ pub(super) struct MarkReadRequest {
 pub(super) async fn mark_notifications_read(
     State(state): State<AppState>,
     Json(request): Json<MarkReadRequest>,
-) -> Json<Value> {
+) -> impl IntoResponse {
     let ids = if request.ids.is_empty() {
         None
     } else {
         Some(request.ids.as_slice())
     };
     let all = request.all || ids.is_none();
-    let updated = state
+    let updated = match state
         .notifications
         .mark_read(ids, request.channel.as_deref(), all)
-        .await;
+        .await
+    {
+        Ok(updated) => updated,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "status": "error",
+                    "message": err
+                })),
+            );
+        }
+    };
     let list = state.notifications.list(None, None, false, None, 1).await;
-    Json(json!({
-        "status": "ok",
-        "updated": updated,
-        "unread": list.unread,
-    }))
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "updated": updated,
+            "unread": list.unread,
+        })),
+    )
 }
 
 #[derive(Debug, Deserialize)]

@@ -42,7 +42,8 @@ pub(super) async fn trigger_test_telegram(
         );
     }
 
-    let notifier = TelegramNotifier::new(token, chat_id);
+    let notifier =
+        TelegramNotifier::new(token, chat_id).with_notifications(state.notifications.clone());
     match notifier.send_test_ping().await {
         Ok(message) => (
             StatusCode::OK,
@@ -123,7 +124,7 @@ pub(super) async fn send_signal_telegram(
     let notifier = if token == config.telegram_bot_token && chat_id == config.telegram_chat_id {
         state.telegram.read().await.clone()
     } else {
-        TelegramNotifier::new(token, chat_id)
+        TelegramNotifier::new(token, chat_id).with_notifications(state.notifications.clone())
     };
 
     match notifier.send_signal_alert(&signal).await {

@@ -92,14 +92,14 @@ impl NotificationStore {
         self.tx.subscribe()
     }
 
-    /// Record one HTML/text alert on a channel. `channel` is normalized to
-    /// `primary` or `scalp`; `category_hint` overrides keyword inference.
-    pub async fn push(
+    /// Build a notification record without mutating/persisting it.
+    fn build_record(
         &self,
         channel: &str,
         category_hint: Option<&str>,
         html: &str,
         signal_id: Option<&str>,
+        title_override: Option<&str>,
     ) -> NotificationRecord {
         let channel = normalize_channel(channel);
         let (body, first_line) = html_to_plain(html);
@@ -107,14 +107,20 @@ impl NotificationStore {
             .map(str::to_string)
             .unwrap_or_else(|| infer_category(&body));
         let severity = infer_severity(&category, &body);
-        let title = if first_line.is_empty() {
-            category_title(&category).to_string()
-        } else {
-            truncate_chars(&first_line, 120)
-        };
+        let title = title_override
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| truncate_chars(value, 120))
+            .unwrap_or_else(|| {
+                if first_line.is_empty() {
+                    category_title(&category).to_string()
+                } else {
+                    truncate_chars(&first_line, 120)
+                }
+            });
         let now = Utc::now();
         let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let record = NotificationRecord {
+        NotificationRecord {
             id: format!("NOTIF-{}-{}", now.timestamp_millis(), seq),
             created_at: now,
             channel,
@@ -124,31 +130,94 @@ impl NotificationStore {
             body,
             signal_id: signal_id.map(str::to_string),
             read: false,
-        };
+        }
+    }
 
-        {
-            let mut inner = self.inner.write().await;
-            inner.records.push(record.clone());
-            if inner.records.len() > MAX_NOTIFICATIONS + 200 {
-                let start = inner.records.len() - MAX_NOTIFICATIONS;
-                inner.records.drain(0..start);
-                let snapshot = inner.records.clone();
-                let path = self.path.clone();
-                let _ = tokio::task::spawn_blocking(move || rewrite_atomic(&path, &snapshot)).await;
-            } else {
-                let line = serde_json::to_string(&record).unwrap_or_default();
-                let path = self.path.clone();
-                let needs_compact = append_line(&path, &line);
-                if needs_compact {
-                    let snapshot = inner.records.clone();
-                    let path2 = self.path.clone();
-                    let _ = tokio::task::spawn_blocking(move || rewrite_atomic(&path2, &snapshot))
-                        .await;
+    /// Persist + store one record while holding the store's write lock across
+    /// the file operation so concurrent mutations can never overwrite it.
+    async fn persist_and_store(
+        &self,
+        record: NotificationRecord,
+    ) -> Result<NotificationRecord, String> {
+        let line =
+            serde_json::to_string(&record).map_err(|e| format!("serialize notification: {e}"))?;
+        let mut inner = self.inner.write().await;
+        inner.records.push(record.clone());
+        let mut compact_snapshot: Option<Vec<NotificationRecord>> = None;
+        if inner.records.len() > MAX_NOTIFICATIONS + 200 {
+            let start = inner.records.len() - MAX_NOTIFICATIONS;
+            inner.records.drain(0..start);
+            compact_snapshot = Some(inner.records.clone());
+        }
+        let persist_result = if let Some(snapshot) = compact_snapshot {
+            let path = self.path.clone();
+            tokio::task::spawn_blocking(move || rewrite_atomic(&path, &snapshot))
+                .await
+                .map_err(|e| format!("join rewrite: {e}"))?
+        } else {
+            let path = self.path.clone();
+            let append_result =
+                tokio::task::spawn_blocking(move || append_line_result(&path, &line))
+                    .await
+                    .map_err(|e| format!("join append: {e}"))?;
+            match append_result {
+                Ok(needs_compact) => {
+                    if needs_compact {
+                        let snapshot = inner.records.clone();
+                        let path = self.path.clone();
+                        tokio::task::spawn_blocking(move || rewrite_atomic(&path, &snapshot))
+                            .await
+                            .map_err(|e| format!("join compact: {e}"))?
+                    } else {
+                        Ok(())
+                    }
                 }
+                Err(err) => Err(err),
+            }
+        };
+        if let Err(err) = persist_result {
+            if let Some(position) = inner.records.iter().rposition(|item| item.id == record.id) {
+                inner.records.remove(position);
+            }
+            return Err(format!("Không lưu được thông báo nội bộ: {err}"));
+        }
+        drop(inner);
+        let _ = self.tx.send(record.clone());
+        Ok(record)
+    }
+
+    /// Fallible push used by Telegram/dashboard paths that report delivery
+    /// success to the user: an error means the message was NOT stored.
+    pub async fn try_push(
+        &self,
+        channel: &str,
+        category_hint: Option<&str>,
+        html: &str,
+        signal_id: Option<&str>,
+    ) -> Result<NotificationRecord, String> {
+        let record = self.build_record(channel, category_hint, html, signal_id, None);
+        self.persist_and_store(record).await
+    }
+
+    /// Record one HTML/text alert on a channel. `channel` is normalized to
+    /// `primary` or `scalp`; `category_hint` overrides keyword inference.
+    /// Best-effort compatibility wrapper (logs persistence failure).
+    pub async fn push(
+        &self,
+        channel: &str,
+        category_hint: Option<&str>,
+        html: &str,
+        signal_id: Option<&str>,
+    ) -> NotificationRecord {
+        let record = self.build_record(channel, category_hint, html, signal_id, None);
+        let fallback = record.clone();
+        match self.persist_and_store(record).await {
+            Ok(record) => record,
+            Err(err) => {
+                warn!("⚠️ [Notifications] {}", err);
+                fallback
             }
         }
-        let _ = self.tx.send(record.clone());
-        record
     }
 
     pub async fn list(
@@ -222,12 +291,15 @@ impl NotificationStore {
     }
 
     /// Mark notifications read by explicit ids and/or by channel/all.
+    ///
+    /// The write lock is held across the file rewrite so a concurrent `push`
+    /// cannot append a new record between snapshot creation and rename.
     pub async fn mark_read(
         &self,
         ids: Option<&[String]>,
         channel: Option<&str>,
         all: bool,
-    ) -> usize {
+    ) -> Result<usize, String> {
         let channel_filter = channel
             .map(str::trim)
             .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("all"))
@@ -254,12 +326,18 @@ impl NotificationStore {
         if updated > 0 {
             let snapshot = inner.records.clone();
             let path = self.path.clone();
-            drop(inner);
-            let _ = tokio::task::spawn_blocking(move || rewrite_atomic(&path, &snapshot)).await;
+            let result = tokio::task::spawn_blocking(move || rewrite_atomic(&path, &snapshot))
+                .await
+                .map_err(|e| format!("join mark-read rewrite: {e}"))?;
+            if let Err(err) = result {
+                return Err(format!("Không lưu được trạng thái đã đọc: {err}"));
+            }
         }
-        updated
+        Ok(updated)
     }
 
+    /// Plain-text wrapper used by workers/notifiers. Keeps the legacy signature
+    /// but persists the explicit title in a single locked write.
     pub async fn push_plain(
         &self,
         channel: &str,
@@ -269,28 +347,15 @@ impl NotificationStore {
         signal_id: Option<&str>,
     ) -> NotificationRecord {
         let html = format!("<b>{}</b>\n{}", escape_plain(title), body);
-        let mut record = self.push(channel, Some(category), &html, signal_id).await;
-        if !title.trim().is_empty() {
-            record.title = truncate_chars(title.trim(), 120);
-        }
-        // Persist the explicit title by rewriting the last line is overkill; the
-        // explicit title only matters for callers that pass a structured title,
-        // so update in memory + rewrite atomically.
-        {
-            let mut inner = self.inner.write().await;
-            if let Some(last) = inner.records.last_mut() {
-                if last.id == record.id {
-                    last.title = record.title.clone();
-                }
+        let record = self.build_record(channel, Some(category), &html, signal_id, Some(title));
+        let fallback = record.clone();
+        match self.persist_and_store(record).await {
+            Ok(record) => record,
+            Err(err) => {
+                warn!("⚠️ [Notifications] {}", err);
+                fallback
             }
-            let snapshot = inner.records.clone();
-            let path = self.path.clone();
-            drop(inner);
-            let _ = tokio::task::spawn_blocking(move || rewrite_atomic(&path, &snapshot)).await;
         }
-        // Broadcast the corrected record.
-        let _ = self.tx.send(record.clone());
-        record
     }
 }
 
@@ -325,50 +390,44 @@ fn load_records(path: &Path) -> Vec<NotificationRecord> {
         .collect()
 }
 
-fn append_line(path: &Path, line: &str) -> bool {
+fn append_line_result(path: &Path, line: &str) -> Result<bool, String> {
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|err| format!("create data dir: {err}"))?;
     }
-    let write_result = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-        .and_then(|mut file| {
-            file.write_all(line.as_bytes())?;
-            file.write_all(b"\n")?;
-            file.flush()
-        });
-    if let Err(err) = write_result {
-        warn!(
-            "⚠️ [Notifications] Không ghi được {}: {}",
-            path.display(),
-            err
-        );
-        return false;
-    }
-    fs::metadata(path)
+        .map_err(|err| format!("open {}: {err}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .and_then(|_| file.write_all(b"\n"))
+        .and_then(|_| file.flush())
+        .map_err(|err| format!("append {}: {err}", path.display()))?;
+    Ok(fs::metadata(path)
         .map(|meta| meta.len() > COMPACT_BYTES)
-        .unwrap_or(false)
+        .unwrap_or(false))
 }
 
-fn rewrite_atomic(path: &Path, records: &[NotificationRecord]) {
+fn rewrite_atomic(path: &Path, records: &[NotificationRecord]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|err| format!("create data dir: {err}"))?;
     }
     let mut payload = String::new();
     for record in records {
-        if let Ok(line) = serde_json::to_string(record) {
-            payload.push_str(&line);
-            payload.push('\n');
-        }
+        let line = serde_json::to_string(record)
+            .map_err(|err| format!("serialize notification record: {err}"))?;
+        payload.push_str(&line);
+        payload.push('\n');
     }
     let seq = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("jsonl.tmp.{}.{}", std::process::id(), seq));
-    if fs::write(&tmp, payload.as_bytes()).is_ok() {
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
+    fs::write(&tmp, payload.as_bytes())
+        .map_err(|err| format!("write tmp {}: {err}", tmp.display()))?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("rename {}: {err}", path.display()));
     }
+    Ok(())
 }
 
 /// Convert Telegram-flavoured HTML into readable plain text; returns
@@ -613,11 +672,17 @@ mod tests {
         let b = store
             .push("scalp", Some("signal"), "<b>Signal B</b>\nBody", None)
             .await;
-        assert_eq!(store.mark_read(Some(&[a.id.clone()]), None, false).await, 1);
+        assert_eq!(
+            store
+                .mark_read(Some(&[a.id.clone()]), None, false)
+                .await
+                .unwrap(),
+            1
+        );
         let list = store.list(None, None, false, None, 50).await;
         assert_eq!(list.unread.primary, 0);
         assert_eq!(list.unread.scalp, 1);
-        assert_eq!(store.mark_read(None, Some("scalp"), true).await, 1);
+        assert_eq!(store.mark_read(None, Some("scalp"), true).await.unwrap(), 1);
         let list = store.list(None, None, false, None, 50).await;
         assert_eq!(list.unread.total, 0);
         assert!(list.items.iter().all(|record| record.read));
@@ -626,5 +691,77 @@ mod tests {
         assert_eq!(list.unread.total, 0);
         assert_eq!(list.items.len(), 2);
         assert_ne!(a.id, b.id);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mark_read_does_not_drop_concurrent_pushes() {
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        let path = temp_path("mark-concurrent");
+        let store = Arc::new(NotificationStore::new(&path));
+        // A large snapshot makes the atomic rewrite slow enough for a push to
+        // land between mark_read dropping its lock and renaming the file.
+        let body = "x".repeat(3000);
+        for i in 0..1200 {
+            store
+                .push(
+                    "primary",
+                    Some("signal"),
+                    &format!("<b>Seed {i}</b>\n{body}"),
+                    None,
+                )
+                .await;
+        }
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mark_store = store.clone();
+        let mark_barrier = barrier.clone();
+        let mark_task = tokio::spawn(async move {
+            mark_barrier.wait().await;
+            let _ = mark_store.mark_read(None, None, true).await;
+        });
+        let push_store = store.clone();
+        let push_barrier = barrier.clone();
+        let push_task = tokio::spawn(async move {
+            push_barrier.wait().await;
+            for i in 0..60 {
+                push_store
+                    .push(
+                        "primary",
+                        Some("signal"),
+                        &format!("<b>Concurrent {i}</b>\nNew body {i}"),
+                        Some(&format!("concurrent-{i}")),
+                    )
+                    .await;
+            }
+        });
+        mark_task.await.unwrap();
+        push_task.await.unwrap();
+
+        let reloaded = NotificationStore::new(&path);
+        let list = reloaded.list(None, None, false, None, 500).await;
+        for i in 0..60 {
+            let signal_id = format!("concurrent-{i}");
+            assert!(
+                list.items
+                    .iter()
+                    .any(|record| record.signal_id.as_deref() == Some(signal_id.as_str())),
+                "notification {signal_id} was lost from disk after concurrent mark_read/push"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn try_push_reports_failure_and_does_not_keep_unsaved_record() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory cannot be appended as a JSONL file.
+        let store = NotificationStore::new(dir.path());
+        let err = store
+            .try_push("primary", Some("signal"), "<b>Unsaved</b>\nBody", None)
+            .await
+            .expect_err("broken store must return an error");
+        assert!(err.contains("Không lưu"), "unexpected error: {err}");
+        assert_eq!(store.list(None, None, false, None, 10).await.total, 0);
     }
 }
