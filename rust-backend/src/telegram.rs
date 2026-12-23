@@ -70,6 +70,35 @@ pub(crate) fn telegram_workflow_event(message_id: Option<i64>) -> (&'static str,
     }
 }
 
+/// Multi-chat delivery outcome: dashboard-only success is skipped, real send
+/// errors must surface as `failed` (never silently reported as dashboard-only).
+pub(crate) fn telegram_delivery_from_result(
+    result: Result<Vec<(String, i64)>, String>,
+) -> (Option<i64>, &'static str, String) {
+    match result {
+        Ok(sent) => {
+            let id = first_positive_message_id(&sent);
+            let (status, detail) = telegram_workflow_event(id);
+            (id, status, detail)
+        }
+        Err(err) => (None, "failed", format!("Telegram delivery failed: {err}")),
+    }
+}
+
+/// Single-chat delivery outcome (legacy scanner SendResult<i64>).
+pub(crate) fn telegram_delivery_from_single(
+    result: Result<i64, String>,
+) -> (Option<i64>, &'static str, String) {
+    match result {
+        Ok(raw) => {
+            let id = positive_message_id(raw);
+            let (status, detail) = telegram_workflow_event(id);
+            (id, status, detail)
+        }
+        Err(err) => (None, "failed", format!("Telegram delivery failed: {err}")),
+    }
+}
+
 /// A scenario is actionable for the scalp mirror when it is not reference-only
 /// and either structurally valid or already triggered by price.
 fn scenario_is_actionable(scenario: &Scenario, price: Option<f64>) -> bool {
@@ -5585,6 +5614,33 @@ mod tests {
         assert!(should_attempt_delivery(false, true, 1));
         assert!(!should_attempt_delivery(false, true, 0));
         assert!(!should_attempt_delivery(true, false, 1));
+    }
+
+    #[test]
+    fn delivery_result_helpers_report_failed_instead_of_dashboard() {
+        let (id, status, detail) =
+            telegram_delivery_from_result(Ok(vec![("scalp".to_string(), 0)]));
+        assert_eq!(id, None);
+        assert_eq!(status, "skipped");
+        assert!(detail.contains("dashboard-only"));
+
+        let (id, status, _) = telegram_delivery_from_result(Ok(vec![("scalp".to_string(), 42)]));
+        assert_eq!(id, Some(42));
+        assert_eq!(status, "done");
+
+        let (id, status, detail) = telegram_delivery_from_result(Err("boom".to_string()));
+        assert_eq!(id, None);
+        assert_eq!(status, "failed");
+        assert!(detail.contains("boom"));
+
+        let (id, status, _) = telegram_delivery_from_single(Ok(0));
+        assert_eq!(id, None);
+        assert_eq!(status, "skipped");
+
+        let (id, status, detail) = telegram_delivery_from_single(Err("network".to_string()));
+        assert_eq!(id, None);
+        assert_eq!(status, "failed");
+        assert!(detail.contains("network"));
     }
 
     #[tokio::test]

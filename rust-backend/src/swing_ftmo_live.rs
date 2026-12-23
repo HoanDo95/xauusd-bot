@@ -474,25 +474,25 @@ async fn insert_live_signals(state: &AppState, signals: Vec<Signal>) -> usize {
     let _gate = state.signal_gate.lock().await;
     let mut inserted = Vec::new();
     {
-        let mut store = state.signals.write().await;
+        let store = state.signals.read().await;
         for signal in signals {
             let duplicate = store
                 .iter()
-                .any(|existing| !existing.is_simulated && existing.dedup_key == signal.dedup_key);
+                .any(|existing| !existing.is_simulated && existing.dedup_key == signal.dedup_key)
+                || inserted
+                    .iter()
+                    .any(|existing: &Signal| existing.dedup_key == signal.dedup_key);
             if duplicate {
                 continue;
             }
-            store.insert(0, signal.clone());
             inserted.push(signal);
         }
     }
-    drop(_gate);
     if inserted.is_empty() {
         return 0;
     }
-    if let Err(err) = persist_state(state).await {
-        warn!("[SwingFTMO-Live] persist signals failed: {}", err);
-    }
+    // Write notifications + workflow events BEFORE the signal becomes visible
+    // in state/SSE, so WorkflowPanel never fetches an empty event list.
     for signal in &inserted {
         let body = live_signal_notification_html(signal);
         let delivery = state
@@ -515,7 +515,18 @@ async fn insert_live_signals(state: &AppState, signals: Vec<Signal>) -> usize {
             &delivery_detail,
         );
     }
-    inserted.len()
+    let count = inserted.len();
+    {
+        let mut store = state.signals.write().await;
+        for signal in inserted {
+            store.insert(0, signal);
+        }
+    }
+    drop(_gate);
+    if let Err(err) = persist_state(state).await {
+        warn!("[SwingFTMO-Live] persist signals failed: {}", err);
+    }
+    count
 }
 
 pub fn spawn_swing_ftmo_live_worker(state: AppState) {

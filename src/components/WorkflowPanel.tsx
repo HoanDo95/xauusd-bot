@@ -240,15 +240,23 @@ export const WorkflowPanel: React.FC<Props> = ({
       return;
     }
     let cancelled = false;
-    fetchWorkflowEvents(selected.id)
-      .then((response) => {
-        if (!cancelled) setEvents(response.events ?? []);
-      })
-      .catch(() => {
-        if (!cancelled) setEvents([]);
-      });
+    let load = () => {
+      const id = selected.id;
+      fetchWorkflowEvents(id)
+        .then((response) => {
+          if (!cancelled) setEvents(response.events ?? []);
+        })
+        .catch(() => {
+          if (!cancelled) setEvents([]);
+        });
+    };
+    load();
+    // Workers may append workflow events a moment after the signal SSE frame;
+    // one delayed refetch catches that ordering window.
+    const retry = window.setTimeout(load, 1500);
     return () => {
       cancelled = true;
+      window.clearTimeout(retry);
     };
   }, [selected?.id, selected?.status, selected?.outcome_at, refreshTick]);
 

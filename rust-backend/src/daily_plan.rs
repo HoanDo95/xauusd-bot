@@ -28,7 +28,7 @@ pub const DEFAULT_SESSION_LEAD_MINUTES: i64 = 30;
 /// complete bar instead of the 13:45 bar.
 pub const SLOT_DATA_DELAY_MINUTES: i64 = 15;
 
-/// True when scenario output is complete enough to send as the daily plan.
+/// True when weekday plan scenarios are complete enough to send as the daily plan.
 /// A fallback `no_data` / empty PRIMARY response must never be sent as a plan.
 pub fn scenarios_ready(scenarios: &ScenarioResponse) -> bool {
     scenarios.status == "ok"
@@ -36,6 +36,17 @@ pub fn scenarios_ready(scenarios: &ScenarioResponse) -> bool {
             .scenarios
             .iter()
             .any(|scenario| scenario.role.eq_ignore_ascii_case("PRIMARY"))
+}
+
+/// Scheduler readiness: scenarios must belong to the current morning (08:00 VN)
+/// slot, not the previous session's frozen plan when waking a few ms early.
+pub fn morning_plan_ready(scenarios: &ScenarioResponse, slot: &PlanSlot) -> bool {
+    if !slot.key.ends_with(":0800") || !scenarios_ready(scenarios) {
+        return false;
+    }
+    DateTime::parse_from_rfc3339(scenarios.generated_at.trim())
+        .map(|at| at.with_timezone(&Utc) == slot.generated_at)
+        .unwrap_or(false)
 }
 
 /// Open time (ms) of the latest M15 bar that has closed at `now`.
@@ -436,6 +447,17 @@ mod tests {
             notes: Vec::new(),
         });
         assert!(scenarios_ready(&response));
+
+        let morning = current_slot_with_lead(utc(2026, 12, 23, 1, 0), 30);
+        assert_eq!(morning.key, "2026-12-23:0800");
+        response.generated_at = morning.generated_at.to_rfc3339();
+        assert!(morning_plan_ready(&response, &morning));
+        let previous = current_slot_with_lead(utc(2026, 12, 23, 0, 59), 30);
+        assert_ne!(previous.key, morning.key);
+        let mut stale = response.clone();
+        stale.generated_at = previous.generated_at.to_rfc3339();
+        assert!(!morning_plan_ready(&stale, &morning));
+        assert!(!morning_plan_ready(&response, &previous));
     }
 
     #[test]
