@@ -40,7 +40,7 @@ use crate::tracker::{evaluate_active_signals_with_sources, PendingConfirmation};
 use crate::trigger_journal::{record, regime_label, TriggerEvent, TriggerJournal};
 use crate::volume_delta::{compute_delta, delta_allows_signal};
 use chrono::{DateTime, Utc};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use tracing::{info, warn};
 
@@ -1609,6 +1609,18 @@ pub fn spawn_htf_context(state: AppState) {
 }
 
 /// Daily Cron 08:00 AM — đồng bộ ForexFactory + báo cáo EMA.
+const DAILY_PLAN_WAIT_SECS: u64 = 20 * 60;
+const DAILY_PLAN_POLL_SECS: u64 = 15;
+
+pub(crate) fn daily_plan_sent_key(now: DateTime<Utc>) -> String {
+    let vn = now + chrono::Duration::hours(7);
+    format!("{}:0800", vn.format("%Y-%m-%d"))
+}
+
+fn prune_daily_plan_sent(sent: &mut HashMap<String, DateTime<Utc>>, now: DateTime<Utc>) {
+    sent.retain(|_, at| now.signed_duration_since(*at) <= chrono::Duration::days(7));
+}
+
 pub fn spawn_daily_scheduler(state: AppState, scheduler: DailyScheduler) {
     tokio::spawn(async move {
         info!("⏰ [Daily Scheduler] Khởi động Cron Job 08:00 AM mỗi ngày...");
@@ -1672,8 +1684,21 @@ pub fn spawn_daily_scheduler(state: AppState, scheduler: DailyScheduler) {
             // 08:00: weekday = daily plan; weekend = news + weekly assessment.
             // Both are read-only/advisory, no quota, no signal insertion.
             let config = state.config.read().await.clone();
+            let mut scenarios = crate::api::current_scenarios(&state).await;
+            if !weekend && config.daily_plan_enabled {
+                let deadline = tokio::time::Instant::now()
+                    + std::time::Duration::from_secs(DAILY_PLAN_WAIT_SECS);
+                while !crate::daily_plan::scenarios_ready(&scenarios)
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(std::time::Duration::from_secs(DAILY_PLAN_POLL_SECS)).await;
+                    scenarios = crate::api::current_scenarios(&state).await;
+                }
+                if !crate::daily_plan::scenarios_ready(&scenarios) {
+                    warn!("⚠️ [Daily Scheduler] Daily plan not ready after wait — skip send.");
+                }
+            }
             let live_view = crate::api::current_live_view(&state).await;
-            let scenarios = crate::api::current_scenarios(&state).await;
             let telegram = state.telegram.read().await.clone();
             if weekend {
                 if config.weekend_brief_enabled {
@@ -1691,15 +1716,39 @@ pub fn spawn_daily_scheduler(state: AppState, scheduler: DailyScheduler) {
                     info!("🌙 [Weekend Brief 08:00] Weekend brief đang tắt.");
                 }
             } else if config.daily_plan_enabled {
-                match telegram
-                    .send_daily_plan(&live_view, &scenarios, &events, &report)
-                    .await
-                {
-                    Ok(message_id) => info!(
-                        "📅 [Daily Scheduler 08:00 AM] Đã gửi kế hoạch ngày tới Telegram (message_id={}).",
-                        message_id
-                    ),
-                    Err(err) => warn!("⚠️ Không gửi được daily plan Telegram: {}", err),
+                if !crate::daily_plan::scenarios_ready(&scenarios) {
+                    info!("📅 [Daily Scheduler 08:00 AM] Daily plan chưa sẵn sàng — bỏ qua gửi bản rỗng.");
+                } else {
+                    let sent_key = daily_plan_sent_key(Utc::now());
+                    let already_sent = state.daily_plan_sent.read().await.contains_key(&sent_key);
+                    if already_sent {
+                        info!(
+                            "📅 [Daily Scheduler 08:00 AM] Daily plan key {} đã gửi trước đó — bỏ qua.",
+                            sent_key
+                        );
+                    } else {
+                        match telegram
+                            .send_daily_plan(&live_view, &scenarios, &events, &report)
+                            .await
+                        {
+                            Ok(message_id) => {
+                                info!(
+                                    "📅 [Daily Scheduler 08:00 AM] Đã gửi kế hoạch ngày tới Telegram (message_id={}).",
+                                    message_id
+                                );
+                                {
+                                    let now = Utc::now();
+                                    let mut sent = state.daily_plan_sent.write().await;
+                                    sent.insert(sent_key, now);
+                                    prune_daily_plan_sent(&mut sent, now);
+                                }
+                                if let Err(err) = persist_state(&state).await {
+                                    warn!("⚠️ Không lưu được daily_plan_sent: {}", err);
+                                }
+                            }
+                            Err(err) => warn!("⚠️ Không gửi được daily plan Telegram: {}", err),
+                        }
+                    }
                 }
             } else {
                 info!("📅 [Daily Scheduler 08:00 AM] Daily plan Telegram đang tắt.");
@@ -1906,6 +1955,18 @@ mod tests {
                 [("SETUP", "done"), ("SIGNAL", "done"), ("TELEGRAM", status),]
             );
         }
+    }
+
+    #[test]
+    fn daily_plan_scheduler_key_uses_vn_date() {
+        let utc_evening = DateTime::parse_from_rfc3339("2026-12-22T17:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(daily_plan_sent_key(utc_evening), "2026-12-23:0800");
+        let morning = DateTime::parse_from_rfc3339("2026-12-23T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(daily_plan_sent_key(morning), "2026-12-23:0800");
     }
 
     fn snapshot(live_price: Option<f64>, last_close: f64) -> MarketFeedSnapshot {

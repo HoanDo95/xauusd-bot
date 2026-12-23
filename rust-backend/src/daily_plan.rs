@@ -28,6 +28,16 @@ pub const DEFAULT_SESSION_LEAD_MINUTES: i64 = 30;
 /// complete bar instead of the 13:45 bar.
 pub const SLOT_DATA_DELAY_MINUTES: i64 = 15;
 
+/// True when scenario output is complete enough to send as the daily plan.
+/// A fallback `no_data` / empty PRIMARY response must never be sent as a plan.
+pub fn scenarios_ready(scenarios: &ScenarioResponse) -> bool {
+    scenarios.status == "ok"
+        && scenarios
+            .scenarios
+            .iter()
+            .any(|scenario| scenario.role.eq_ignore_ascii_case("PRIMARY"))
+}
+
 /// Open time (ms) of the latest M15 bar that has closed at `now`.
 pub fn last_closed_m15_open_ms(now: DateTime<Utc>) -> i64 {
     let step = Timeframe::M15.duration_millis();
@@ -387,6 +397,45 @@ mod tests {
             candle_at(2026, 11, 30, 13, 45),
         ];
         assert!(candles_closed_by_slot(&candles, utc(2026, 11, 30, 14, 0)).is_none());
+    }
+
+    #[test]
+    fn scenarios_ready_requires_ok_and_primary() {
+        let mut response = ScenarioResponse {
+            status: "no_data".to_string(),
+            generated_at: String::new(),
+            price: None,
+            source: String::new(),
+            volume_source: String::new(),
+            market: None,
+            scenarios: Vec::new(),
+            warnings: vec!["Chờ nến M15 đóng".to_string()],
+        };
+        assert!(!scenarios_ready(&response));
+        response.status = "ok".to_string();
+        response.scenarios.push(crate::scenarios::Scenario {
+            id: "bearish_breakdown".to_string(),
+            name: "Bearish breakdown".to_string(),
+            bias: "BEARISH".to_string(),
+            trigger: "close below".to_string(),
+            condition: String::new(),
+            entry: Some(3581.0),
+            stop_loss: Some(3601.0),
+            take_profit_1: Some(3561.0),
+            take_profit_2: Some(3531.0),
+            risk_reward: Some(2.5),
+            trigger_price: Some(3581.0),
+            trigger_direction: "BELOW".to_string(),
+            trigger_timeframe: "M15".to_string(),
+            invalidation: String::new(),
+            confidence: 85,
+            macro_alignment: "ALIGNED".to_string(),
+            valid: true,
+            role: "PRIMARY".to_string(),
+            priority: 90,
+            notes: Vec::new(),
+        });
+        assert!(scenarios_ready(&response));
     }
 
     #[test]

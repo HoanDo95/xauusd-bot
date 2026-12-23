@@ -95,6 +95,9 @@ pub struct PersistentState {
     /// Các slot Daily View đã gửi, key `YYYY-MM-DD:HH` theo giờ Việt Nam.
     #[serde(default)]
     pub daily_view_sent: HashMap<String, DateTime<Utc>>,
+    /// Các kỳ Daily Plan scheduler đã gửi, key `YYYY-MM-DD:0800` theo giờ VN.
+    #[serde(default)]
+    pub daily_plan_sent: HashMap<String, DateTime<Utc>>,
     /// Retest shadow research watch (không phải signal).
     #[serde(default)]
     pub retest_watch: Option<RetestWatch>,
@@ -1063,5 +1066,30 @@ pub(crate) mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn daily_plan_sent_defaults_and_roundtrips() {
+        let legacy: PersistentState = serde_json::from_str("{}").unwrap();
+        assert!(legacy.daily_plan_sent.is_empty());
+
+        let unique = format!(
+            "gold-signal-bot-daily-plan-sent-{}-{}.json",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let path = std::env::temp_dir().join(unique);
+        let store = PersistentStore::new(&path);
+        let mut state = PersistentState::default();
+        let at = DateTime::parse_from_rfc3339("2026-12-23T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        state
+            .daily_plan_sent
+            .insert("2026-12-23:0800".to_string(), at);
+        store.save(&state).unwrap();
+        let loaded = store.load();
+        assert_eq!(loaded.daily_plan_sent.get("2026-12-23:0800"), Some(&at));
+        let _ = fs::remove_file(&path);
     }
 }

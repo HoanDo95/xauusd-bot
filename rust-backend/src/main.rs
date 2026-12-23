@@ -261,6 +261,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         active_watch_setup: Arc::new(RwLock::new(persisted.active_watch_setup)),
         setup_alerts: Arc::new(RwLock::new(persisted.setup_alerts)),
         daily_view_sent: Arc::new(RwLock::new(persisted.daily_view_sent)),
+        daily_plan_sent: Arc::new(RwLock::new(persisted.daily_plan_sent)),
         daily_plan: Arc::new(RwLock::new(initial_daily_plan)),
         daily_plan_store,
         retest_watch: Arc::new(RwLock::new(persisted.retest_watch)),
