@@ -40,6 +40,25 @@ pub fn parse_chat_ids(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Dashboard-only delivery uses `0` as "no network message" sentinel; only
+/// strictly positive ids are real Telegram message ids.
+pub(crate) fn positive_message_id(id: i64) -> Option<i64> {
+    (id > 0).then_some(id)
+}
+
+/// First real Telegram message id from a multi-chat send result.
+pub(crate) fn first_positive_message_id(sent: &[(String, i64)]) -> Option<i64> {
+    sent.iter().find_map(|(_, id)| positive_message_id(*id))
+}
+
+/// Workflow `TELEGRAM` event status/detail for a signal delivery result.
+pub(crate) fn telegram_workflow_event(message_id: Option<i64>) -> (&'static str, String) {
+    match message_id.and_then(positive_message_id) {
+        Some(id) => ("done", format!("scalp message {id}")),
+        None => ("skipped", "dashboard-only · không gửi Telegram".to_string()),
+    }
+}
+
 /// A scenario is actionable for the scalp mirror when it is not reference-only
 /// and either structurally valid or already triggered by price.
 fn scenario_is_actionable(scenario: &Scenario, price: Option<f64>) -> bool {
@@ -5534,5 +5553,30 @@ mod tests {
                 "error should mention internal persistence failure, got: {err}"
             ),
         }
+    }
+
+    #[test]
+    fn delivery_message_ids_treat_zero_as_unsent() {
+        assert_eq!(positive_message_id(0), None);
+        assert_eq!(positive_message_id(-1), None);
+        assert_eq!(positive_message_id(42), Some(42));
+        assert_eq!(first_positive_message_id(&[("scalp".to_string(), 0)]), None);
+        assert_eq!(
+            first_positive_message_id(&[("primary".to_string(), 0), ("scalp".to_string(), 42)]),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn workflow_telegram_event_marks_dashboard_only_as_skipped() {
+        let (status, detail) = telegram_workflow_event(None);
+        assert_eq!(status, "skipped");
+        assert!(detail.contains("dashboard-only"));
+        let (status, detail) = telegram_workflow_event(Some(0));
+        assert_eq!(status, "skipped");
+        assert!(detail.contains("dashboard-only"));
+        let (status, detail) = telegram_workflow_event(Some(42));
+        assert_eq!(status, "done");
+        assert_eq!(detail, "scalp message 42");
     }
 }

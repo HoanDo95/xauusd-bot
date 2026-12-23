@@ -744,6 +744,8 @@ fn scanner_route(
 }
 
 fn live_scanner_events(signal: &Signal, source: &str) -> [(&'static str, &'static str, String); 3] {
+    let (telegram_status, telegram_detail) =
+        crate::telegram::telegram_workflow_event(signal.telegram_message_id);
     [
         (
             "SETUP",
@@ -761,15 +763,7 @@ fn live_scanner_events(signal: &Signal, source: &str) -> [(&'static str, &'stati
                 signal.entry_price, signal.stop_loss, signal.take_profit_1, signal.take_profit_2
             ),
         ),
-        (
-            "TELEGRAM",
-            if signal.telegram_message_id.is_some() {
-                "done"
-            } else {
-                "skipped"
-            },
-            format!("scalp/primary message {:?}", signal.telegram_message_id),
-        ),
+        ("TELEGRAM", telegram_status, telegram_detail),
     ]
 }
 
@@ -1488,7 +1482,8 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                             .await
                         {
                             Ok(sent) => {
-                                signal.telegram_message_id = sent.first().map(|(_, id)| *id);
+                                signal.telegram_message_id =
+                                    crate::telegram::first_positive_message_id(&sent);
                             }
                             Err(err) => {
                                 warn!("⚠️ [Swing Live] Không gửi được Telegram: {}", err)
@@ -1562,7 +1557,7 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
 
                 let telegram = state.telegram.read().await.clone();
                 if let Ok(msg_id) = telegram.send_signal_alert(&signal).await {
-                    signal.telegram_message_id = Some(msg_id);
+                    signal.telegram_message_id = crate::telegram::positive_message_id(msg_id);
                 }
 
                 signal.is_simulated = false;
@@ -1902,7 +1897,7 @@ mod tests {
     #[test]
     fn swing_live_records_setup_signal_and_actual_telegram_status() {
         let mut signal = sample_signal("live", Utc::now(), false, "SWINGLIVE_1");
-        for (id, status) in [(None, "skipped"), (Some(42), "done")] {
+        for (id, status) in [(None, "skipped"), (Some(0), "skipped"), (Some(42), "done")] {
             signal.telegram_message_id = id;
             let events = live_scanner_events(&signal, "SWINGLIVE");
             assert!(events[0].2.contains("SWINGLIVE"));

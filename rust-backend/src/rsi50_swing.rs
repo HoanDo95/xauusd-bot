@@ -194,14 +194,16 @@ async fn evaluate(state: &AppState, store: &Rsi50ShadowStore) {
     };
 
     let citation = signal.price_action_notes.clone();
-    let message_id = send_and_insert(state, &config, signal.clone(), &citation).await;
-    if message_id.is_none() {
-        // Duplicate (already inserted) or failed before insert; keep the setup
-        // clear so it can re-arm instead of freezing forever.
-        swing_state.active = None;
-        let _ = store.save_state(&swing_state);
-        return;
-    }
+    let message_id = match send_and_insert(state, &config, signal.clone(), &citation).await {
+        Some(message_id) => message_id,
+        None => {
+            // Duplicate (already inserted) or failed before insert; keep the setup
+            // clear so it can re-arm instead of freezing forever.
+            swing_state.active = None;
+            let _ = store.save_state(&swing_state);
+            return;
+        }
+    };
     crate::workflow_events::record_at(
         &signal.id,
         "ARMED",
@@ -243,16 +245,8 @@ async fn evaluate(state: &AppState, store: &Rsi50ShadowStore) {
             signal.stop_loss, signal.take_profit_1, signal.take_profit_2
         ),
     );
-    crate::workflow_events::record(
-        &signal.id,
-        "TELEGRAM",
-        if message_id.is_some() {
-            "done"
-        } else {
-            "skipped"
-        },
-        format!("scalp message {:?}", message_id),
-    );
+    let (telegram_status, telegram_detail) = crate::telegram::telegram_workflow_event(message_id);
+    crate::workflow_events::record(&signal.id, "TELEGRAM", telegram_status, telegram_detail);
     let signal_id = signal.id.clone();
     swing_state.live_signal_id = Some(signal_id);
     swing_state.live_tp1_hit = false;
@@ -661,7 +655,7 @@ async fn send_and_insert(
     config: &BotConfig,
     mut signal: Signal,
     citation: &str,
-) -> Option<i64> {
+) -> Option<Option<i64>> {
     let chat_ids = crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
     let _gate = state.signal_gate.lock().await;
     let duplicate = state
@@ -696,7 +690,7 @@ async fn send_and_insert(
             .await
         {
             Ok(sent) => {
-                signal.telegram_message_id = sent.first().map(|(_, id)| *id);
+                signal.telegram_message_id = crate::telegram::first_positive_message_id(&sent);
             }
             Err(err) => warn!("⚠️ [RSI50 Swing] Không gửi được Telegram: {}", err),
         }
@@ -711,7 +705,7 @@ async fn send_and_insert(
     if let Err(err) = persist_state(state).await {
         warn!("⚠️ [RSI50 Swing] Không lưu được signal: {}", err);
     }
-    Some(message_id.unwrap_or(0))
+    Some(message_id)
 }
 
 fn round2(value: f64) -> f64 {
