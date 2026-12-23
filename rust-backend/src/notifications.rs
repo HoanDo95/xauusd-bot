@@ -305,8 +305,9 @@ impl NotificationStore {
             .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("all"))
             .map(normalize_channel);
         let mut inner = self.inner.write().await;
+        let mut next_records = inner.records.clone();
         let mut updated = 0usize;
-        for record in inner.records.iter_mut() {
+        for record in next_records.iter_mut() {
             if record.read {
                 continue;
             }
@@ -324,7 +325,7 @@ impl NotificationStore {
             }
         }
         if updated > 0 {
-            let snapshot = inner.records.clone();
+            let snapshot = next_records.clone();
             let path = self.path.clone();
             let result = tokio::task::spawn_blocking(move || rewrite_atomic(&path, &snapshot))
                 .await
@@ -332,6 +333,7 @@ impl NotificationStore {
             if let Err(err) = result {
                 return Err(format!("Không lưu được trạng thái đã đọc: {err}"));
             }
+            inner.records = next_records;
         }
         Ok(updated)
     }
@@ -763,5 +765,38 @@ mod tests {
             .expect_err("broken store must return an error");
         assert!(err.contains("Không lưu"), "unexpected error: {err}");
         assert_eq!(store.list(None, None, false, None, 10).await.total, 0);
+    }
+
+    #[tokio::test]
+    async fn mark_read_failure_keeps_memory_unread_and_retries() {
+        let path = temp_path("mark-read-failure");
+        let store = NotificationStore::new(&path);
+        let rec = store
+            .push("primary", Some("signal"), "<b>One</b>\nBody", None)
+            .await;
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let err = store
+            .mark_read(Some(&[rec.id.clone()]), None, false)
+            .await
+            .expect_err("rewrite must fail when path is a directory");
+        assert!(err.contains("Không lưu"), "unexpected error: {err}");
+        assert_eq!(
+            store.list(None, None, false, None, 10).await.unread.primary,
+            1,
+            "failed mark_read must not mutate in-memory read state"
+        );
+        fs::remove_dir(&path).unwrap();
+        assert_eq!(
+            store
+                .mark_read(Some(&[rec.id.clone()]), None, false)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store.list(None, None, false, None, 10).await.unread.primary,
+            0
+        );
     }
 }
