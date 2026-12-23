@@ -10,7 +10,13 @@ import {
   TopdownPaResponse,
   TopdownPaRecord,
 } from '../types';
-import { buildWorkflow, workflowKindLabel, type WorkflowNode } from '../lib/signalWorkflow';
+import {
+  buildWorkflow,
+  isOpenSignalStatus,
+  isOpenTopdownRecord,
+  workflowKindLabel,
+  type WorkflowNode,
+} from '../lib/signalWorkflow';
 import { TELEGRAM_WALLPAPER_URL } from '../lib/telegramTheme';
 import { WorkflowPanel } from './WorkflowPanel';
 
@@ -540,7 +546,7 @@ export const SignalAlertsTelegram: React.FC<Props> = ({
     const latestSwing = swingRecent[0];
     const latestRsi = rsiRecent[0];
     const latestTd = topdownRecords[0];
-    const activeLive = liveSignals.filter((s) => s.status === 'Active').length;
+    const activeLive = liveSignals.filter((s) => isOpenSignalStatus(s.status)).length;
     const openShadow = shadowRecords.filter((r) => r.status === 'OPEN' && r.accepted).length;
     const activeSwing = swingShadow?.active ? 1 : 0;
     const activeRsi = rsi50Swing?.active ? 1 : 0;
@@ -583,13 +589,13 @@ export const SignalAlertsTelegram: React.FC<Props> = ({
           ? `${latestTd.decision}${latestTd.side ? ` · ${latestTd.side}` : ''} · ${latestTd.failed_gates.slice(0, 2).join(', ') || 'pass'}`
           : 'Chưa có record Top-Down',
         time: shortTime(latestTd?.evaluated_at),
-        badge: topdownRecords.filter((r) => r.decision === 'TRIGGERED').length,
+        badge: topdownRecords.filter(isOpenTopdownRecord).length,
       },
       {
         meta: CHAT_META[5],
         preview: 'Sơ đồ từng bước của tín hiệu live đang chọn',
         time: '',
-        badge: 0,
+        badge: activeLive,
       },
     ];
   }, [liveSignals, shadowRecords, swingRecent, rsiRecent, topdownRecords, swingShadow?.active, rsi50Swing?.active]);

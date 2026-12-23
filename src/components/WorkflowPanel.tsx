@@ -23,7 +23,7 @@ import {
   activeNodeOf,
   applyWorkflowEvents,
   buildWorkflow,
-  isTerminalStatus,
+  isOpenSignalStatus,
   telegramStatusText,
   workflowKind,
   workflowKindLabel,
@@ -327,9 +327,6 @@ export const WorkflowPanel: React.FC<Props> = ({
     }
   };
 
-  const activeSignal =
-    selected && !isTerminalStatus(selected.status) ? selected : null;
-
   return (
     <section
       id="signal-workflow"
@@ -450,7 +447,7 @@ export const WorkflowPanel: React.FC<Props> = ({
               ) : (
                 filteredSignals.map((signal) => {
                   const isSelected = signal.id === selected?.id;
-                  const isLive = !['Target2Hit', 'StopLossHit', 'Cancelled'].includes(signal.status);
+                  const isLive = isOpenSignalStatus(signal.status);
                   return (
                     <button
                       key={signal.id}
@@ -530,7 +527,13 @@ export const WorkflowPanel: React.FC<Props> = ({
                     <span>{new Date(selected.created_at).toLocaleString('vi-VN', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</span>
                     <span className="inline-flex items-center gap-1.5">
                       <ShieldCheck className="w-3 h-3 text-emerald-400/70" />
-                      view-only · no lot/risk
+                      view-only · không auto-trade
+                      {(selected.recommended_lot_size ?? 0) > 0
+                        ? ` · ref ${selected.recommended_lot_size!.toFixed(2)} lot`
+                        : ''}
+                      {(selected.risk_amount_usd ?? 0) > 0
+                        ? ` · $${selected.risk_amount_usd!.toFixed(2)}`
+                        : ''}
                     </span>
                   </div>
                 </div>

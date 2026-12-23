@@ -1,4 +1,4 @@
-import { Signal, WorkflowEvent } from '../types';
+import { Signal, TopdownPaRecord, WorkflowEvent } from '../types';
 
 export type WorkflowNodeState = 'done' | 'active' | 'waiting' | 'blocked';
 
@@ -14,6 +14,19 @@ const TERMINAL = new Set(['Target1Closed', 'Target2Hit', 'StopLossHit', 'Cancell
 
 export function isTerminalStatus(status: Signal['status']): boolean {
   return TERMINAL.has(status);
+}
+
+export function isOpenSignalStatus(status: Signal['status']): boolean {
+  return !isTerminalStatus(status);
+}
+
+export function isOpenTopdownRecord(
+  record: Pick<TopdownPaRecord, 'decision' | 'status'>,
+): boolean {
+  return (
+    record.decision === 'TRIGGERED' &&
+    (record.status === 'PENDING' || record.status === 'OPEN')
+  );
 }
 
 export function workflowKind(

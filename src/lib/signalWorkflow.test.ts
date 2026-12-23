@@ -5,6 +5,8 @@ import {
   activeNodeOf,
   applyWorkflowEvents,
   buildWorkflow,
+  isOpenSignalStatus,
+  isOpenTopdownRecord,
   isTerminalStatus,
   telegramStatusText,
 } from './signalWorkflow';
@@ -71,6 +73,23 @@ test('Target1Closed is terminal while Target1Hit is still open', () => {
   assert.equal(isTerminalStatus('Cancelled'), true);
   assert.equal(isTerminalStatus('Target1Hit'), false);
   assert.equal(isTerminalStatus('Active'), false);
+});
+
+test('open counts include Target1Hit but exclude Target1Closed', () => {
+  assert.equal(isOpenSignalStatus('Active'), true);
+  assert.equal(isOpenSignalStatus('Target1Hit'), true);
+  assert.equal(isOpenSignalStatus('Target1Closed'), false);
+  assert.equal(isOpenSignalStatus('Target2Hit'), false);
+  assert.equal(isOpenSignalStatus('StopLossHit'), false);
+  assert.equal(isOpenSignalStatus('Cancelled'), false);
+});
+
+test('TopDown badge counts only PENDING/OPEN triggered records', () => {
+  assert.equal(isOpenTopdownRecord({ decision: 'TRIGGERED', status: 'OPEN' }), true);
+  assert.equal(isOpenTopdownRecord({ decision: 'TRIGGERED', status: 'PENDING' }), true);
+  assert.equal(isOpenTopdownRecord({ decision: 'TRIGGERED', status: 'SL' }), false);
+  assert.equal(isOpenTopdownRecord({ decision: 'TRIGGERED', status: 'TP2' }), false);
+  assert.equal(isOpenTopdownRecord({ decision: 'BLOCKED', status: 'OPEN' }), false);
 });
 
 test('workflow events apply status and dashboard delivery labels', () => {
