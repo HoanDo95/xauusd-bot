@@ -20,8 +20,11 @@ import {
 } from 'lucide-react';
 import { Signal, WorkflowEvent } from '../types';
 import {
+  activeNodeOf,
   applyWorkflowEvents,
   buildWorkflow,
+  isTerminalStatus,
+  telegramStatusText,
   workflowKind,
   workflowKindLabel,
   type WorkflowNode,
@@ -123,10 +126,6 @@ function signalLabel(signal: Signal): string {
     minute: '2-digit',
   });
   return `${workflowKindLabel(signal)} · ${signal.signal_type} · ${time}`;
-}
-
-function activeNodeOf(nodes: WorkflowNode[]): WorkflowNode | undefined {
-  return nodes.find((node) => node.state === 'active') ?? nodes[nodes.length - 1];
 }
 
 export const WorkflowPanel: React.FC<Props> = ({
@@ -258,11 +257,11 @@ export const WorkflowPanel: React.FC<Props> = ({
     [events, selected],
   );
   const selectedNode =
-    nodes.find((node) => node.id === selectedNodeId) ?? activeNodeOf(nodes);
+    nodes.find((node) => node.id === selectedNodeId) ?? activeNodeOf(nodes, selected);
 
   useEffect(() => {
-    setSelectedNodeId(activeNodeOf(nodes)?.id ?? null);
-  }, [selected?.id, nodes]);
+    setSelectedNodeId(activeNodeOf(nodes, selected)?.id ?? null);
+  }, [selected?.id, selected?.status, nodes]);
 
   const selectSignal = (id: string) => {
     setInternalSelectedId(id);
@@ -329,7 +328,7 @@ export const WorkflowPanel: React.FC<Props> = ({
   };
 
   const activeSignal =
-    selected && !['Target2Hit', 'StopLossHit', 'Cancelled'].includes(selected.status);
+    selected && !isTerminalStatus(selected.status) ? selected : null;
 
   return (
     <section
@@ -629,8 +628,8 @@ export const WorkflowPanel: React.FC<Props> = ({
                         </div>
                         <div>
                           <div className="text-neutral-500">Telegram</div>
-                          <div className={selected.telegram_message_id ? 'text-emerald-300' : 'text-neutral-400'}>
-                            {selected.is_simulated ? 'SIM' : selected.telegram_message_id ? `#${selected.telegram_message_id}` : 'pending'}
+                          <div className={telegramStatusText(selected, events) === 'failed' ? 'text-rose-300' : telegramStatusText(selected, events) === 'pending' ? 'text-neutral-400' : 'text-emerald-300'}>
+                            {telegramStatusText(selected, events)}
                           </div>
                         </div>
                         <div>
