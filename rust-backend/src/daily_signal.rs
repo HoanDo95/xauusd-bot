@@ -478,14 +478,18 @@ async fn send_daily_signal(
     config: &BotConfig,
 ) -> Result<Option<i64>, String> {
     let extra_chat_ids = crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
-    if extra_chat_ids.is_empty() {
+    let telegram = state.telegram.read().await.clone();
+    if !crate::telegram::should_attempt_delivery(
+        telegram.dashboard_mode(),
+        true,
+        extra_chat_ids.len(),
+    ) {
         warn!(
             "⚠️ [Daily Signal] Không có telegram_alert_chat_ids — signal {} chỉ lên dashboard.",
             signal.id
         );
         return Ok(None);
     }
-    let telegram = state.telegram.read().await.clone();
     let sent = telegram
         .send_daily_signal_alert(signal, citation, &extra_chat_ids)
         .await?;

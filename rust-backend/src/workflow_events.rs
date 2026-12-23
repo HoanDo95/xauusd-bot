@@ -84,6 +84,21 @@ pub fn record_live_open(
     }
 }
 
+/// Map the result of persisting the dashboard signal notification into the
+/// workflow `TELEGRAM` event status/detail (never report saved on error).
+pub fn live_delivery_event_from_notification(result: Result<(), String>) -> (String, String) {
+    match result {
+        Ok(()) => (
+            "skipped".to_string(),
+            "dashboard-only · notification saved".to_string(),
+        ),
+        Err(err) => (
+            "failed".to_string(),
+            format!("notification persist failed: {err}"),
+        ),
+    }
+}
+
 fn events_path() -> PathBuf {
     std::env::var("WORKFLOW_EVENTS_PATH")
         .unwrap_or_else(|_| "data/workflow_events.jsonl".to_string())
@@ -250,6 +265,16 @@ mod tests {
         let stages: Vec<&str> = events.iter().map(|e| e.stage.as_str()).collect();
         assert_eq!(stages, vec!["STAGE-6", "STAGE-7", "STAGE-8", "STAGE-9"]);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn notification_delivery_event_marks_saved_skipped_and_error_failed() {
+        let (status, detail) = live_delivery_event_from_notification(Ok(()));
+        assert_eq!(status, "skipped");
+        assert!(detail.contains("notification saved"));
+        let (status, detail) = live_delivery_event_from_notification(Err("disk full".to_string()));
+        assert_eq!(status, "failed");
+        assert!(detail.contains("disk full"));
     }
 
     #[test]

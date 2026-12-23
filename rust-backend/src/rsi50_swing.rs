@@ -444,10 +444,10 @@ async fn send_outcome(state: &AppState, config: &BotConfig, signal: &Signal) {
         return;
     }
     let chat_ids = crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
-    if chat_ids.is_empty() {
+    let telegram = state.telegram.read().await.clone();
+    if !crate::telegram::should_attempt_delivery(telegram.dashboard_mode(), true, chat_ids.len()) {
         return;
     }
-    let telegram = state.telegram.read().await.clone();
     if let Err(err) = telegram
         .send_outcome_alert_to_chats(signal, &chat_ids)
         .await
@@ -683,8 +683,12 @@ async fn send_and_insert(
         return None;
     }
 
-    if config.rsi50_swing_telegram_enabled && !chat_ids.is_empty() {
-        let telegram = state.telegram.read().await.clone();
+    let telegram = state.telegram.read().await.clone();
+    if crate::telegram::should_attempt_delivery(
+        telegram.dashboard_mode(),
+        config.rsi50_swing_telegram_enabled,
+        chat_ids.len(),
+    ) {
         match telegram
             .send_rsi50_swing_signal_alert(&signal, citation, &chat_ids)
             .await
@@ -694,10 +698,10 @@ async fn send_and_insert(
             }
             Err(err) => warn!("⚠️ [RSI50 Swing] Không gửi được Telegram: {}", err),
         }
-    } else if chat_ids.is_empty() {
-        warn!("⚠️ [RSI50 Swing] telegram_alert_chat_ids rỗng — signal chỉ lên dashboard.");
-    } else {
+    } else if !config.rsi50_swing_telegram_enabled {
         info!("⚡ [RSI50 Swing] Telegram đang tắt — signal chỉ lên dashboard.");
+    } else {
+        warn!("⚠️ [RSI50 Swing] telegram_alert_chat_ids rỗng — signal chỉ lên dashboard.");
     }
 
     let message_id = signal.telegram_message_id;

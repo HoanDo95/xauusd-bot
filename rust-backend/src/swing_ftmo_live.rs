@@ -494,25 +494,25 @@ async fn insert_live_signals(state: &AppState, signals: Vec<Signal>) -> usize {
         warn!("[SwingFTMO-Live] persist signals failed: {}", err);
     }
     for signal in &inserted {
-        let title = format!(
-            "LIVE Swing FTMO 0.05 · {} {} · {}",
-            signal.symbol,
-            signal.signal_type.as_str(),
-            variant_label(match signal.ledger() {
-                LEDGER_SWING_FTMO_FIXED => "fixed_sl_15",
-                _ => "filter_struct_15_20",
-            })
-        );
         let body = live_signal_notification_html(signal);
-        state
+        let delivery = state
             .notifications
-            .push_plain("scalp", "signal", &title, &body, Some(&signal.id))
-            .await;
+            .try_push("scalp", Some("signal"), &body, Some(&signal.id))
+            .await
+            .map(|_| ());
+        let (delivery_status, delivery_detail) =
+            crate::workflow_events::live_delivery_event_from_notification(delivery);
+        if delivery_status == "failed" {
+            warn!(
+                "[SwingFTMO-Live] signal {} notification failed: {}",
+                signal.id, delivery_detail
+            );
+        }
         crate::workflow_events::record_live_open(
             signal,
             "Swing FTMO 0.05",
-            "skipped",
-            "dashboard-only · notification saved",
+            &delivery_status,
+            &delivery_detail,
         );
     }
     inserted.len()

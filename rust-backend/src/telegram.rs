@@ -51,6 +51,17 @@ pub(crate) fn first_positive_message_id(sent: &[(String, i64)]) -> Option<i64> {
     sent.iter().find_map(|(_, id)| positive_message_id(*id))
 }
 
+/// True when a signal/outcome alert should call the notifier: either a real
+/// Telegram target exists or the notifier is in dashboard-only mode (where the
+/// call persists an internal notification without network).
+pub(crate) fn should_attempt_delivery(
+    dashboard_mode: bool,
+    enabled: bool,
+    chat_count: usize,
+) -> bool {
+    enabled && (dashboard_mode || chat_count > 0)
+}
+
 /// Workflow `TELEGRAM` event status/detail for a signal delivery result.
 pub(crate) fn telegram_workflow_event(message_id: Option<i64>) -> (&'static str, String) {
     match message_id.and_then(positive_message_id) {
@@ -5565,6 +5576,32 @@ mod tests {
             first_positive_message_id(&[("primary".to_string(), 0), ("scalp".to_string(), 42)]),
             Some(42)
         );
+    }
+
+    #[test]
+    fn should_attempt_delivery_uses_dashboard_mode_without_chat_ids() {
+        assert!(should_attempt_delivery(true, true, 0));
+        assert!(should_attempt_delivery(true, true, 1));
+        assert!(should_attempt_delivery(false, true, 1));
+        assert!(!should_attempt_delivery(false, true, 0));
+        assert!(!should_attempt_delivery(true, false, 1));
+    }
+
+    #[tokio::test]
+    async fn dashboard_signal_alert_records_with_empty_chat_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(NotificationStore::new(
+            dir.path().join("notifications.jsonl"),
+        ));
+        let notifier =
+            TelegramNotifier::new(String::new(), String::new()).with_notifications(store.clone());
+        let signal = sample_signal();
+        let sent = notifier
+            .send_daily_signal_alert(&signal, "test citation", &[])
+            .await
+            .unwrap();
+        assert_eq!(sent.first().map(|(_, id)| *id), Some(0));
+        assert_eq!(store.list(None, None, false, None, 10).await.total, 1);
     }
 
     #[test]
