@@ -542,6 +542,12 @@ async fn insert_live_signals(state: &AppState, signals: Vec<Signal>) -> usize {
             .notifications
             .push_plain("scalp", "signal", &title, &body, Some(&signal.id))
             .await;
+        crate::workflow_events::record_live_open(
+            signal,
+            "Top-Down PA V2.2",
+            "skipped",
+            "dashboard-only · notification saved",
+        );
     }
     inserted.len()
 }
