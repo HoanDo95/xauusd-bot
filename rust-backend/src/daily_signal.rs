@@ -15,6 +15,7 @@
 
 use crate::api::{current_scenarios, persist_state, AppState};
 use crate::daily_plan::DailyPlan;
+use crate::math::round2;
 use crate::models::{BotConfig, EntryType, Signal, SignalStatus, SignalType, Timeframe};
 use crate::scenarios::{is_reference_only_scenario, Scenario};
 use crate::storage::PersistentStore;
@@ -78,10 +79,6 @@ pub struct DailySignalState {
     pub active_side: Option<String>,
     #[serde(default)]
     pub h4_atr_at_arm: Option<f64>,
-}
-
-fn round2(value: f64) -> f64 {
-    (value * 100.0).round() / 100.0
 }
 
 fn side_for(scenario: &Scenario) -> Option<SignalType> {

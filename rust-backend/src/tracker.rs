@@ -1,4 +1,5 @@
 use crate::analyzer::GoldMarketAnalyzer;
+use crate::math::round2;
 use crate::models::{Candle, EntryType, Signal, SignalStatus, SignalType};
 use crate::rsi::{rsi_cross_sma, RsiCross};
 use chrono::Utc;
@@ -24,10 +25,6 @@ pub struct SignalStats {
     pub net_r: f64,
     /// Gross win R / Gross loss R. 999.0 nghĩa là chưa có lệnh thua.
     pub profit_factor: f64,
-}
-
-fn round2(value: f64) -> f64 {
-    (value * 100.0).round() / 100.0
 }
 
 /// Pending-order confirmation gate. When enabled, a pending Limit/Breakout

@@ -16,6 +16,7 @@ use crate::analyzer::GoldMarketAnalyzer;
 use crate::api::AppState;
 use crate::macro_flow::{align_signal_with_macro_flow, MacroFlowSnapshot};
 use crate::market_context::MarketContext;
+use crate::math::round2;
 use crate::models::{BotConfig, Candle, SignalType, SupportResistanceZone, Timeframe};
 use crate::rsi::{divergence_label, rsi_snapshot, RsiDivergence};
 use crate::signal_validation::allowed_risk_bounds;
@@ -205,10 +206,6 @@ impl Rsi50ShadowStore {
             })
             .unwrap_or_default()
     }
-}
-
-fn round2(value: f64) -> f64 {
-    (value * 100.0).round() / 100.0
 }
 
 /// Round TP1 to cents on the profit side so cent rounding can never push the

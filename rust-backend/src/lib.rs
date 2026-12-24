@@ -21,6 +21,7 @@ pub mod market_panorama;
 pub mod market_strategist;
 pub mod market_view;
 pub mod market_view_worker;
+pub(crate) mod math;
 pub mod models;
 pub mod news_analyst;
 pub mod news_filter;

@@ -10,6 +10,7 @@
 
 use crate::api::{persist_state, AppState};
 use crate::macro_flow::align_signal_with_macro_flow;
+use crate::math::round2;
 use crate::models::{BotConfig, Candle, EntryType, Signal, SignalStatus, SignalType, Timeframe};
 use crate::rsi50_shadow::{
     arm_setup, evaluate_armed, m15_candles, LevelsMode, Rsi50Setup, Rsi50ShadowState,
@@ -720,10 +721,6 @@ async fn send_and_insert(
         warn!("⚠️ [RSI50 Swing] Không lưu được signal: {}", err);
     }
     Some((message_id, telegram_status, telegram_detail))
-}
-
-fn round2(value: f64) -> f64 {
-    (value * 100.0).round() / 100.0
 }
 
 fn vn_time(timestamp_ms: i64) -> String {

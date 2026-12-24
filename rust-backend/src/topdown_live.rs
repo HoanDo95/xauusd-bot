@@ -11,6 +11,7 @@ use crate::api::{persist_state, AppState};
 use crate::exness_feed::{
     exness_candles, load_exness_file, ExnessFile, EXNESS_MAX_AGE_SECS, SOURCE_EXNESS,
 };
+use crate::math::round2;
 use crate::models::{
     BotConfig, Candle, EntryType, Signal, SignalStatus, SignalType, Timeframe, LEDGER_TOPDOWN_V22,
 };
@@ -229,10 +230,6 @@ pub fn live_guardrails_from_signals(
         spread,
         spread_stale: !tick_fresh || spread.is_none(),
     }
-}
-
-fn round2(value: f64) -> f64 {
-    (value * 100.0).round() / 100.0
 }
 
 /// Convert a TRIGGERED `BREAKOUT_VA` V2 record into a live view-only Signal.

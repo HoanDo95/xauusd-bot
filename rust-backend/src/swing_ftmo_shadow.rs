@@ -12,6 +12,7 @@ use crate::analyzer::GoldMarketAnalyzer;
 use crate::api::AppState;
 use crate::exness_feed::{exness_candles, load_exness_file, EXNESS_MAX_AGE_SECS, SOURCE_EXNESS};
 use crate::market_context::{build_market_context, htf_allows_signal};
+use crate::math::round2;
 use crate::models::{BotConfig, Candle, SignalType, Timeframe};
 use crate::storage::PersistentStore;
 use chrono::{TimeZone, Utc};
@@ -39,10 +40,6 @@ const START_BALANCE: f64 = 10_000.0;
 pub(crate) const WINDOW_SIZE: usize = 300;
 
 pub const VARIANTS: [&str; 2] = ["filter_struct_15_20", "fixed_sl_15"];
-
-fn round2(value: f64) -> f64 {
-    (value * 100.0).round() / 100.0
-}
 
 pub(crate) fn vn_date(ms: i64) -> String {
     Utc.timestamp_millis_opt(ms)
