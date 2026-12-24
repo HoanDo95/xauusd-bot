@@ -28,6 +28,7 @@ pub mod news_impact;
 pub mod news_impact_worker;
 pub mod news_refresh_worker;
 pub mod notifications;
+pub mod pnl;
 pub mod retest_shadow;
 pub mod risk_guardrails;
 pub mod risk_manager;

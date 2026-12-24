@@ -2,30 +2,6 @@ use super::AppState;
 use axum::{extract::State, response::IntoResponse, Json};
 use serde_json::json;
 
-fn r_multiple(signal: &crate::models::Signal) -> Option<f64> {
-    let risk = (signal.entry_price - signal.stop_loss).abs();
-    if risk <= 0.0 {
-        return None;
-    }
-    match signal.status {
-        crate::models::SignalStatus::Target1Hit => None,
-        crate::models::SignalStatus::Target1Closed => {
-            Some((signal.take_profit_1 - signal.entry_price).abs() / risk)
-        }
-        crate::models::SignalStatus::Target2Hit => {
-            Some((signal.take_profit_2 - signal.entry_price).abs() / risk)
-        }
-        crate::models::SignalStatus::StopLossHit => Some(-1.0),
-        crate::models::SignalStatus::Cancelled => {
-            signal.exit_price.map(|exit| match signal.signal_type {
-                crate::models::SignalType::Buy => (exit - signal.entry_price) / risk,
-                crate::models::SignalType::Sell => (signal.entry_price - exit) / risk,
-            })
-        }
-        crate::models::SignalStatus::Active => None,
-    }
-}
-
 /// GET /api/rsi50-swing
 ///
 /// Live view-only RSI50 Swing stream status/journal. Read-only.
@@ -48,7 +24,7 @@ pub(super) async fn get_rsi50_swing(State(state): State<AppState>) -> impl IntoR
 
     let closed: Vec<_> = records
         .iter()
-        .filter_map(|signal| r_multiple(signal).map(|r| (signal, r)))
+        .filter_map(|signal| crate::pnl::closed_r(signal).map(|r| (signal, r)))
         .collect();
     let wins = closed.iter().filter(|(_, r)| *r > 0.0).count();
     let losses = closed.iter().filter(|(_, r)| *r < 0.0).count();
@@ -84,7 +60,7 @@ pub(super) async fn get_rsi50_swing(State(state): State<AppState>) -> impl IntoR
                 "risk_reward_ratio": signal.risk_reward_ratio,
                 "created_at": signal.created_at,
                 "outcome_at": signal.outcome_at,
-                "r_multiple": r_multiple(signal),
+                "r_multiple": crate::pnl::closed_r(signal),
                 "notes": signal.price_action_notes,
             })
         })
@@ -108,7 +84,7 @@ pub(super) async fn get_rsi50_swing(State(state): State<AppState>) -> impl IntoR
             "risk_reward_ratio": signal.risk_reward_ratio,
             "created_at": signal.created_at,
             "outcome_at": signal.outcome_at,
-            "r_multiple": r_multiple(signal),
+            "r_multiple": crate::pnl::closed_r(signal),
             "notes": signal.price_action_notes,
         })),
         "recent": recent,

@@ -79,32 +79,7 @@ pub fn opposite_live_signal_exists(signals: &[Signal], side: SignalType) -> bool
     opposite_live_signal_exists_in_ledger(signals, side, LEDGER_LEGACY)
 }
 
-fn risk_points(signal: &Signal) -> f64 {
-    (signal.entry_price - signal.stop_loss).abs()
-}
-
-pub(crate) fn realized_r(signal: &Signal) -> f64 {
-    let risk = risk_points(signal);
-    if !risk.is_finite() || risk <= 0.0 {
-        return 0.0;
-    }
-    match signal.status {
-        SignalStatus::StopLossHit => -1.0,
-        // Runner TP1 is still open; its 2R lock is not realized until the
-        // runner closes at TP1 (Target1Closed) or reaches TP2.
-        SignalStatus::Target1Hit => 0.0,
-        SignalStatus::Target1Closed => (signal.take_profit_1 - signal.entry_price).abs() / risk,
-        SignalStatus::Target2Hit => (signal.take_profit_2 - signal.entry_price).abs() / risk,
-        SignalStatus::Cancelled => signal
-            .exit_price
-            .map(|exit| match signal.signal_type {
-                SignalType::Buy => (exit - signal.entry_price) / risk,
-                SignalType::Sell => (signal.entry_price - exit) / risk,
-            })
-            .unwrap_or(0.0),
-        SignalStatus::Active => 0.0,
-    }
-}
+pub(crate) use crate::pnl::realized_r;
 
 fn is_live_exposure(signal: &Signal) -> bool {
     !signal.is_simulated
