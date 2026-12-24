@@ -2,6 +2,7 @@
 
 import React from 'react';
 import { BotConfig, Signal, SupportResistanceZone, TrendBias } from '../types';
+import { computeLiveStats } from '../lib/pnl';
 
 interface Props {
   signals: Signal[];
@@ -55,38 +56,11 @@ export const MetricCards: React.FC<Props> = ({
   spotBasis,
 }) => {
   // Statistics calculations — only REAL signals count toward performance.
-  // Target1Hit is an OPEN runner (TP1 reached, stop moved to TP1): it is not
-  // closed and must not book +2R until it becomes Target1Closed or Target2Hit.
-  const liveSignals = signals.filter((s) => !s.is_simulated);
-  const closedStatuses = ['Target1Closed', 'Target2Hit', 'StopLossHit', 'Cancelled'];
-  const closedSignals = liveSignals.filter((s) => closedStatuses.includes(s.status));
-  const wins = liveSignals.filter(
-    (s) => s.status === 'Target1Closed' || s.status === 'Target2Hit',
-  ).length;
-  const losses = liveSignals.filter((s) => s.status === 'StopLossHit').length;
-  const closed = closedSignals.length;
-  const winRate = closed > 0 ? ((wins / closed) * 100).toFixed(1) : '—';
-  const activeCount = liveSignals.filter(
-    (s) => s.status === 'Active' || s.status === 'Target1Hit',
-  ).length;
-
-  const rMultiple = (s: Signal): number => {
-    const risk = Math.abs(s.entry_price - s.stop_loss);
-    if (risk <= 0) return 0;
-    if (s.status === 'Target1Closed') return Math.abs(s.take_profit_1 - s.entry_price) / risk;
-    if (s.status === 'Target2Hit') return Math.abs(s.take_profit_2 - s.entry_price) / risk;
-    if (s.status === 'StopLossHit') return -1;
-    if (s.status === 'Cancelled' && typeof s.exit_price === 'number') {
-      return s.signal_type === 'BUY'
-        ? (s.exit_price - s.entry_price) / risk
-        : (s.entry_price - s.exit_price) / risk;
-    }
-    return 0;
-  };
-  const avgR =
-    closed > 0
-      ? (closedSignals.reduce((acc, s) => acc + rMultiple(s), 0) / closed).toFixed(2)
-      : '—';
+  // Shared one-pass helper keeps closed-only P&L consistent with Rust pnl.
+  const stats = computeLiveStats(signals);
+  const winRate = stats.winRatePct === null ? '—' : stats.winRatePct.toFixed(1);
+  const avgR = stats.avgR === null ? '—' : stats.avgR.toFixed(2);
+  const { wins, losses, closed, activeCount, liveCount } = stats;
 
   const nearestSupport = supports.length ? supports[0].price : currentPrice - 8;
   const nearestResistance = resistances.length ? resistances[0].price : currentPrice + 8;
@@ -166,7 +140,7 @@ export const MetricCards: React.FC<Props> = ({
               {activeCount}
             </span>
             <span className="text-xs text-neutral-500 font-mono">
-              / {liveSignals.length} Live Signals
+              / {liveCount} Live Signals
             </span>
           </div>
           <div className="text-xs text-neutral-500 mt-1">

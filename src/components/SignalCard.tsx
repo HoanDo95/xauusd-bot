@@ -2,6 +2,7 @@
 
 import React from 'react';
 import { Signal } from '../types';
+import { signalStatusLabel } from '../lib/pnl';
 
 interface Props {
   signal: Signal;
@@ -70,7 +71,7 @@ export const SignalCard: React.FC<Props> = ({
 
         <div className="flex items-center gap-2">
           <span className={`text-[11px] font-mono font-medium px-2 py-0.5 rounded border ${statusColor}`}>
-            {signal.status}
+            {signalStatusLabel(signal)}
           </span>
           <span className="text-xs text-neutral-500 font-mono">
             {new Date(signal.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}

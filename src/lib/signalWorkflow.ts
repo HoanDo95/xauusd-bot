@@ -1,4 +1,5 @@
 import { Signal, TopdownPaRecord, WorkflowEvent } from '../types';
+import { isSingleTpSignal, signalStatusLabel } from './pnl';
 
 export type WorkflowNodeState = 'done' | 'active' | 'waiting' | 'blocked';
 
@@ -158,11 +159,12 @@ export function activeNodeOf(
 
 function tp1Node(signal: Signal, daily: boolean): WorkflowNode {
   const status = signal.status;
+  const singleTp = isSingleTpSignal(signal);
   const tp1Hit = status === 'Target1Hit' || status === 'Target1Closed' || status === 'Target2Hit';
   const blocked = status === 'StopLossHit' || status === 'Cancelled';
   return {
     id: 'tp1',
-    title: daily ? 'TP1 +2R (30 giá)' : 'TP1 +2R',
+    title: singleTp ? 'TP (single)' : daily ? 'TP1 +2R (30 giá)' : 'TP1 +2R',
     detail: tp1Hit
       ? `Đã chạm ${signal.take_profit_1.toFixed(2)}`
       : blocked
@@ -177,6 +179,15 @@ function tp1Node(signal: Signal, daily: boolean): WorkflowNode {
 
 function runnerNode(signal: Signal, daily: boolean): WorkflowNode {
   const status = signal.status;
+  if (isSingleTpSignal(signal) && (status === 'Target1Closed' || status === 'Target2Hit')) {
+    return {
+      id: 'runner',
+      title: 'TP HIT (single TP)',
+      detail: `TP hit ${signal.take_profit_1.toFixed(2)}`,
+      time: fmtIso(signal.outcome_at),
+      state: 'done',
+    };
+  }
   if (status === 'Target2Hit') {
     return {
       id: 'runner',
@@ -350,7 +361,7 @@ function genericNodes(signal: Signal): WorkflowNode[] {
     {
       id: 'outcome',
       title: 'Outcome',
-      detail: TERMINAL.has(signal.status) ? signal.status : 'Chờ TP1/TP2/SL',
+      detail: TERMINAL.has(signal.status) ? signalStatusLabel(signal) : 'Chờ TP1/TP2/SL',
       time: fmtIso(signal.outcome_at),
       state: TERMINAL.has(signal.status) ? 'done' : 'waiting',
     }
