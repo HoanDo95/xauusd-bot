@@ -24,8 +24,7 @@ use crate::models::{
 use crate::risk_guardrails::ftmo_ledger_block_reason;
 use crate::storage::PersistentStore;
 use crate::swing_ftmo_shadow::{
-    build_levels, filter_closed, frozen_analyzer_config, vn_date, VariantLevels, VARIANTS,
-    WINDOW_SIZE,
+    build_levels, filter_closed, frozen_analyzer_config, vn_date, VariantLevels, WINDOW_SIZE,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -39,6 +38,7 @@ const H4_MS: i64 = 4 * H1_MS;
 const D1_MS: i64 = 24 * H1_MS;
 const M15_MS: i64 = 15 * 60 * 1000;
 const STATE_FILE: &str = "swing_ftmo_live_state.json";
+const LIVE_VARIANTS: [&str; 1] = ["fixed_sl_15"];
 const USD_PER_PRICE_UNIT: f64 = 5.0;
 const FIXED_LOT: f64 = 0.05;
 const ENGINE_BALANCE_REF: f64 = 10_000.0;
@@ -376,7 +376,7 @@ fn create_candidates_for_analyzer(
         return Vec::new();
     }
     let mut out = Vec::new();
-    for variant in VARIANTS {
+    for variant in LIVE_VARIANTS {
         let Some(levels) = build_levels(side, analyzer.entry_price, analyzer.stop_loss, variant)
         else {
             continue;
@@ -537,10 +537,10 @@ pub fn spawn_swing_ftmo_live_worker(state: AppState) {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("data"));
     info!(
-        "[SwingFTMO-Live] worker starting: feed={} data_dir={} variants={:?} (view-only, 2 ledgers)",
+        "[SwingFTMO-Live] worker starting: feed={} data_dir={} variants={:?} (view-only, 1 ledger fixed_sl_15)",
         feed_path,
         data_dir.display(),
-        VARIANTS
+        LIVE_VARIANTS
     );
     tokio::spawn(async move {
         let mut live_state = load_state(&data_dir);
@@ -788,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn candidates_allow_both_variants_with_independent_ledgers_and_consume_day() {
+    fn candidates_emit_single_fixed_variant_and_consume_day() {
         let now = Utc.with_ymd_and_hms(2026, 12, 22, 7, 15, 0).unwrap();
         let bar_ts = now.timestamp_millis() - M15_MS; // 07:00 UTC = 14:00 VN (in session)
         let bar = base_bar(bar_ts, 4000.0);
@@ -813,10 +813,10 @@ mod tests {
             now,
             SOURCE_EXNESS,
         );
-        assert_eq!(signals.len(), 2, "both variants open on separate ledgers");
-        let ledgers: Vec<&str> = signals.iter().map(|s| s.ledger()).collect();
-        assert!(ledgers.contains(&LEDGER_SWING_FTMO_FILTER));
-        assert!(ledgers.contains(&LEDGER_SWING_FTMO_FIXED));
+        assert_eq!(signals.len(), 1, "live only emits fixed_sl_15");
+        assert_eq!(signals[0].ledger(), LEDGER_SWING_FTMO_FIXED);
+        assert!(signals[0].dedup_key.starts_with("SWFTMO_fixed_sl_15_"));
+        assert_eq!(signals[0].risk_points, 15.0);
         assert!(live_state.last_signal_day.is_some());
 
         // Same VN day is consumed: no new analyzer signal/backfill.
@@ -836,7 +836,7 @@ mod tests {
     }
 
     #[test]
-    fn candidates_skip_htf_opposed_and_rejecting_other_ledger_does_not_block_new_one() {
+    fn candidates_skip_htf_opposed_and_existing_fixed_ledger_blocks_same_stream() {
         let now = Utc.with_ymd_and_hms(2026, 12, 22, 7, 15, 0).unwrap();
         let bar_ts = now.timestamp_millis() - M15_MS;
         let bar = base_bar(bar_ts, 4000.0);
@@ -865,8 +865,7 @@ mod tests {
         );
         assert!(blocked.is_empty());
 
-        // An existing open signal in the fixed ledger blocks only fixed variant;
-        // filter ledger remains free.
+        // The only live stream is fixed_sl_15; an existing open fixed signal blocks it.
         let mut existing_state = SwingFtmoLiveState::default();
         let ctx = context_with_trend("BULLISH", "BULLISH");
         let initial = create_candidates_for_analyzer(
@@ -881,11 +880,9 @@ mod tests {
             now,
             SOURCE_EXNESS,
         );
-        let fixed_signal = initial
-            .iter()
-            .find(|s| s.ledger() == LEDGER_SWING_FTMO_FIXED)
-            .unwrap()
-            .clone();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].ledger(), LEDGER_SWING_FTMO_FIXED);
+        let fixed_signal = initial[0].clone();
         let mut next_state = SwingFtmoLiveState::default();
         let next = create_candidates_for_analyzer(
             &mut next_state,
@@ -899,8 +896,10 @@ mod tests {
             now + ChronoDuration::hours(1),
             SOURCE_EXNESS,
         );
-        assert_eq!(next.len(), 1);
-        assert_eq!(next[0].ledger(), LEDGER_SWING_FTMO_FILTER);
+        assert!(
+            next.is_empty(),
+            "existing fixed ledger blocks the only live stream"
+        );
     }
 
     #[test]
@@ -1007,8 +1006,9 @@ mod tests {
         );
         assert_eq!(
             allowed.len(),
-            2,
-            "same day can still trigger after news window"
+            1,
+            "same day can still trigger one fixed_sl_15 signal after news window"
         );
+        assert_eq!(allowed[0].ledger(), LEDGER_SWING_FTMO_FIXED);
     }
 }
