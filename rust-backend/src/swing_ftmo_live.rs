@@ -1,11 +1,11 @@
-//! Live view-only Swing FTMO 0.05 worker (2 variants, 2 isolated FTMO ledgers).
+//! Live view-only Swing FTMO 0.01 worker (1 variant cap_struct_15, isolated FTMO ledger).
 //!
-//! Mirrors the approved `htf_h4_d1` 0.05-lot research/shadow logic:
+//! Mirrors the approved `htf_h4_d1` research/shadow logic with live risk reduced
+//! from 0.05 to 0.01 lot for forward safety:
 //! - one analyzer signal per VN day (consumed even if HTF/variant gate rejects);
 //! - M15 split session 08:00–05:00 VN + HTF H4/D1 filter;
-//! - `filter_struct_15_20`: structural SL risk 15–20 points, TP1 2R / TP2 3R;
-//! - `fixed_sl_15`: fixed 15-point SL, TP1 2R / TP2 3R;
-//! - fixed 0.05 lot ($5/price point), its own FTMO ledger per variant
+//! - `cap_struct_15`: structural SL if risk <= 15 points, cap to 15 if wider; TP1 2R / TP2 3R;
+//! - fixed 0.01 lot ($1/price point), its own FTMO ledger
 //!   (max 1 open, 3 fills/day, daily loss -2R, daily risk 3%, 60m cooldown).
 //!
 //! Only the newest fresh closed M15 bar (close age <= 180s) is evaluated, so a
@@ -39,8 +39,8 @@ const D1_MS: i64 = 24 * H1_MS;
 const M15_MS: i64 = 15 * 60 * 1000;
 const STATE_FILE: &str = "swing_ftmo_live_state.json";
 const LIVE_VARIANTS: [&str; 1] = ["cap_struct_15"];
-const USD_PER_PRICE_UNIT: f64 = 5.0;
-const FIXED_LOT: f64 = 0.05;
+const USD_PER_PRICE_UNIT: f64 = 1.0;
+const FIXED_LOT: f64 = 0.01;
 const ENGINE_BALANCE_REF: f64 = 10_000.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,7 +246,7 @@ fn build_live_signal(
         potential_profit_tp1_usd: reward_tp1 * USD_PER_PRICE_UNIT,
         potential_profit_tp2_usd: reward_tp2 * USD_PER_PRICE_UNIT,
         price_action_notes: format!(
-            "[SWING FTMO 0.05 · {}] {} · H4 {} / D1 {}",
+            "[SWING FTMO 0.01 · {}] {} · H4 {} / D1 {}",
             label,
             if analyzer_entry_line.is_empty() {
                 "htf_h4_d1 deterministic setup"
@@ -257,10 +257,10 @@ fn build_live_signal(
             context.d1.bias
         ),
         volume_analysis_notes: format!(
-            "Fixed 0.05 lot ($5/giá); TP1 2R / TP2 3R; ledger riêng {ledger}; standard management SL-first."
+            "Fixed 0.01 lot ($1/giá); TP1 2R / TP2 3R; ledger riêng {ledger}; standard management SL-first."
         ),
         full_rationale: format!(
-            "Swing FTMO 0.05 · {}: {}. HTF H4 {} / D1 {} thuận hướng. Risk ${:.2} ({} giá × $5/giá). View-only, không auto-trade.",
+            "Swing FTMO 0.01 · {}: {}. HTF H4 {} / D1 {} thuận hướng. Risk ${:.2} ({} giá × $1/giá). View-only, không auto-trade.",
             label,
             analyzer.full_rationale,
             context.h4.bias,
@@ -299,11 +299,11 @@ fn build_live_signal(
         rsi_divergence: analyzer.rsi_divergence.clone(),
         macro_flow_alignment: analyzer.macro_flow_alignment.clone(),
         macro_flow_note: Some(format!(
-            "Swing FTMO 0.05 · {label} · live view-only · ledger {ledger}"
+            "Swing FTMO 0.01 · {label} · live view-only · ledger {ledger}"
         )),
         cancel_reason: None,
         management_note: Some(format!(
-            "Swing FTMO 0.05 · {label}: fixed 0.05 lot, TP1 2R / TP2 3R, ledger riêng {ledger}; view-only, không auto-trade."
+            "Swing FTMO 0.01 · {label}: fixed 0.01 lot, TP1 2R / TP2 3R, ledger riêng {ledger}; view-only, không auto-trade."
         )),
     }
 }
@@ -319,9 +319,9 @@ fn live_signal_notification_html(signal: &Signal) -> String {
     };
     let risk_pct = signal.risk_amount_usd / ENGINE_BALANCE_REF * 100.0;
     format!(
-        "🎯 <b>LIVE · SWING FTMO 0.05 — {} {} · {}</b>\n\
+        "🎯 <b>LIVE · SWING FTMO 0.01 — {} {} · {}</b>\n\
          Entry <code>{:.2}</code> · SL <code>{:.2}</code> · TP1 <code>{:.2}</code> (2.0R) · TP2 <code>{:.2}</code> (3.0R)\n\
-         0.05 lot ($5/giá) · risk ${:.2} ({:.2}%) · R:R 1:{:.2}\n\
+         0.01 lot ($1/giá) · risk ${:.2} ({:.2}%) · R:R 1:{:.2}\n\
          • Vì sao Entry: {}\n\
          • Vì sao SL: {}\n\
          Workflow: M15 CLOSE → HTF H4/D1 → htf_h4_d1 → {} → FTMO LEDGER → LIVE → TP1/TP2/SL\n\
@@ -521,7 +521,7 @@ async fn insert_live_signals(state: &AppState, signals: Vec<Signal>) -> usize {
         }
         crate::workflow_events::record_live_open(
             signal,
-            "Swing FTMO 0.05",
+            "Swing FTMO 0.01",
             &delivery_status,
             &delivery_detail,
         );
@@ -741,9 +741,9 @@ mod tests {
             now,
         );
         assert_eq!(filter.ledger(), LEDGER_SWING_FTMO_FILTER);
-        assert_eq!(filter.recommended_lot_size, 0.05);
+        assert_eq!(filter.recommended_lot_size, 0.01);
         assert_eq!(filter.risk_points, 17.0);
-        assert!((filter.risk_amount_usd - 85.0).abs() < 1e-9);
+        assert!((filter.risk_amount_usd - 17.0).abs() < 1e-9);
         assert!((filter.take_profit_1 - 4034.0).abs() < 1e-9);
         assert!((filter.take_profit_2 - 4051.0).abs() < 1e-9);
         assert!(!filter.entry_reason.is_empty() && !filter.sl_reason.is_empty());
@@ -766,9 +766,9 @@ mod tests {
             now,
         );
         assert_eq!(fixed.ledger(), LEDGER_SWING_FTMO_FIXED);
-        assert_eq!(fixed.recommended_lot_size, 0.05);
+        assert_eq!(fixed.recommended_lot_size, 0.01);
         assert_eq!(fixed.risk_points, 15.0);
-        assert!((fixed.risk_amount_usd - 75.0).abs() < 1e-9);
+        assert!((fixed.risk_amount_usd - 15.0).abs() < 1e-9);
         assert!(fixed.sl_reason.contains("cố định 15"));
         assert_ne!(filter.dedup_key, fixed.dedup_key);
     }
@@ -791,7 +791,7 @@ mod tests {
             now,
         );
         let html = live_signal_notification_html(&signal);
-        assert!(html.contains("LIVE · SWING FTMO 0.05"));
+        assert!(html.contains("LIVE · SWING FTMO 0.01"));
         assert!(html.contains("Vì sao Entry"));
         assert!(html.contains("Vì sao SL"));
         assert!(html.contains(&signal.entry_reason));
@@ -947,7 +947,7 @@ mod tests {
         assert_eq!(signal.stop_loss, 3987.0);
         assert!((signal.take_profit_1 - 4026.0).abs() < 1e-9);
         assert!((signal.take_profit_2 - 4039.0).abs() < 1e-9);
-        assert!((signal.risk_amount_usd - 65.0).abs() < 1e-9);
+        assert!((signal.risk_amount_usd - 13.0).abs() < 1e-9);
         assert_eq!(signal.ledger(), LEDGER_SWING_FTMO_FIXED);
         assert!(signal.id.starts_with("SIG-SWFTMO-cap_struct_15-"));
         assert!(signal.dedup_key.starts_with("SWFTMO_cap_struct_15_"));

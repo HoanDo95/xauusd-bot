@@ -51,7 +51,7 @@ export function workflowKindLabel(signal?: Signal | null): string {
     case 'swing_live':
       return 'SWING VIEW';
     case 'swing_ftmo':
-      return 'SWING FTMO 0.05';
+      return 'SWING FTMO 0.01';
     case 'topdown':
       return 'TOPDOWN V2.2';
     case 'swing':

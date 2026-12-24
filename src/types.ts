@@ -1100,7 +1100,7 @@ export interface BotConfig {
   legacy_swing_shadow_rsi_regime_50?: boolean;
   /** GOLD SIGNAL — SWING VIEW live, scalp view-only. Default false. */
   legacy_swing_live_enabled?: boolean;
-  /** Swing FTMO 0.05 live view-only (2 variants, isolated FTMO ledgers). */
+  /** Swing FTMO 0.01 live view-only (1 variant cap_struct_15, isolated FTMO ledger). */
   swing_ftmo_live_enabled?: boolean;
   /** Top-Down PA V2.2 live view-only (BREAKOUT_VA single TP candidate). */
   topdown_pa_live_enabled?: boolean;

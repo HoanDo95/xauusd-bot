@@ -635,7 +635,7 @@ pub struct BotConfig {
     /// deterministic HTF H4/D1 swing. Mặc định TẮT; bật sau khi duyệt.
     #[serde(default)]
     pub legacy_swing_live_enabled: bool,
-    /// Bật 2 variant Swing FTMO 0.05 lot lên live view-only (ledger riêng).
+    /// Bật variant Swing FTMO 0.01 lot lên live view-only (ledger riêng).
     #[serde(default)]
     pub swing_ftmo_live_enabled: bool,
     /// Bật Top-Down PA V2.2 candidate (BREAKOUT_VA single TP strong-trend) lên live view-only.

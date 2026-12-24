@@ -122,7 +122,7 @@ export const SignalModal: React.FC<Props> = ({
                 : signal.dedup_key?.startsWith('SWINGLIVE_')
                   ? `GOLD SIGNAL — SWING VIEW · ${signal.signal_type}`
                   : signal.dedup_key?.startsWith('SWFTMO_')
-                    ? `SWING FTMO 0.05 · ${signal.signal_type}`
+                    ? `SWING FTMO 0.01 · ${signal.signal_type}`
                     : signal.dedup_key?.startsWith('TOPDOWN_')
                       ? `TOP-DOWN V2.2 · ${signal.signal_type}`
                       : `${signal.signal_type} SIGNAL`}
