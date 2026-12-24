@@ -87,6 +87,7 @@ fn is_live_exposure(signal: &Signal) -> bool {
             signal.status,
             SignalStatus::Active
                 | SignalStatus::Target1Hit
+                | SignalStatus::Target1Closed
                 | SignalStatus::Target2Hit
                 | SignalStatus::StopLossHit
         )
@@ -460,6 +461,35 @@ mod tests {
             "2 SL must block even with an open TP1 runner"
         );
         assert!(decision.reason.unwrap().contains("lỗ realised"));
+    }
+
+    #[test]
+    fn target1_closed_risk_stays_in_daily_risk_budget() {
+        let now = at(2026, 12, 25, 10, 0);
+        let mut cfg = config();
+        cfg.account_balance = 10_000.0;
+        cfg.risk_percentage = 1.5;
+        cfg.max_daily_risk_percent = 3.0;
+        cfg.max_daily_loss_r = 0.0;
+        cfg.max_concurrent_signals = 5;
+        cfg.same_direction_cooldown_minutes = 0;
+        let mut first = signal(
+            SignalStatus::Target1Closed,
+            SignalType::Buy,
+            now,
+            0.0,
+            false,
+        );
+        first.outcome_at = Some(now);
+        let mut second = first.clone();
+        second.id = "SIG-GUARD-2".to_string();
+        let decision =
+            evaluate_risk_guardrails(&cfg, &[first, second], now, Some(SignalType::Buy), None);
+        assert!(
+            !decision.allowed,
+            "two closed TP trades at 1.5% risk must consume 3% daily risk"
+        );
+        assert!(decision.reason.unwrap().contains("risk hôm nay"));
     }
 
     #[test]
