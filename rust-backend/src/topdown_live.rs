@@ -323,7 +323,7 @@ pub fn build_live_signal_from_record(
         entry_price: entry,
         stop_loss: sl,
         take_profit_1: tp,
-        take_profit_2: tp, // single TP: tracker closes full at TP1 via TP2 == TP1
+        take_profit_2: tp, // single-TP convention: TP1 == TP2; tracker closes as Target1Closed
         risk_points: r_calc,
         reward_points_tp1: setup.reward_tp1,
         reward_points_tp2: setup.reward_tp1,
@@ -1085,7 +1085,7 @@ mod tests {
     }
 
     #[test]
-    fn tracker_single_tp_signal_closes_on_target2_when_tp2_equals_tp1() {
+    fn tracker_single_tp_signal_closes_as_target1_closed_when_tp2_equals_tp1() {
         let bar_ts = ts(2026, 12, 22, 7, 0);
         let created = Utc.timestamp_millis_opt(bar_ts + M15_MS).single().unwrap();
         let rec = sample_record("B", VpPlaybook::BreakoutVa, Side::Buy, "TRIGGERED", bar_ts);
@@ -1110,8 +1110,13 @@ mod tests {
                 volume_ratio: 1.2,
             },
         );
-        assert_eq!(signals[0].status, SignalStatus::Target2Hit);
+        assert_eq!(signals[0].status, SignalStatus::Target1Closed);
         assert_eq!(updates.len(), 1);
+        assert!(signals[0]
+            .management_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("single"));
         // Single TP reward: +2R, not a runner tier.
         let risk = (signals[0].entry_price - signals[0].stop_loss).abs();
         let r = (signals[0].take_profit_1 - signals[0].entry_price).abs() / risk;

@@ -3279,6 +3279,12 @@ impl TelegramNotifier {
             .is_some_and(|reason| reason.starts_with("Invalidation:"));
         let (icon, label) = match signal.status {
             SignalStatus::Target1Hit => ("✅", "TP1 HIT (runner open, 2R locked)"),
+            SignalStatus::Target1Closed if crate::pnl::is_single_tp(signal) => {
+                ("✅", "TP HIT (single TP)")
+            }
+            SignalStatus::Target2Hit if crate::pnl::is_single_tp(signal) => {
+                ("✅", "TP HIT (single TP)")
+            }
             SignalStatus::Target1Closed if invalidated => ("✅", "TP1 CLOSED (runner invalidated)"),
             SignalStatus::Target1Closed => ("✅", "TP1 CLOSED (runner stopped at TP1, 2R locked)"),
             SignalStatus::Target2Hit => ("🚀", "TP2 HIT"),
@@ -3877,6 +3883,23 @@ mod tests {
         assert!(message.contains("runner open"));
         assert!(message.contains("+2.00R"));
         assert!(!message.contains("<script>"));
+    }
+
+    #[test]
+    fn single_tp_close_and_legacy_target2_label_as_tp_hit() {
+        let mut closed = sample_signal();
+        closed.take_profit_1 = closed.entry_price + 20.0;
+        closed.take_profit_2 = closed.take_profit_1;
+        closed.status = SignalStatus::Target1Closed;
+        let text = TelegramNotifier::format_outcome_message(&closed);
+        assert!(text.contains("TP HIT (single TP)"));
+        assert!(!text.contains("runner stopped"));
+
+        let mut legacy = closed.clone();
+        legacy.status = SignalStatus::Target2Hit;
+        let legacy_text = TelegramNotifier::format_outcome_message(&legacy);
+        assert!(legacy_text.contains("TP HIT (single TP)"));
+        assert!(!legacy_text.contains("TP2 HIT"));
     }
 
     #[test]

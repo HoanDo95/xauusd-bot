@@ -443,7 +443,11 @@ where
                 signal.tp1_hit_candle_timestamp = Some(candle.timestamp);
             }
             if hits_target(candle, signal.take_profit_2) {
-                status = SignalStatus::Target2Hit;
+                status = if crate::pnl::is_single_tp(signal) {
+                    SignalStatus::Target1Closed
+                } else {
+                    SignalStatus::Target2Hit
+                };
                 changed = true;
                 break;
             }
@@ -502,10 +506,17 @@ where
                 ));
             }
             if status == SignalStatus::Target1Closed && signal.cancel_reason.is_none() {
-                signal.management_note = Some(format!(
-                    "Đã chạm TP1 2R; runner dừng tại TP1 {:.2} (khóa 2R).",
-                    runner_stop
-                ));
+                if crate::pnl::is_single_tp(signal) {
+                    signal.management_note = Some(format!(
+                        "Đã chạm TP single tại {:.2} — đóng toàn bộ vị thế, không có runner.",
+                        signal.take_profit_1
+                    ));
+                } else {
+                    signal.management_note = Some(format!(
+                        "Đã chạm TP1 2R; runner dừng tại TP1 {:.2} (khóa 2R).",
+                        runner_stop
+                    ));
+                }
             }
             signal.status = status;
             if status != SignalStatus::Active {
@@ -939,6 +950,36 @@ mod tests {
         assert!(evaluate_active_signals(&mut signals, &bars[..1], confirmation).is_empty());
         evaluate_active_signals(&mut signals, &bars, confirmation);
         assert_eq!(signals[0].status, SignalStatus::Target2Hit);
+    }
+
+    #[test]
+    fn single_tp_target_hit_closes_as_target1_closed() {
+        let mut signals = vec![signal(SignalType::Buy, 100.0, 95.0, 110.0, 110.0, 1)];
+        let candles = vec![candle(2, 100.0, 111.0, 99.0, 110.5)];
+        evaluate_active_signals(&mut signals, &candles, PendingConfirmation::default());
+        assert_eq!(signals[0].status, SignalStatus::Target1Closed);
+        let note = signals[0].management_note.as_deref().unwrap_or("");
+        assert!(note.contains("single"));
+        let stats = compute_stats(&signals);
+        assert_eq!((stats.tp1_hits, stats.tp2_hits, stats.closed), (1, 0, 1));
+        assert_eq!(stats.net_r, 2.0);
+    }
+
+    #[test]
+    fn single_tp_same_candle_sl_and_target_is_stop_loss() {
+        let mut signals = vec![signal(SignalType::Buy, 100.0, 95.0, 110.0, 110.0, 1)];
+        let candles = vec![candle(2, 100.0, 111.0, 94.0, 100.0)];
+        evaluate_active_signals(&mut signals, &candles, PendingConfirmation::default());
+        assert_eq!(signals[0].status, SignalStatus::StopLossHit);
+    }
+
+    #[test]
+    fn legacy_single_tp_target2hit_remains_readable() {
+        let mut legacy = signal(SignalType::Buy, 100.0, 95.0, 110.0, 110.0, 1);
+        legacy.status = SignalStatus::Target2Hit;
+        let stats = compute_stats(&[legacy]);
+        assert_eq!((stats.tp2_hits, stats.closed), (1, 1));
+        assert_eq!(stats.net_r, 2.0);
     }
 
     #[test]
