@@ -40,7 +40,7 @@ use crate::tracker::{evaluate_active_signals_with_sources, PendingConfirmation};
 use crate::trigger_journal::{record, regime_label, TriggerEvent, TriggerJournal};
 use crate::volume_delta::{compute_delta, delta_allows_signal};
 use chrono::{DateTime, Utc};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 use tracing::{info, warn};
 
@@ -743,7 +743,12 @@ fn scanner_route(
     Some(ScannerRoute::SwingShadow)
 }
 
-fn live_scanner_events(signal: &Signal, source: &str) -> [(&'static str, &'static str, String); 3] {
+fn live_scanner_events_with_delivery(
+    signal: &Signal,
+    source: &str,
+    telegram_status: &'static str,
+    telegram_detail: String,
+) -> [(&'static str, &'static str, String); 3] {
     [
         (
             "SETUP",
@@ -761,22 +766,32 @@ fn live_scanner_events(signal: &Signal, source: &str) -> [(&'static str, &'stati
                 signal.entry_price, signal.stop_loss, signal.take_profit_1, signal.take_profit_2
             ),
         ),
-        (
-            "TELEGRAM",
-            if signal.telegram_message_id.is_some() {
-                "done"
-            } else {
-                "skipped"
-            },
-            format!("scalp/primary message {:?}", signal.telegram_message_id),
-        ),
+        ("TELEGRAM", telegram_status, telegram_detail),
     ]
 }
 
-fn record_live_scanner_events(signal: &Signal, source: &str) {
-    for (stage, status, detail) in live_scanner_events(signal, source) {
+#[cfg(test)]
+fn live_scanner_events(signal: &Signal, source: &str) -> [(&'static str, &'static str, String); 3] {
+    let (telegram_status, telegram_detail) =
+        crate::telegram::telegram_workflow_event(signal.telegram_message_id);
+    live_scanner_events_with_delivery(signal, source, telegram_status, telegram_detail)
+}
+
+fn record_live_scanner_events_with_delivery(
+    signal: &Signal,
+    source: &str,
+    telegram_status: &'static str,
+    telegram_detail: String,
+) {
+    for (stage, status, detail) in
+        live_scanner_events_with_delivery(signal, source, telegram_status, telegram_detail)
+    {
         crate::workflow_events::record(&signal.id, stage, status, detail);
     }
+}
+
+fn swing_live_delivery_gate(dashboard_mode: bool, chat_count: usize) -> bool {
+    crate::telegram::should_attempt_delivery(dashboard_mode, true, chat_count)
 }
 
 /// Background Scanner 24/7 — quét mỗi 15 giây để bám sát nến M15 vừa đóng.
@@ -1481,23 +1496,29 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                             .to_string(),
                     );
                     let chat_ids = crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
-                    if !chat_ids.is_empty() {
-                        let telegram = state.telegram.read().await.clone();
-                        match telegram
-                            .send_swing_view_signal_alert(&signal, &chat_ids)
-                            .await
-                        {
-                            Ok(sent) => {
-                                signal.telegram_message_id = sent.first().map(|(_, id)| *id);
-                            }
-                            Err(err) => {
-                                warn!("⚠️ [Swing Live] Không gửi được Telegram: {}", err)
-                            }
-                        }
-                    } else {
-                        warn!("⚠️ [Swing Live] telegram_alert_chat_ids rỗng — chỉ lên dashboard.");
+                    let telegram = state.telegram.read().await.clone();
+                    let delivery =
+                        if swing_live_delivery_gate(telegram.dashboard_mode(), chat_ids.len()) {
+                            let result = telegram
+                                .send_swing_view_signal_alert(&signal, &chat_ids)
+                                .await;
+                            crate::telegram::telegram_delivery_from_result(result)
+                        } else {
+                            warn!(
+                                "⚠️ [Swing Live] telegram_alert_chat_ids rỗng — chỉ lên dashboard."
+                            );
+                            (None, "skipped", "no Telegram chat configured".to_string())
+                        };
+                    if delivery.1 == "failed" {
+                        warn!("⚠️ [Swing Live] {}", delivery.2);
                     }
-                    record_live_scanner_events(&signal, "SWINGLIVE");
+                    signal.telegram_message_id = delivery.0;
+                    record_live_scanner_events_with_delivery(
+                        &signal,
+                        "SWINGLIVE",
+                        delivery.1,
+                        delivery.2,
+                    );
                     state.signals.write().await.insert(0, signal);
                     if let Err(err) = persist_state(&state).await {
                         warn!("⚠️ [Swing Live] Không lưu được signal: {}", err);
@@ -1561,12 +1582,20 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                 }
 
                 let telegram = state.telegram.read().await.clone();
-                if let Ok(msg_id) = telegram.send_signal_alert(&signal).await {
-                    signal.telegram_message_id = Some(msg_id);
+                let result = telegram.send_signal_alert(&signal).await;
+                let delivery = crate::telegram::telegram_delivery_from_single(result);
+                if delivery.1 == "failed" {
+                    warn!("⚠️ [Scanner] {}", delivery.2);
                 }
+                signal.telegram_message_id = delivery.0;
 
                 signal.is_simulated = false;
-                record_live_scanner_events(&signal, candidate_source);
+                record_live_scanner_events_with_delivery(
+                    &signal,
+                    candidate_source,
+                    delivery.1,
+                    delivery.2,
+                );
                 state.signals.write().await.insert(0, signal);
 
                 if let Err(err) = persist_state(&state).await {
@@ -1614,6 +1643,18 @@ pub fn spawn_htf_context(state: AppState) {
 }
 
 /// Daily Cron 08:00 AM — đồng bộ ForexFactory + báo cáo EMA.
+const DAILY_PLAN_WAIT_SECS: u64 = 20 * 60;
+const DAILY_PLAN_POLL_SECS: u64 = 15;
+
+pub(crate) fn daily_plan_sent_key(now: DateTime<Utc>) -> String {
+    let vn = now + chrono::Duration::hours(7);
+    format!("{}:0800", vn.format("%Y-%m-%d"))
+}
+
+fn prune_daily_plan_sent(sent: &mut HashMap<String, DateTime<Utc>>, now: DateTime<Utc>) {
+    sent.retain(|_, at| now.signed_duration_since(*at) <= chrono::Duration::days(7));
+}
+
 pub fn spawn_daily_scheduler(state: AppState, scheduler: DailyScheduler) {
     tokio::spawn(async move {
         info!("⏰ [Daily Scheduler] Khởi động Cron Job 08:00 AM mỗi ngày...");
@@ -1677,8 +1718,26 @@ pub fn spawn_daily_scheduler(state: AppState, scheduler: DailyScheduler) {
             // 08:00: weekday = daily plan; weekend = news + weekly assessment.
             // Both are read-only/advisory, no quota, no signal insertion.
             let config = state.config.read().await.clone();
+            let mut scenarios = crate::api::current_scenarios(&state).await;
+            let plan_is_ready = |scenarios: &crate::scenarios::ScenarioResponse| {
+                let slot = crate::daily_plan::current_slot_with_lead(
+                    Utc::now(),
+                    config.session_alert_lead_minutes,
+                );
+                crate::daily_plan::morning_plan_ready(scenarios, &slot)
+            };
+            if !weekend && config.daily_plan_enabled {
+                let deadline = tokio::time::Instant::now()
+                    + std::time::Duration::from_secs(DAILY_PLAN_WAIT_SECS);
+                while !plan_is_ready(&scenarios) && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_secs(DAILY_PLAN_POLL_SECS)).await;
+                    scenarios = crate::api::current_scenarios(&state).await;
+                }
+                if !plan_is_ready(&scenarios) {
+                    warn!("⚠️ [Daily Scheduler] Daily plan not ready after wait — skip send.");
+                }
+            }
             let live_view = crate::api::current_live_view(&state).await;
-            let scenarios = crate::api::current_scenarios(&state).await;
             let telegram = state.telegram.read().await.clone();
             if weekend {
                 if config.weekend_brief_enabled {
@@ -1696,15 +1755,39 @@ pub fn spawn_daily_scheduler(state: AppState, scheduler: DailyScheduler) {
                     info!("🌙 [Weekend Brief 08:00] Weekend brief đang tắt.");
                 }
             } else if config.daily_plan_enabled {
-                match telegram
-                    .send_daily_plan(&live_view, &scenarios, &events, &report)
-                    .await
-                {
-                    Ok(message_id) => info!(
-                        "📅 [Daily Scheduler 08:00 AM] Đã gửi kế hoạch ngày tới Telegram (message_id={}).",
-                        message_id
-                    ),
-                    Err(err) => warn!("⚠️ Không gửi được daily plan Telegram: {}", err),
+                if !plan_is_ready(&scenarios) {
+                    info!("📅 [Daily Scheduler 08:00 AM] Daily plan chưa sẵn sàng — bỏ qua gửi bản rỗng.");
+                } else {
+                    let sent_key = daily_plan_sent_key(Utc::now());
+                    let already_sent = state.daily_plan_sent.read().await.contains_key(&sent_key);
+                    if already_sent {
+                        info!(
+                            "📅 [Daily Scheduler 08:00 AM] Daily plan key {} đã gửi trước đó — bỏ qua.",
+                            sent_key
+                        );
+                    } else {
+                        match telegram
+                            .send_daily_plan(&live_view, &scenarios, &events, &report)
+                            .await
+                        {
+                            Ok(message_id) => {
+                                info!(
+                                    "📅 [Daily Scheduler 08:00 AM] Đã gửi kế hoạch ngày tới Telegram (message_id={}).",
+                                    message_id
+                                );
+                                {
+                                    let now = Utc::now();
+                                    let mut sent = state.daily_plan_sent.write().await;
+                                    sent.insert(sent_key, now);
+                                    prune_daily_plan_sent(&mut sent, now);
+                                }
+                                if let Err(err) = persist_state(&state).await {
+                                    warn!("⚠️ Không lưu được daily_plan_sent: {}", err);
+                                }
+                            }
+                            Err(err) => warn!("⚠️ Không gửi được daily plan Telegram: {}", err),
+                        }
+                    }
                 }
             } else {
                 info!("📅 [Daily Scheduler 08:00 AM] Daily plan Telegram đang tắt.");
@@ -1902,7 +1985,7 @@ mod tests {
     #[test]
     fn swing_live_records_setup_signal_and_actual_telegram_status() {
         let mut signal = sample_signal("live", Utc::now(), false, "SWINGLIVE_1");
-        for (id, status) in [(None, "skipped"), (Some(42), "done")] {
+        for (id, status) in [(None, "skipped"), (Some(0), "skipped"), (Some(42), "done")] {
             signal.telegram_message_id = id;
             let events = live_scanner_events(&signal, "SWINGLIVE");
             assert!(events[0].2.contains("SWINGLIVE"));
@@ -1911,6 +1994,40 @@ mod tests {
                 [("SETUP", "done"), ("SIGNAL", "done"), ("TELEGRAM", status),]
             );
         }
+    }
+
+    #[test]
+    fn swing_live_delivery_gate_allows_dashboard_without_chat_ids() {
+        assert!(swing_live_delivery_gate(true, 0));
+        assert!(swing_live_delivery_gate(false, 1));
+        assert!(!swing_live_delivery_gate(false, 0));
+    }
+
+    #[test]
+    fn live_scanner_events_with_explicit_failed_delivery_reports_failed() {
+        let mut signal = sample_signal("live-fail", Utc::now(), false, "SWINGLIVE_FAIL");
+        signal.telegram_message_id = None;
+        let events = live_scanner_events_with_delivery(
+            &signal,
+            "SWINGLIVE",
+            "failed",
+            "Telegram delivery failed: disk full".to_string(),
+        );
+        assert_eq!(events[2].0, "TELEGRAM");
+        assert_eq!(events[2].1, "failed");
+        assert!(events[2].2.contains("disk full"));
+    }
+
+    #[test]
+    fn daily_plan_scheduler_key_uses_vn_date() {
+        let utc_evening = DateTime::parse_from_rfc3339("2026-12-22T17:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(daily_plan_sent_key(utc_evening), "2026-12-23:0800");
+        let morning = DateTime::parse_from_rfc3339("2026-12-23T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(daily_plan_sent_key(morning), "2026-12-23:0800");
     }
 
     fn snapshot(live_price: Option<f64>, last_close: f64) -> MarketFeedSnapshot {

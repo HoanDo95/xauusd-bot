@@ -1,4 +1,4 @@
-import { Signal, WorkflowEvent } from '../types';
+import { Signal, TopdownPaRecord, WorkflowEvent } from '../types';
 
 export type WorkflowNodeState = 'done' | 'active' | 'waiting' | 'blocked';
 
@@ -10,7 +10,24 @@ export interface WorkflowNode {
   state: WorkflowNodeState;
 }
 
-const TERMINAL = new Set(['Target2Hit', 'StopLossHit', 'Cancelled']);
+const TERMINAL = new Set(['Target1Closed', 'Target2Hit', 'StopLossHit', 'Cancelled']);
+
+export function isTerminalStatus(status: Signal['status']): boolean {
+  return TERMINAL.has(status);
+}
+
+export function isOpenSignalStatus(status: Signal['status']): boolean {
+  return !isTerminalStatus(status);
+}
+
+export function isOpenTopdownRecord(
+  record: Pick<TopdownPaRecord, 'decision' | 'status'>,
+): boolean {
+  return (
+    record.decision === 'TRIGGERED' &&
+    (record.status === 'PENDING' || record.status === 'OPEN')
+  );
+}
 
 export function workflowKind(
   signal?: Signal | null
@@ -75,17 +92,68 @@ function telegramNode(signal: Signal, title = 'Gửi Telegram scalp'): WorkflowN
     return {
       id: 'telegram',
       title,
-      detail: 'SIMULATION — không gửi Telegram',
+      detail: 'SIMULATION - không gửi Telegram',
       state: 'waiting',
+    };
+  }
+  if (sent) {
+    return {
+      id: 'telegram',
+      title,
+      detail: `Đã gửi · message ${signal.telegram_message_id}`,
+      time: fmtIso(signal.created_at),
+      state: 'done',
+    };
+  }
+  if (isTerminalStatus(signal.status)) {
+    return {
+      id: 'telegram',
+      title,
+      detail: 'Dashboard-only · không gửi Telegram',
+      state: 'done',
     };
   }
   return {
     id: 'telegram',
     title,
-    detail: sent ? `Đã gửi · message ${signal.telegram_message_id}` : 'Chưa có message id',
-    time: sent ? fmtIso(signal.created_at) : undefined,
-    state: sent ? 'done' : 'active',
+    detail: 'Chưa có message id',
+    state: 'active',
   };
+}
+
+/** Human label for the Signal Snapshot Telegram field. */
+export function telegramStatusText(signal: Signal, events: WorkflowEvent[]): string {
+  if (signal.is_simulated) return 'SIM';
+  if ((signal.telegram_message_id ?? 0) > 0) return `#${signal.telegram_message_id}`;
+  const telegramEvent = events
+    .filter((event) => event.stage.toUpperCase() === 'TELEGRAM')
+    .at(-1);
+  if (telegramEvent) {
+    const status = telegramEvent.status.toLowerCase();
+    if (status.includes('fail') || status.includes('error') || status.includes('blocked')) {
+      return 'failed';
+    }
+    if (status.includes('skip') || status.includes('dashboard') || status === 'done') {
+      return 'dashboard-only';
+    }
+  }
+  return isTerminalStatus(signal.status) ? 'dashboard-only' : 'pending';
+}
+
+/** Pick the current station. A closed signal never has an active station. */
+export function activeNodeOf(
+  nodes: WorkflowNode[],
+  signal?: Signal | null,
+): WorkflowNode | undefined {
+  if (nodes.length === 0) return undefined;
+  if (signal && isTerminalStatus(signal.status)) {
+    return [...nodes].reverse().find((node) => node.state === 'done') ?? nodes[nodes.length - 1];
+  }
+  return (
+    nodes.find((node) => node.state === 'active') ??
+    [...nodes].reverse().find((node) => node.state === 'done') ??
+    nodes[nodes.length - 1]
+  );
 }
 
 function tp1Node(signal: Signal, daily: boolean): WorkflowNode {
@@ -406,6 +474,22 @@ export function applyWorkflowEvents(
     if (!node) continue;
     node.time = eventTime(event.at) ?? node.time;
     if (event.detail.trim().length > 0) node.detail = event.detail;
+    const status = event.status.trim().toLowerCase();
+    if (
+      status === 'done' ||
+      status === 'skipped' ||
+      status === 'dashboard_only' ||
+      status === 'dashboard-only'
+    ) {
+      node.state = 'done';
+    } else if (
+      status === 'blocked' ||
+      status === 'failed' ||
+      status === 'error' ||
+      status === 'cancelled'
+    ) {
+      node.state = 'blocked';
+    }
   }
   return next;
 }

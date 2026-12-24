@@ -165,6 +165,8 @@ pub struct AppState {
     pub setup_alerts: Arc<RwLock<crate::setup_state::SetupAlertStore>>,
     /// Các slot Daily View đã gửi, key `YYYY-MM-DD:HH` theo giờ Việt Nam.
     pub daily_view_sent: Arc<RwLock<HashMap<String, DateTime<Utc>>>>,
+    /// Các kỳ Daily Plan scheduler đã gửi, key `YYYY-MM-DD:0800` theo giờ VN.
+    pub daily_plan_sent: Arc<RwLock<HashMap<String, DateTime<Utc>>>>,
     /// Daily plan đã freeze cho slot hiện tại (session-relative VN). Scanner + Market View
     /// dùng cùng levels; refresh không re-anchor.
     pub daily_plan: Arc<RwLock<Option<crate::daily_plan::DailyPlan>>>,
@@ -212,6 +214,7 @@ pub async fn persist_state(state: &AppState) -> Result<(), String> {
         action_watch_last_sent: state.action_trigger_last_sent.read().await.clone(),
         setup_alerts: state.setup_alerts.read().await.clone(),
         daily_view_sent: state.daily_view_sent.read().await.clone(),
+        daily_plan_sent: state.daily_plan_sent.read().await.clone(),
         retest_watch: state.retest_watch.read().await.clone(),
         retest_trade: state.active_retest_trade.read().await.clone(),
     };

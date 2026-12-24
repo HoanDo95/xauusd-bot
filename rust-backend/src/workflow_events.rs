@@ -5,6 +5,7 @@
 //! workers. This module appends those events to a small JSONL file so the
 //! Signal Workflow panel can show exact station times when available.
 
+use crate::models::Signal;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -24,6 +25,78 @@ pub struct WorkflowEvent {
     pub at: DateTime<Utc>,
     pub status: String,
     pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveOpenEvent {
+    pub stage: &'static str,
+    pub status: String,
+    pub detail: String,
+}
+
+/// Exact workflow event definitions recorded when a new live signal is opened.
+pub fn live_open_events(
+    signal: &Signal,
+    strategy_label: &str,
+    delivery_status: &str,
+    delivery_detail: &str,
+) -> Vec<LiveOpenEvent> {
+    vec![
+        LiveOpenEvent {
+            stage: "SETUP",
+            status: "done".to_string(),
+            detail: format!(
+                "{strategy_label} · {} · setup confirmed",
+                signal.signal_type.as_str()
+            ),
+        },
+        LiveOpenEvent {
+            stage: "SIGNAL",
+            status: "done".to_string(),
+            detail: format!(
+                "{strategy_label} · E {:.2} · SL {:.2} · TP1 {:.2} · TP2 {:.2}",
+                signal.entry_price, signal.stop_loss, signal.take_profit_1, signal.take_profit_2
+            ),
+        },
+        LiveOpenEvent {
+            stage: "TELEGRAM",
+            status: delivery_status.to_string(),
+            detail: delivery_detail.to_string(),
+        },
+    ]
+}
+
+/// Persist the open workflow events for a newly inserted live signal.
+pub fn record_live_open(
+    signal: &Signal,
+    strategy_label: &str,
+    delivery_status: &str,
+    delivery_detail: &str,
+) {
+    for event in live_open_events(signal, strategy_label, delivery_status, delivery_detail) {
+        record_at(
+            &signal.id,
+            event.stage,
+            signal.created_at,
+            event.status.as_str(),
+            event.detail,
+        );
+    }
+}
+
+/// Map the result of persisting the dashboard signal notification into the
+/// workflow `TELEGRAM` event status/detail (never report saved on error).
+pub fn live_delivery_event_from_notification(result: Result<(), String>) -> (String, String) {
+    match result {
+        Ok(()) => (
+            "skipped".to_string(),
+            "dashboard-only · notification saved".to_string(),
+        ),
+        Err(err) => (
+            "failed".to_string(),
+            format!("notification persist failed: {err}"),
+        ),
+    }
 }
 
 fn events_path() -> PathBuf {
@@ -192,5 +265,37 @@ mod tests {
         let stages: Vec<&str> = events.iter().map(|e| e.stage.as_str()).collect();
         assert_eq!(stages, vec!["STAGE-6", "STAGE-7", "STAGE-8", "STAGE-9"]);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn notification_delivery_event_marks_saved_skipped_and_error_failed() {
+        let (status, detail) = live_delivery_event_from_notification(Ok(()));
+        assert_eq!(status, "skipped");
+        assert!(detail.contains("notification saved"));
+        let (status, detail) = live_delivery_event_from_notification(Err("disk full".to_string()));
+        assert_eq!(status, "failed");
+        assert!(detail.contains("disk full"));
+    }
+
+    #[test]
+    fn live_open_events_include_setup_signal_and_dashboard_telegram() {
+        let mut signal =
+            crate::storage::tests::sample_signal("SIG-LIVE", Utc::now(), false, "TOPDOWN_1");
+        signal.entry_price = 4000.0;
+        signal.stop_loss = 4015.0;
+        signal.take_profit_1 = 3970.0;
+        signal.take_profit_2 = 3970.0;
+        let events = live_open_events(
+            &signal,
+            "Top-Down PA V2.2",
+            "skipped",
+            "dashboard-only · notification saved",
+        );
+        let stages: Vec<&str> = events.iter().map(|event| event.stage).collect();
+        assert_eq!(stages, vec!["SETUP", "SIGNAL", "TELEGRAM"]);
+        assert!(events[1].detail.contains("E 4000.00"));
+        assert!(events[1].detail.contains("SL 4015.00"));
+        assert_eq!(events[2].status, "skipped");
+        assert!(events[2].detail.contains("dashboard-only"));
     }
 }

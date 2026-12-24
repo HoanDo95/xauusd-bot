@@ -194,14 +194,17 @@ async fn evaluate(state: &AppState, store: &Rsi50ShadowStore) {
     };
 
     let citation = signal.price_action_notes.clone();
-    let message_id = send_and_insert(state, &config, signal.clone(), &citation).await;
-    if message_id.is_none() {
-        // Duplicate (already inserted) or failed before insert; keep the setup
-        // clear so it can re-arm instead of freezing forever.
-        swing_state.active = None;
-        let _ = store.save_state(&swing_state);
-        return;
-    }
+    let (_message_id, telegram_status, telegram_detail) =
+        match send_and_insert(state, &config, signal.clone(), &citation).await {
+            Some(delivery) => delivery,
+            None => {
+                // Duplicate (already inserted) or failed before insert; keep the setup
+                // clear so it can re-arm instead of freezing forever.
+                swing_state.active = None;
+                let _ = store.save_state(&swing_state);
+                return;
+            }
+        };
     crate::workflow_events::record_at(
         &signal.id,
         "ARMED",
@@ -243,16 +246,7 @@ async fn evaluate(state: &AppState, store: &Rsi50ShadowStore) {
             signal.stop_loss, signal.take_profit_1, signal.take_profit_2
         ),
     );
-    crate::workflow_events::record(
-        &signal.id,
-        "TELEGRAM",
-        if message_id.is_some() {
-            "done"
-        } else {
-            "skipped"
-        },
-        format!("scalp message {:?}", message_id),
-    );
+    crate::workflow_events::record(&signal.id, "TELEGRAM", telegram_status, telegram_detail);
     let signal_id = signal.id.clone();
     swing_state.live_signal_id = Some(signal_id);
     swing_state.live_tp1_hit = false;
@@ -450,10 +444,10 @@ async fn send_outcome(state: &AppState, config: &BotConfig, signal: &Signal) {
         return;
     }
     let chat_ids = crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
-    if chat_ids.is_empty() {
+    let telegram = state.telegram.read().await.clone();
+    if !crate::telegram::should_attempt_delivery(telegram.dashboard_mode(), true, chat_ids.len()) {
         return;
     }
-    let telegram = state.telegram.read().await.clone();
     if let Err(err) = telegram
         .send_outcome_alert_to_chats(signal, &chat_ids)
         .await
@@ -661,7 +655,7 @@ async fn send_and_insert(
     config: &BotConfig,
     mut signal: Signal,
     citation: &str,
-) -> Option<i64> {
+) -> Option<(Option<i64>, &'static str, String)> {
     let chat_ids = crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
     let _gate = state.signal_gate.lock().await;
     let duplicate = state
@@ -689,29 +683,33 @@ async fn send_and_insert(
         return None;
     }
 
-    if config.rsi50_swing_telegram_enabled && !chat_ids.is_empty() {
-        let telegram = state.telegram.read().await.clone();
-        match telegram
+    let telegram = state.telegram.read().await.clone();
+    let (message_id, telegram_status, telegram_detail) = if crate::telegram::should_attempt_delivery(
+        telegram.dashboard_mode(),
+        config.rsi50_swing_telegram_enabled,
+        chat_ids.len(),
+    ) {
+        let result = telegram
             .send_rsi50_swing_signal_alert(&signal, citation, &chat_ids)
-            .await
-        {
-            Ok(sent) => {
-                signal.telegram_message_id = sent.first().map(|(_, id)| *id);
-            }
-            Err(err) => warn!("⚠️ [RSI50 Swing] Không gửi được Telegram: {}", err),
+            .await;
+        let delivery = crate::telegram::telegram_delivery_from_result(result);
+        if delivery.1 == "failed" {
+            warn!("⚠️ [RSI50 Swing] {}", delivery.2);
         }
-    } else if chat_ids.is_empty() {
-        warn!("⚠️ [RSI50 Swing] telegram_alert_chat_ids rỗng — signal chỉ lên dashboard.");
-    } else {
+        delivery
+    } else if !config.rsi50_swing_telegram_enabled {
         info!("⚡ [RSI50 Swing] Telegram đang tắt — signal chỉ lên dashboard.");
-    }
-
-    let message_id = signal.telegram_message_id;
+        (None, "skipped", "Telegram disabled".to_string())
+    } else {
+        warn!("⚠️ [RSI50 Swing] telegram_alert_chat_ids rỗng — signal chỉ lên dashboard.");
+        (None, "skipped", "no Telegram chat configured".to_string())
+    };
+    signal.telegram_message_id = message_id;
     state.signals.write().await.insert(0, signal);
     if let Err(err) = persist_state(state).await {
         warn!("⚠️ [RSI50 Swing] Không lưu được signal: {}", err);
     }
-    Some(message_id.unwrap_or(0))
+    Some((message_id, telegram_status, telegram_detail))
 }
 
 fn round2(value: f64) -> f64 {

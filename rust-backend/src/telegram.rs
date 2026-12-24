@@ -40,6 +40,65 @@ pub fn parse_chat_ids(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Dashboard-only delivery uses `0` as "no network message" sentinel; only
+/// strictly positive ids are real Telegram message ids.
+pub(crate) fn positive_message_id(id: i64) -> Option<i64> {
+    (id > 0).then_some(id)
+}
+
+/// First real Telegram message id from a multi-chat send result.
+pub(crate) fn first_positive_message_id(sent: &[(String, i64)]) -> Option<i64> {
+    sent.iter().find_map(|(_, id)| positive_message_id(*id))
+}
+
+/// True when a signal/outcome alert should call the notifier: either a real
+/// Telegram target exists or the notifier is in dashboard-only mode (where the
+/// call persists an internal notification without network).
+pub(crate) fn should_attempt_delivery(
+    dashboard_mode: bool,
+    enabled: bool,
+    chat_count: usize,
+) -> bool {
+    enabled && (dashboard_mode || chat_count > 0)
+}
+
+/// Workflow `TELEGRAM` event status/detail for a signal delivery result.
+pub(crate) fn telegram_workflow_event(message_id: Option<i64>) -> (&'static str, String) {
+    match message_id.and_then(positive_message_id) {
+        Some(id) => ("done", format!("scalp message {id}")),
+        None => ("skipped", "dashboard-only · không gửi Telegram".to_string()),
+    }
+}
+
+/// Multi-chat delivery outcome: dashboard-only success is skipped, real send
+/// errors must surface as `failed` (never silently reported as dashboard-only).
+pub(crate) fn telegram_delivery_from_result(
+    result: Result<Vec<(String, i64)>, String>,
+) -> (Option<i64>, &'static str, String) {
+    match result {
+        Ok(sent) => {
+            let id = first_positive_message_id(&sent);
+            let (status, detail) = telegram_workflow_event(id);
+            (id, status, detail)
+        }
+        Err(err) => (None, "failed", format!("Telegram delivery failed: {err}")),
+    }
+}
+
+/// Single-chat delivery outcome (legacy scanner SendResult<i64>).
+pub(crate) fn telegram_delivery_from_single(
+    result: Result<i64, String>,
+) -> (Option<i64>, &'static str, String) {
+    match result {
+        Ok(raw) => {
+            let id = positive_message_id(raw);
+            let (status, detail) = telegram_workflow_event(id);
+            (id, status, detail)
+        }
+        Err(err) => (None, "failed", format!("Telegram delivery failed: {err}")),
+    }
+}
+
 /// A scenario is actionable for the scalp mirror when it is not reference-only
 /// and either structurally valid or already triggered by price.
 fn scenario_is_actionable(scenario: &Scenario, price: Option<f64>) -> bool {
@@ -5534,5 +5593,83 @@ mod tests {
                 "error should mention internal persistence failure, got: {err}"
             ),
         }
+    }
+
+    #[test]
+    fn delivery_message_ids_treat_zero_as_unsent() {
+        assert_eq!(positive_message_id(0), None);
+        assert_eq!(positive_message_id(-1), None);
+        assert_eq!(positive_message_id(42), Some(42));
+        assert_eq!(first_positive_message_id(&[("scalp".to_string(), 0)]), None);
+        assert_eq!(
+            first_positive_message_id(&[("primary".to_string(), 0), ("scalp".to_string(), 42)]),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn should_attempt_delivery_uses_dashboard_mode_without_chat_ids() {
+        assert!(should_attempt_delivery(true, true, 0));
+        assert!(should_attempt_delivery(true, true, 1));
+        assert!(should_attempt_delivery(false, true, 1));
+        assert!(!should_attempt_delivery(false, true, 0));
+        assert!(!should_attempt_delivery(true, false, 1));
+    }
+
+    #[test]
+    fn delivery_result_helpers_report_failed_instead_of_dashboard() {
+        let (id, status, detail) =
+            telegram_delivery_from_result(Ok(vec![("scalp".to_string(), 0)]));
+        assert_eq!(id, None);
+        assert_eq!(status, "skipped");
+        assert!(detail.contains("dashboard-only"));
+
+        let (id, status, _) = telegram_delivery_from_result(Ok(vec![("scalp".to_string(), 42)]));
+        assert_eq!(id, Some(42));
+        assert_eq!(status, "done");
+
+        let (id, status, detail) = telegram_delivery_from_result(Err("boom".to_string()));
+        assert_eq!(id, None);
+        assert_eq!(status, "failed");
+        assert!(detail.contains("boom"));
+
+        let (id, status, _) = telegram_delivery_from_single(Ok(0));
+        assert_eq!(id, None);
+        assert_eq!(status, "skipped");
+
+        let (id, status, detail) = telegram_delivery_from_single(Err("network".to_string()));
+        assert_eq!(id, None);
+        assert_eq!(status, "failed");
+        assert!(detail.contains("network"));
+    }
+
+    #[tokio::test]
+    async fn dashboard_signal_alert_records_with_empty_chat_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(NotificationStore::new(
+            dir.path().join("notifications.jsonl"),
+        ));
+        let notifier =
+            TelegramNotifier::new(String::new(), String::new()).with_notifications(store.clone());
+        let signal = sample_signal();
+        let sent = notifier
+            .send_daily_signal_alert(&signal, "test citation", &[])
+            .await
+            .unwrap();
+        assert_eq!(sent.first().map(|(_, id)| *id), Some(0));
+        assert_eq!(store.list(None, None, false, None, 10).await.total, 1);
+    }
+
+    #[test]
+    fn workflow_telegram_event_marks_dashboard_only_as_skipped() {
+        let (status, detail) = telegram_workflow_event(None);
+        assert_eq!(status, "skipped");
+        assert!(detail.contains("dashboard-only"));
+        let (status, detail) = telegram_workflow_event(Some(0));
+        assert_eq!(status, "skipped");
+        assert!(detail.contains("dashboard-only"));
+        let (status, detail) = telegram_workflow_event(Some(42));
+        assert_eq!(status, "done");
+        assert_eq!(detail, "scalp message 42");
     }
 }

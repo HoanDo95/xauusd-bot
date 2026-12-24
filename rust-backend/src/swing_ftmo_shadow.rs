@@ -394,15 +394,17 @@ fn update_open_records(store: &mut SwingFtmoShadowStore, bar: &Candle) -> Vec<Sw
 
 fn overlay_block_reason(
     records: &[SwingFtmoRecord],
+    variant: &str,
     side: &str,
     decision_ts_ms: i64,
     risk_points: f64,
 ) -> Option<String> {
+    let scoped: Vec<&SwingFtmoRecord> = records.iter().filter(|r| r.variant == variant).collect();
     let entry_day = prague_date(decision_ts_ms);
-    if records.iter().any(|r| r.accepted && r.status == "OPEN") {
+    if scoped.iter().any(|r| r.accepted && r.status == "OPEN") {
         return Some("concurrent".to_string());
     }
-    let realized_today: f64 = records
+    let realized_today: f64 = scoped
         .iter()
         .filter(|r| {
             r.accepted
@@ -416,14 +418,14 @@ fn overlay_block_reason(
     if realized_today <= -2.0 + 1e-9 {
         return Some("daily_loss".to_string());
     }
-    let count_today = records
+    let count_today = scoped
         .iter()
         .filter(|r| r.accepted && prague_date(r.signal_close_ts) == entry_day)
         .count();
     if count_today >= 3 {
         return Some("quota".to_string());
     }
-    if let Some(last_same) = records
+    if let Some(last_same) = scoped
         .iter()
         .filter(|r| r.accepted && r.side == side)
         .map(|r| r.signal_close_ts)
@@ -434,7 +436,7 @@ fn overlay_block_reason(
         }
     }
     let risk_pct = risk_points * USD_PER_PRICE_UNIT / START_BALANCE * 100.0;
-    let risk_today: f64 = records
+    let risk_today: f64 = scoped
         .iter()
         .filter(|r| r.accepted && prague_date(r.signal_close_ts) == entry_day)
         .map(|r| r.risk_points * USD_PER_PRICE_UNIT / START_BALANCE * 100.0)
@@ -561,6 +563,7 @@ pub fn process_m15_bar(
                     };
                     let blocked = overlay_block_reason(
                         &store.state.records,
+                        variant,
                         &levels.side,
                         decision_ts_ms,
                         levels.risk_points,
@@ -660,8 +663,11 @@ pub fn shadow_close_notification(rec: &SwingFtmoRecord) -> (String, String) {
     let stress = rec.net_r_stress.unwrap_or(0.0);
     let usd = net * rec.risk_points * USD_PER_PRICE_UNIT;
     let title = format!(
-        "SHADOW OUTCOME · {} · {} · {}",
-        rec.variant, rec.side, rec.status
+        "SHADOW {}OUTCOME · {} · {} · {}",
+        if rec.accepted { "" } else { "RAW " },
+        rec.variant,
+        rec.side,
+        rec.status
     );
     let body = format!(
         "Đóng lúc: {}\n\
@@ -687,7 +693,7 @@ pub fn shadow_close_notification(rec: &SwingFtmoRecord) -> (String, String) {
         if rec.accepted {
             ""
         } else {
-            " (raw — bị guardrail chặn)"
+            " (raw — bị guardrail chặn, không tính guarded)"
         }
     );
     (title, body)
@@ -1031,7 +1037,13 @@ mod tests {
         // 2023-11-15 10:13 UTC (~11:13 Prague) so all synthetic closes stay on one Prague day.
         rec.signal_close_ts = 1_700_043_200_000 + M15_MS;
         assert_eq!(
-            overlay_block_reason(&[rec.clone()], "SELL", rec.signal_close_ts + M15_MS, 15.0),
+            overlay_block_reason(
+                &[rec.clone()],
+                "fixed_sl_15",
+                "SELL",
+                rec.signal_close_ts + M15_MS,
+                15.0
+            ),
             Some("concurrent".to_string())
         );
         let mut closed1 = rec.clone();
@@ -1044,8 +1056,63 @@ mod tests {
         closed2.signal_close_ts = rec.signal_close_ts + 4 * M15_MS;
         let decision = rec.signal_close_ts + 10 * M15_MS;
         assert_eq!(
-            overlay_block_reason(&[closed1, closed2], "SELL", decision, 15.0),
+            overlay_block_reason(&[closed1, closed2], "fixed_sl_15", "SELL", decision, 15.0),
             Some("daily_loss".to_string())
+        );
+    }
+
+    #[test]
+    fn test_overlay_is_scoped_per_variant() {
+        let mut filter = sample_record("filter_struct_15_20", "BUY", true);
+        filter.status = "OPEN".to_string();
+        filter.signal_close_ts = 1_700_043_200_000 + M15_MS;
+        let decision = filter.signal_close_ts + M15_MS;
+        assert_eq!(
+            overlay_block_reason(
+                std::slice::from_ref(&filter),
+                "filter_struct_15_20",
+                "SELL",
+                decision,
+                15.0,
+            ),
+            Some("concurrent".to_string())
+        );
+        assert_eq!(
+            overlay_block_reason(
+                std::slice::from_ref(&filter),
+                "fixed_sl_15",
+                "SELL",
+                decision,
+                15.0,
+            ),
+            None,
+            "an open filter_struct trade must not block the independent fixed_sl_15 variant"
+        );
+    }
+
+    #[test]
+    fn test_blocked_raw_outcome_is_labelled_and_excluded_from_guarded() {
+        let mut rec = sample_record("fixed_sl_15", "SELL", false);
+        rec.status = "TP2".to_string();
+        rec.blocked_reason = Some("concurrent".to_string());
+        rec.closed_at = Some("2026-12-22T13:15:00+00:00".to_string());
+        rec.closed_at_ms = Some(rec.signal_close_ts + M15_MS);
+        rec.gross_r = Some(3.0);
+        rec.net_r = Some(3.0 - 0.30 / 15.0);
+        rec.net_r_stress = Some(3.0 - 0.50 / 15.0);
+        let (title, body) = shadow_close_notification(&rec);
+        assert!(title.contains("RAW OUTCOME"), "got title: {title}");
+        assert!(
+            body.to_lowercase().contains("raw") && body.to_lowercase().contains("guardrail"),
+            "got body: {body}"
+        );
+        let summary = compute_summary(std::slice::from_ref(&rec));
+        let fixed = &summary["variants"]["fixed_sl_15"];
+        assert_eq!(fixed["guarded"]["trades"].as_u64(), Some(0));
+        assert_eq!(fixed["raw"]["trades"].as_u64(), Some(1));
+        assert!(
+            (fixed["raw"]["netR"].as_f64().unwrap() - rec.net_r.unwrap()).abs() < 1e-9,
+            "raw stats should include blocked hypothetical outcome"
         );
     }
 

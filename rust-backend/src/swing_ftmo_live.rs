@@ -474,42 +474,59 @@ async fn insert_live_signals(state: &AppState, signals: Vec<Signal>) -> usize {
     let _gate = state.signal_gate.lock().await;
     let mut inserted = Vec::new();
     {
-        let mut store = state.signals.write().await;
+        let store = state.signals.read().await;
         for signal in signals {
             let duplicate = store
                 .iter()
-                .any(|existing| !existing.is_simulated && existing.dedup_key == signal.dedup_key);
+                .any(|existing| !existing.is_simulated && existing.dedup_key == signal.dedup_key)
+                || inserted
+                    .iter()
+                    .any(|existing: &Signal| existing.dedup_key == signal.dedup_key);
             if duplicate {
                 continue;
             }
-            store.insert(0, signal.clone());
             inserted.push(signal);
         }
     }
-    drop(_gate);
     if inserted.is_empty() {
         return 0;
     }
+    // Write notifications + workflow events BEFORE the signal becomes visible
+    // in state/SSE, so WorkflowPanel never fetches an empty event list.
+    for signal in &inserted {
+        let body = live_signal_notification_html(signal);
+        let delivery = state
+            .notifications
+            .try_push("scalp", Some("signal"), &body, Some(&signal.id))
+            .await
+            .map(|_| ());
+        let (delivery_status, delivery_detail) =
+            crate::workflow_events::live_delivery_event_from_notification(delivery);
+        if delivery_status == "failed" {
+            warn!(
+                "[SwingFTMO-Live] signal {} notification failed: {}",
+                signal.id, delivery_detail
+            );
+        }
+        crate::workflow_events::record_live_open(
+            signal,
+            "Swing FTMO 0.05",
+            &delivery_status,
+            &delivery_detail,
+        );
+    }
+    let count = inserted.len();
+    {
+        let mut store = state.signals.write().await;
+        for signal in inserted {
+            store.insert(0, signal);
+        }
+    }
+    drop(_gate);
     if let Err(err) = persist_state(state).await {
         warn!("[SwingFTMO-Live] persist signals failed: {}", err);
     }
-    for signal in &inserted {
-        let title = format!(
-            "LIVE Swing FTMO 0.05 · {} {} · {}",
-            signal.symbol,
-            signal.signal_type.as_str(),
-            variant_label(match signal.ledger() {
-                LEDGER_SWING_FTMO_FIXED => "fixed_sl_15",
-                _ => "filter_struct_15_20",
-            })
-        );
-        let body = live_signal_notification_html(signal);
-        state
-            .notifications
-            .push_plain("scalp", "signal", &title, &body, Some(&signal.id))
-            .await;
-    }
-    inserted.len()
+    count
 }
 
 pub fn spawn_swing_ftmo_live_worker(state: AppState) {

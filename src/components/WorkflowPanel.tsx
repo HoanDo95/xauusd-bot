@@ -20,8 +20,11 @@ import {
 } from 'lucide-react';
 import { Signal, WorkflowEvent } from '../types';
 import {
+  activeNodeOf,
   applyWorkflowEvents,
   buildWorkflow,
+  isOpenSignalStatus,
+  telegramStatusText,
   workflowKind,
   workflowKindLabel,
   type WorkflowNode,
@@ -123,10 +126,6 @@ function signalLabel(signal: Signal): string {
     minute: '2-digit',
   });
   return `${workflowKindLabel(signal)} · ${signal.signal_type} · ${time}`;
-}
-
-function activeNodeOf(nodes: WorkflowNode[]): WorkflowNode | undefined {
-  return nodes.find((node) => node.state === 'active') ?? nodes[nodes.length - 1];
 }
 
 export const WorkflowPanel: React.FC<Props> = ({
@@ -241,15 +240,23 @@ export const WorkflowPanel: React.FC<Props> = ({
       return;
     }
     let cancelled = false;
-    fetchWorkflowEvents(selected.id)
-      .then((response) => {
-        if (!cancelled) setEvents(response.events ?? []);
-      })
-      .catch(() => {
-        if (!cancelled) setEvents([]);
-      });
+    let load = () => {
+      const id = selected.id;
+      fetchWorkflowEvents(id)
+        .then((response) => {
+          if (!cancelled) setEvents(response.events ?? []);
+        })
+        .catch(() => {
+          if (!cancelled) setEvents([]);
+        });
+    };
+    load();
+    // Workers may append workflow events a moment after the signal SSE frame;
+    // one delayed refetch catches that ordering window.
+    const retry = window.setTimeout(load, 1500);
     return () => {
       cancelled = true;
+      window.clearTimeout(retry);
     };
   }, [selected?.id, selected?.status, selected?.outcome_at, refreshTick]);
 
@@ -258,11 +265,11 @@ export const WorkflowPanel: React.FC<Props> = ({
     [events, selected],
   );
   const selectedNode =
-    nodes.find((node) => node.id === selectedNodeId) ?? activeNodeOf(nodes);
+    nodes.find((node) => node.id === selectedNodeId) ?? activeNodeOf(nodes, selected);
 
   useEffect(() => {
-    setSelectedNodeId(activeNodeOf(nodes)?.id ?? null);
-  }, [selected?.id, nodes]);
+    setSelectedNodeId(activeNodeOf(nodes, selected)?.id ?? null);
+  }, [selected?.id, selected?.status, nodes]);
 
   const selectSignal = (id: string) => {
     setInternalSelectedId(id);
@@ -327,9 +334,6 @@ export const WorkflowPanel: React.FC<Props> = ({
       moveStation(nodes.length);
     }
   };
-
-  const activeSignal =
-    selected && !['Target2Hit', 'StopLossHit', 'Cancelled'].includes(selected.status);
 
   return (
     <section
@@ -451,7 +455,7 @@ export const WorkflowPanel: React.FC<Props> = ({
               ) : (
                 filteredSignals.map((signal) => {
                   const isSelected = signal.id === selected?.id;
-                  const isLive = !['Target2Hit', 'StopLossHit', 'Cancelled'].includes(signal.status);
+                  const isLive = isOpenSignalStatus(signal.status);
                   return (
                     <button
                       key={signal.id}
@@ -531,7 +535,13 @@ export const WorkflowPanel: React.FC<Props> = ({
                     <span>{new Date(selected.created_at).toLocaleString('vi-VN', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}</span>
                     <span className="inline-flex items-center gap-1.5">
                       <ShieldCheck className="w-3 h-3 text-emerald-400/70" />
-                      view-only · no lot/risk
+                      view-only · không auto-trade
+                      {(selected.recommended_lot_size ?? 0) > 0
+                        ? ` · ref ${selected.recommended_lot_size!.toFixed(2)} lot`
+                        : ''}
+                      {(selected.risk_amount_usd ?? 0) > 0
+                        ? ` · $${selected.risk_amount_usd!.toFixed(2)}`
+                        : ''}
                     </span>
                   </div>
                 </div>
@@ -629,8 +639,8 @@ export const WorkflowPanel: React.FC<Props> = ({
                         </div>
                         <div>
                           <div className="text-neutral-500">Telegram</div>
-                          <div className={selected.telegram_message_id ? 'text-emerald-300' : 'text-neutral-400'}>
-                            {selected.is_simulated ? 'SIM' : selected.telegram_message_id ? `#${selected.telegram_message_id}` : 'pending'}
+                          <div className={telegramStatusText(selected, events) === 'failed' ? 'text-rose-300' : telegramStatusText(selected, events) === 'pending' ? 'text-neutral-400' : 'text-emerald-300'}>
+                            {telegramStatusText(selected, events)}
                           </div>
                         </div>
                         <div>
