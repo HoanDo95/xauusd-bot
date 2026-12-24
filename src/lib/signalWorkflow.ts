@@ -162,7 +162,7 @@ function tp1Node(signal: Signal, daily: boolean): WorkflowNode {
   const blocked = status === 'StopLossHit' || status === 'Cancelled';
   return {
     id: 'tp1',
-    title: daily ? 'TP1 zone 20 giá' : 'TP1 +2R',
+    title: daily ? 'TP1 +2R (30 giá)' : 'TP1 +2R',
     detail: tp1Hit
       ? `Đã chạm ${signal.take_profit_1.toFixed(2)}`
       : blocked
@@ -180,7 +180,7 @@ function runnerNode(signal: Signal, daily: boolean): WorkflowNode {
   if (status === 'Target2Hit') {
     return {
       id: 'runner',
-      title: daily ? 'TP2 zone 40–50' : 'Runner TP2 / kết thúc',
+      title: daily ? 'TP2 +3R (45 giá)' : 'Runner TP2 / kết thúc',
       detail: `TP2 hit ${signal.take_profit_2.toFixed(2)}`,
       time: fmtIso(signal.outcome_at),
       state: 'done',
@@ -208,7 +208,7 @@ function runnerNode(signal: Signal, daily: boolean): WorkflowNode {
     return {
       id: 'runner',
       title: daily ? 'Runner TP2' : 'Runner TP2 / kết thúc',
-      detail: 'TP1 đã book · runner dừng BE+1',
+      detail: 'Chạm TP1 2R - runner dừng tại TP1 (khóa 2R)',
       time: fmtIso(signal.outcome_at),
       state: 'done',
     };
@@ -217,13 +217,13 @@ function runnerNode(signal: Signal, daily: boolean): WorkflowNode {
     return {
       id: 'runner',
       title: daily ? 'Runner TP2' : 'Runner TP2 / kết thúc',
-      detail: 'TP1 đã book · đang chờ TP2 hoặc SL sau TP1',
+      detail: 'Chạm TP1 2R - khóa stop tại TP1, chờ TP2 3R',
       state: 'active',
     };
   }
   return {
     id: 'runner',
-    title: daily ? 'TP2 zone 40–50' : 'Runner TP2 / kết thúc',
+      title: daily ? 'TP2 +3R (45 giá)' : 'Runner TP2 / kết thúc',
     detail: 'Chờ TP1 trước',
     state: 'waiting',
   };
@@ -388,7 +388,7 @@ export function buildWorkflow(signal?: Signal | null): WorkflowNode[] {
       {
         id: 'signal',
         title: 'Tạo Signal',
-        detail: 'Entry/SL/TP zone view',
+        detail: 'Entry / SL 15 / TP 2R-3R',
         state: 'waiting',
       },
       {
@@ -400,7 +400,7 @@ export function buildWorkflow(signal?: Signal | null): WorkflowNode[] {
       {
         id: 'tp1',
         title: 'TP1',
-        detail: 'Chờ TP1 zone',
+        detail: 'Chờ TP1 2R',
         state: 'waiting',
       },
       {
