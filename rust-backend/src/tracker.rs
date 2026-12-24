@@ -519,18 +519,22 @@ where
 }
 
 /// Tính hiệu suất từ lịch sử tín hiệu. Chỉ tính lệnh THẬT (`!is_simulated`).
+/// One pass: counters + canonical closed R from `pnl::closed_r`.
 pub fn compute_stats(signals: &[Signal]) -> SignalStats {
     let mut stats = SignalStats {
         total: signals.len(),
         ..SignalStats::default()
     };
+    let mut gross_win = 0.0;
+    let mut gross_loss = 0.0;
+    let mut net = 0.0;
+    let mut r_closed = 0usize;
 
     for signal in signals {
         if signal.is_simulated {
             stats.simulated += 1;
             continue;
         }
-
         stats.live += 1;
         match signal.status {
             SignalStatus::Active | SignalStatus::Target1Hit => stats.active += 1,
@@ -551,6 +555,15 @@ pub fn compute_stats(signals: &[Signal]) -> SignalStats {
                 stats.closed += 1;
             }
         }
+        if let Some(r) = crate::pnl::closed_r(signal) {
+            net += r;
+            r_closed += 1;
+            if r >= 0.0 {
+                gross_win += r;
+            } else {
+                gross_loss += -r;
+            }
+        }
     }
 
     let wins = stats.tp1_hits + stats.tp2_hits;
@@ -559,44 +572,9 @@ pub fn compute_stats(signals: &[Signal]) -> SignalStats {
     } else {
         0.0
     };
-
-    let mut gross_win = 0.0;
-    let mut gross_loss = 0.0;
-    let mut net = 0.0;
-    let mut closed = 0usize;
-
-    for signal in signals.iter().filter(|signal| !signal.is_simulated) {
-        let risk = (signal.entry_price - signal.stop_loss).abs();
-        if risk <= f64::EPSILON {
-            continue;
-        }
-
-        let r = match signal.status {
-            SignalStatus::Target1Closed => (signal.take_profit_1 - signal.entry_price).abs() / risk,
-            SignalStatus::Target2Hit => (signal.take_profit_2 - signal.entry_price).abs() / risk,
-            SignalStatus::StopLossHit => -1.0,
-            SignalStatus::Cancelled => signal
-                .exit_price
-                .map(|exit| match signal.signal_type {
-                    SignalType::Buy => (exit - signal.entry_price) / risk,
-                    SignalType::Sell => (signal.entry_price - exit) / risk,
-                })
-                .unwrap_or(0.0),
-            SignalStatus::Active | SignalStatus::Target1Hit => continue,
-        };
-
-        net += r;
-        closed += 1;
-        if r >= 0.0 {
-            gross_win += r;
-        } else {
-            gross_loss += -r;
-        }
-    }
-
     stats.net_r = round2(net);
-    stats.avg_r = if closed > 0 {
-        round2(net / closed as f64)
+    stats.avg_r = if r_closed > 0 {
+        round2(net / r_closed as f64)
     } else {
         0.0
     };
