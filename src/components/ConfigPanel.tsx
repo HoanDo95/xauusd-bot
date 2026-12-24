@@ -1167,7 +1167,7 @@ export const ConfigPanel: React.FC<Props> = ({
                 className="accent-emerald-500 w-4 h-4 rounded cursor-pointer"
               />
               <span className="font-semibold text-emerald-200">
-                Swing FTMO 0.05 live view-only (2 variant, sổ FTMO riêng, fixed 0.05 lot)
+Swing FTMO 0.05 live view-only (1 variant cap SL cấu trúc ≤15, sổ FTMO riêng, fixed 0.05 lot)
               </span>
             </label>
             <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">

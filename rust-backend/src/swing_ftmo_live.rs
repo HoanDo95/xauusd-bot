@@ -38,7 +38,7 @@ const H4_MS: i64 = 4 * H1_MS;
 const D1_MS: i64 = 24 * H1_MS;
 const M15_MS: i64 = 15 * 60 * 1000;
 const STATE_FILE: &str = "swing_ftmo_live_state.json";
-const LIVE_VARIANTS: [&str; 1] = ["fixed_sl_15"];
+const LIVE_VARIANTS: [&str; 1] = ["cap_struct_15"];
 const USD_PER_PRICE_UNIT: f64 = 5.0;
 const FIXED_LOT: f64 = 0.05;
 const ENGINE_BALANCE_REF: f64 = 10_000.0;
@@ -73,7 +73,7 @@ impl Default for SwingFtmoLiveState {
 pub fn ledger_for_variant(variant: &str) -> &'static str {
     match variant {
         "filter_struct_15_20" => LEDGER_SWING_FTMO_FILTER,
-        "fixed_sl_15" => LEDGER_SWING_FTMO_FIXED,
+        "fixed_sl_15" | "cap_struct_15" => LEDGER_SWING_FTMO_FIXED,
         other => {
             if other == LEDGER_SWING_FTMO_FIXED {
                 LEDGER_SWING_FTMO_FIXED
@@ -86,8 +86,9 @@ pub fn ledger_for_variant(variant: &str) -> &'static str {
 
 pub fn variant_label(variant: &str) -> &str {
     match variant {
-        "filter_struct_15_20" => "Filter SL cấu trúc 15–20",
+        "filter_struct_15_20" => "Filter SL cấu trúc 15-20",
         "fixed_sl_15" => "Fixed SL 15",
+        "cap_struct_15" => "Cap SL cấu trúc ≤15",
         other => other,
     }
 }
@@ -202,6 +203,13 @@ fn build_live_signal(
         context.d1.bias
     );
     let sl_reason = match variant {
+        "cap_struct_15" => format!(
+            "SL cấu trúc tối đa 15 tại {:.2} = entry {:.2} {} {:.2} giá; TP1 2R / TP2 3R.",
+            levels.stop_loss,
+            levels.entry,
+            if side == "BUY" { "-" } else { "+" },
+            levels.risk_points
+        ),
         "fixed_sl_15" => format!(
             "SL cố định 15 giá tại {:.2} = entry {:.2} {} 15 giá; TP1 2R / TP2 3R.",
             levels.stop_loss,
@@ -302,9 +310,12 @@ fn build_live_signal(
 
 /// Build the dashboard notification HTML for a newly opened Swing FTMO signal.
 fn live_signal_notification_html(signal: &Signal) -> String {
-    let variant = match signal.ledger() {
-        LEDGER_SWING_FTMO_FIXED => "fixed_sl_15",
-        _ => "filter_struct_15_20",
+    let variant = if signal.id.starts_with("SIG-SWFTMO-cap_struct_15-") {
+        "cap_struct_15"
+    } else if signal.ledger() == LEDGER_SWING_FTMO_FIXED {
+        "fixed_sl_15"
+    } else {
+        "filter_struct_15_20"
     };
     let risk_pct = signal.risk_amount_usd / ENGINE_BALANCE_REF * 100.0;
     format!(
@@ -537,7 +548,7 @@ pub fn spawn_swing_ftmo_live_worker(state: AppState) {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("data"));
     info!(
-        "[SwingFTMO-Live] worker starting: feed={} data_dir={} variants={:?} (view-only, 1 ledger fixed_sl_15)",
+        "[SwingFTMO-Live] worker starting: feed={} data_dir={} variants={:?} (view-only, 1 ledger cap_struct_15)",
         feed_path,
         data_dir.display(),
         LIVE_VARIANTS
@@ -813,10 +824,12 @@ mod tests {
             now,
             SOURCE_EXNESS,
         );
-        assert_eq!(signals.len(), 1, "live only emits fixed_sl_15");
+        assert_eq!(signals.len(), 1, "live only emits cap_struct_15");
         assert_eq!(signals[0].ledger(), LEDGER_SWING_FTMO_FIXED);
-        assert!(signals[0].dedup_key.starts_with("SWFTMO_fixed_sl_15_"));
+        assert!(signals[0].dedup_key.starts_with("SWFTMO_cap_struct_15_"));
+        assert!(signals[0].id.starts_with("SIG-SWFTMO-cap_struct_15-"));
         assert_eq!(signals[0].risk_points, 15.0);
+        assert!(signals[0].sl_reason.contains("tối đa 15"));
         assert!(live_state.last_signal_day.is_some());
 
         // Same VN day is consumed: no new analyzer signal/backfill.
@@ -900,6 +913,47 @@ mod tests {
             next.is_empty(),
             "existing fixed ledger blocks the only live stream"
         );
+    }
+
+    #[test]
+    fn cap_live_variant_keeps_structural_sl_within_15_and_caps_wider_sl() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 22, 7, 15, 0).unwrap();
+        let bar_ts = now.timestamp_millis() - M15_MS;
+        let bar = base_bar(bar_ts, 4000.0);
+        let mut analyzer = sample_analyzer_signal();
+        analyzer.stop_loss = 3987.0; // risk 13 <= 15: keep structural SL
+        let ctx = context_with_trend("BULLISH", "BULLISH");
+        let config = BotConfig {
+            account_balance: 10_000.0,
+            risk_percentage: 0.8,
+            ..BotConfig::default()
+        };
+        let mut state = SwingFtmoLiveState::default();
+        let signals = create_candidates_for_analyzer(
+            &mut state,
+            &[],
+            &config,
+            true,
+            Some(analyzer),
+            &ctx,
+            &bar,
+            bar_ts,
+            now,
+            SOURCE_EXNESS,
+        );
+        assert_eq!(signals.len(), 1);
+        let signal = &signals[0];
+        assert_eq!(signal.risk_points, 13.0);
+        assert_eq!(signal.stop_loss, 3987.0);
+        assert!((signal.take_profit_1 - 4026.0).abs() < 1e-9);
+        assert!((signal.take_profit_2 - 4039.0).abs() < 1e-9);
+        assert!((signal.risk_amount_usd - 65.0).abs() < 1e-9);
+        assert_eq!(signal.ledger(), LEDGER_SWING_FTMO_FIXED);
+        assert!(signal.id.starts_with("SIG-SWFTMO-cap_struct_15-"));
+        assert!(signal.dedup_key.starts_with("SWFTMO_cap_struct_15_"));
+        assert!(signal.sl_reason.contains("tối đa 15"));
+        let html = live_signal_notification_html(signal);
+        assert!(html.contains("Cap SL cấu trúc"));
     }
 
     #[test]
@@ -1007,7 +1061,7 @@ mod tests {
         assert_eq!(
             allowed.len(),
             1,
-            "same day can still trigger one fixed_sl_15 signal after news window"
+            "same day can still trigger one cap_struct_15 signal after news window"
         );
         assert_eq!(allowed[0].ledger(), LEDGER_SWING_FTMO_FIXED);
     }

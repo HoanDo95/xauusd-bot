@@ -279,14 +279,27 @@ pub(crate) fn build_levels(
             }
             (sl, risk)
         }
+        "cap_struct_15" => {
+            if raw_risk <= 15.0 + 1e-9 {
+                (raw_sl, raw_risk)
+            } else {
+                let sl = round2(entry - side_sign as f64 * 15.0);
+                let risk = (entry - sl).abs();
+                if risk <= 1e-9 {
+                    return None;
+                }
+                (sl, risk)
+            }
+        }
         _ => return None,
     };
-    let take_profit_1 = if variant == "fixed_sl_15" {
+    let round_tp = variant == "fixed_sl_15" || variant == "cap_struct_15";
+    let take_profit_1 = if round_tp {
         round2(entry + side_sign as f64 * 2.0 * risk_points)
     } else {
         entry + side_sign as f64 * 2.0 * risk_points
     };
-    let take_profit_2 = if variant == "fixed_sl_15" {
+    let take_profit_2 = if round_tp {
         round2(entry + side_sign as f64 * 3.0 * risk_points)
     } else {
         entry + side_sign as f64 * 3.0 * risk_points
@@ -992,6 +1005,23 @@ mod tests {
         assert!(sell.stop_loss > sell.entry);
         assert!(sell.take_profit_1 < sell.entry);
         assert!(sell.take_profit_2 < sell.take_profit_1);
+
+        let inside_buy = build_levels("BUY", 2000.0, 1987.0, "cap_struct_15").unwrap();
+        assert!((inside_buy.stop_loss - 1987.0).abs() < 1e-9);
+        assert!((inside_buy.risk_points - 13.0).abs() < 1e-9);
+        assert!((inside_buy.take_profit_1 - 2026.0).abs() < 1e-9);
+        assert!((inside_buy.take_profit_2 - 2039.0).abs() < 1e-9);
+        let wide_buy = build_levels("BUY", 2000.0, 1970.0, "cap_struct_15").unwrap();
+        assert!((wide_buy.stop_loss - 1985.0).abs() < 1e-9);
+        assert!((wide_buy.risk_points - 15.0).abs() < 1e-9);
+        let inside_sell = build_levels("SELL", 2000.0, 2013.0, "cap_struct_15").unwrap();
+        assert!((inside_sell.stop_loss - 2013.0).abs() < 1e-9);
+        assert!((inside_sell.risk_points - 13.0).abs() < 1e-9);
+        assert!((inside_sell.take_profit_1 - 1974.0).abs() < 1e-9);
+        assert!((inside_sell.take_profit_2 - 1961.0).abs() < 1e-9);
+        let wide_sell = build_levels("SELL", 2000.0, 2030.0, "cap_struct_15").unwrap();
+        assert!((wide_sell.stop_loss - 2015.0).abs() < 1e-9);
+        assert!((wide_sell.risk_points - 15.0).abs() < 1e-9);
     }
 
     #[test]
