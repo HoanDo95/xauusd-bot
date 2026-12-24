@@ -388,7 +388,7 @@ export function buildWorkflow(signal?: Signal | null): WorkflowNode[] {
       {
         id: 'signal',
         title: 'Tạo Signal',
-        detail: 'Entry / SL 15 / TP 2R-3R',
+        detail: 'Entry tại M15 close / SL 15 / TP 2R-3R',
         state: 'waiting',
       },
       {

@@ -8,14 +8,20 @@ fn r_multiple(signal: &crate::models::Signal) -> Option<f64> {
         return None;
     }
     match signal.status {
-        crate::models::SignalStatus::Target1Hit | crate::models::SignalStatus::Target1Closed => {
+        crate::models::SignalStatus::Target1Hit => None,
+        crate::models::SignalStatus::Target1Closed => {
             Some((signal.take_profit_1 - signal.entry_price).abs() / risk)
         }
         crate::models::SignalStatus::Target2Hit => {
             Some((signal.take_profit_2 - signal.entry_price).abs() / risk)
         }
         crate::models::SignalStatus::StopLossHit => Some(-1.0),
-        crate::models::SignalStatus::Cancelled => Some(0.0),
+        crate::models::SignalStatus::Cancelled => {
+            signal.exit_price.map(|exit| match signal.signal_type {
+                crate::models::SignalType::Buy => (exit - signal.entry_price) / risk,
+                crate::models::SignalType::Sell => (signal.entry_price - exit) / risk,
+            })
+        }
         crate::models::SignalStatus::Active => None,
     }
 }

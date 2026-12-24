@@ -7,8 +7,9 @@
 //! - only a closed M15 candle can confirm a trigger;
 //! - one direction can be active at a time (opposite triggers are logged as
 //!   blocked references, never inserted);
-//! - Entry is the daily trigger; SL/TP use the Daily View zone view
-//!   SL20/TP20/TP40-50, matching the Telegram message;
+//! - Entry is the M15 close that confirms the trigger (executable price at
+//!   the moment the signal is emitted); SL/TP are fixed SL15 / TP1 2R / TP2 3R
+//!   anchored to that close; scenario levels remain trigger context only;
 //! - an untriggered plan carries into the next slot only when the plan matches;
 //! - the Telegram alert goes to the scalp channel only and includes a citation.
 
@@ -294,12 +295,14 @@ fn build_signal(
     now: DateTime<Utc>,
 ) -> Option<Signal> {
     let side = side_for(scenario)?;
-    let entry = scenario.entry.or(scenario.trigger_price)?;
+    let entry = round2(candle.close);
     if !entry.is_finite() || entry <= 0.0 {
         return None;
     }
-    // Unified Daily Signal levels: fixed SL 15, TP1 2R, TP2 3R. Scenario levels
-    // remain trigger/invalidation context only; no early invalidation exit.
+    // Unified Daily Signal levels: fixed SL 15, TP1 2R, TP2 3R, anchored to
+    // the M15 close at signal time (never the stale scenario trigger level).
+    // Scenario levels remain trigger/invalidation context only; no early
+    // invalidation exit.
     let dir = match side {
         SignalType::Buy => 1.0,
         SignalType::Sell => -1.0,
@@ -315,11 +318,7 @@ fn build_signal(
     } else {
         0.0
     };
-    let entry_type = match scenario.trigger_direction.trim().to_uppercase().as_str() {
-        "ABOVE" | "BELOW" => EntryType::Breakout,
-        "TOUCH" => EntryType::Limit,
-        _ => EntryType::Market,
-    };
+    let entry_type = EntryType::Market;
     Some(Signal {
         id: format!(
             "SIG-DAILY-{}-{}",
@@ -357,7 +356,7 @@ fn build_signal(
         is_simulated: false,
         ledger_key: String::new(),
         entry_reason: format!(
-            "{} {} ({}% confidence): M15 close {:.2} xác nhận trigger {} {:.2} tại {} — {}.",
+            "{} {} ({}% confidence): M15 close {:.2} xác nhận trigger {} {:.2} tại {} — entry tại giá đóng nến {:.2}; {}.",
             scenario.role.trim().to_uppercase(),
             scenario.id,
             scenario.confidence,
@@ -365,10 +364,11 @@ fn build_signal(
             scenario.trigger_direction,
             scenario.trigger_price.unwrap_or(entry),
             plan.session_label,
+            entry,
             scenario.name
         ),
         sl_reason: format!(
-            "SL 15 cố định tại {:.2} = entry {:.2} {} 15 giá; TP1 2R / TP2 3R (không dùng invalidation scenario).",
+            "SL 15 cố định tại {:.2} = entry {:.2} (M15 close) {} 15 giá; TP1 2R / TP2 3R (không dùng invalidation scenario).",
             stop_loss,
             entry,
             if side == SignalType::Buy { "-" } else { "+" }
@@ -401,7 +401,7 @@ fn build_signal(
         )),
         cancel_reason: None,
         management_note: Some(
-            "Daily View signal — zone view SL20/TP20/TP40-50; no lot/risk/account %, no auto-trade."
+            "Daily View signal - fixed SL 15 / TP1 2R / TP2 3R from M15 close; view-only, no lot/risk/account %, no auto-trade."
                 .to_string(),
         ),
     })
@@ -539,7 +539,7 @@ async fn evaluate_daily_signals(state: &AppState) {
         changed
     };
     if normalized {
-        info!("🛠️ [Daily Signal] Đã chuyển active Daily signal sang zone SL20/TP20/TP40-50.");
+        info!("🛠️ [Daily Signal] Đã chuyển active Daily signal sang fixed SL15/TP 2R-3R.");
         if let Err(err) = persist_state(state).await {
             warn!("⚠️ [Daily Signal] Không lưu được level migration: {}", err);
         }
@@ -1077,35 +1077,40 @@ pub fn preview_daily_signal(
         }
         .to_string();
 
-        let (preview_stop_loss, preview_take_profit_1, preview_take_profit_2) = match (
-            side_for(&scenario),
-            scenario.entry.or(scenario.trigger_price),
-        ) {
-            (Some(side), Some(entry)) if entry.is_finite() && entry > 0.0 => {
-                let dir = if side == SignalType::Buy { 1.0 } else { -1.0 };
-                (
-                    Some(round2(entry - dir * DAILY_SIGNAL_SL_POINTS)),
-                    Some(round2(
-                        entry + dir * DAILY_SIGNAL_SL_POINTS * DAILY_SIGNAL_TP1_R,
-                    )),
-                    Some(round2(
-                        entry + dir * DAILY_SIGNAL_SL_POINTS * DAILY_SIGNAL_TP2_R,
-                    )),
-                )
-            }
-            _ => (
-                scenario.stop_loss,
-                scenario.take_profit_1,
-                scenario.take_profit_2,
-            ),
-        };
+        let preview_entry = latest
+            .as_ref()
+            .map(|candle| round2(candle.close))
+            .or_else(|| scenario.entry.or(scenario.trigger_price))
+            .filter(|entry| entry.is_finite() && *entry > 0.0);
+        let (preview_entry, preview_stop_loss, preview_take_profit_1, preview_take_profit_2) =
+            match (side_for(&scenario), preview_entry) {
+                (Some(side), Some(entry)) => {
+                    let dir = if side == SignalType::Buy { 1.0 } else { -1.0 };
+                    (
+                        Some(entry),
+                        Some(round2(entry - dir * DAILY_SIGNAL_SL_POINTS)),
+                        Some(round2(
+                            entry + dir * DAILY_SIGNAL_SL_POINTS * DAILY_SIGNAL_TP1_R,
+                        )),
+                        Some(round2(
+                            entry + dir * DAILY_SIGNAL_SL_POINTS * DAILY_SIGNAL_TP2_R,
+                        )),
+                    )
+                }
+                _ => (
+                    scenario.entry.or(scenario.trigger_price),
+                    scenario.stop_loss,
+                    scenario.take_profit_1,
+                    scenario.take_profit_2,
+                ),
+            };
         scenarios.push(DailySignalPreviewScenario {
             role: scenario.role.clone(),
             scenario_id: scenario.id.clone(),
             bias: scenario.bias.clone(),
             trigger_price: scenario.trigger_price,
             trigger_direction: scenario.trigger_direction.clone(),
-            entry: scenario.entry,
+            entry: preview_entry,
             stop_loss: preview_stop_loss,
             take_profit_1: preview_take_profit_1,
             take_profit_2: preview_take_profit_2,
@@ -1304,10 +1309,10 @@ mod tests {
         )
         .expect("signal");
         assert_eq!(signal.signal_type, SignalType::Sell);
-        assert_eq!(signal.entry_price, 100.0);
-        assert_eq!(signal.stop_loss, 115.0);
-        assert_eq!(signal.take_profit_1, 70.0);
-        assert_eq!(signal.take_profit_2, 55.0);
+        assert_eq!(signal.entry_price, 99.0);
+        assert_eq!(signal.stop_loss, 114.0);
+        assert_eq!(signal.take_profit_1, 69.0);
+        assert_eq!(signal.take_profit_2, 54.0);
         assert_eq!(signal.risk_points, 15.0);
         assert_eq!(signal.reward_points_tp1, 30.0);
         assert_eq!(signal.reward_points_tp2, 45.0);
@@ -1321,7 +1326,7 @@ mod tests {
         assert!(signal.entry_reason.contains("PRIMARY bearish_breakdown"));
         assert!(signal.entry_reason.contains("M15 close"));
         assert!(signal.sl_reason.contains("SL 15"));
-        assert!(signal.sl_reason.contains("115.00"));
+        assert!(signal.sl_reason.contains("114.00"));
     }
 
     #[test]
@@ -1372,10 +1377,10 @@ mod tests {
             Utc::now(),
         )
         .expect("signal");
-        assert_eq!(signal.entry_price, 100.0);
-        assert_eq!(signal.stop_loss, 115.0);
-        assert_eq!(signal.take_profit_1, 70.0);
-        assert_eq!(signal.take_profit_2, 55.0);
+        assert_eq!(signal.entry_price, 99.0);
+        assert_eq!(signal.stop_loss, 114.0);
+        assert_eq!(signal.take_profit_1, 69.0);
+        assert_eq!(signal.take_profit_2, 54.0);
         assert_eq!(signal.risk_points, 15.0);
         assert_eq!(signal.risk_reward_ratio, 3.0);
     }
@@ -1574,6 +1579,32 @@ mod tests {
     }
 
     #[test]
+    fn build_signal_anchors_levels_to_signal_candle_close() {
+        let scenario = scenario("PRIMARY", "bearish_breakdown", "BEARISH", 100.0);
+        let signal = build_signal(
+            &BotConfig::default(),
+            &plan(),
+            &scenario,
+            &candle(99.0, 101.0, 98.0),
+            "EXNESS",
+            "test citation",
+            Utc::now(),
+        )
+        .expect("signal");
+        assert_eq!(signal.entry_price, 99.0);
+        assert_eq!(signal.stop_loss, 114.0);
+        assert_eq!(signal.take_profit_1, 69.0);
+        assert_eq!(signal.take_profit_2, 54.0);
+        assert_eq!(signal.entry_type, EntryType::Market);
+        assert!(signal.sl_reason.contains("entry 99.00"));
+        assert!(!signal
+            .management_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("SL20"));
+    }
+
+    #[test]
     fn preview_reports_waiting_trigger_and_hypothetical_message() {
         let mut plan = plan();
         plan.scenarios.scenarios = vec![scenario("PRIMARY", "bullish_breakout", "BULLISH", 100.0)];
@@ -1593,9 +1624,10 @@ mod tests {
         );
         assert_eq!(preview.scenarios.len(), 1);
         assert!(!preview.scenarios[0].would_trigger);
-        assert_eq!(preview.scenarios[0].stop_loss, Some(85.0));
-        assert_eq!(preview.scenarios[0].take_profit_1, Some(130.0));
-        assert_eq!(preview.scenarios[0].take_profit_2, Some(145.0));
+        assert_eq!(preview.scenarios[0].entry, Some(99.0));
+        assert_eq!(preview.scenarios[0].stop_loss, Some(84.0));
+        assert_eq!(preview.scenarios[0].take_profit_1, Some(129.0));
+        assert_eq!(preview.scenarios[0].take_profit_2, Some(144.0));
         assert!(preview.scenarios[0]
             .message_preview
             .as_deref()

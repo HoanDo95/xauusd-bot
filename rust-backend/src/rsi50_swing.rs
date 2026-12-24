@@ -511,15 +511,25 @@ fn build_live_signal(
     now: DateTime<Utc>,
 ) -> Option<Signal> {
     let side = setup.side()?;
-    let entry = setup.entry?;
-    let stop_loss = setup.stop_loss?;
-    let take_profit_1 = setup.take_profit_1?;
-    let take_profit_2 = setup.take_profit_2?;
+    let entry = round2(setup.entry?);
+    let stop_loss = round2(setup.stop_loss?);
     let risk = (entry - stop_loss).abs();
     let (min_risk, max_risk) = allowed_risk_bounds(entry);
     if !(min_risk..=max_risk).contains(&risk) {
         return None;
     }
+    let min_tp1 =
+        crate::rsi50_shadow::round_tp1_outward(entry, stop_loss, side, config.min_risk_reward);
+    let requested_tp1 = round2(setup.take_profit_1?);
+    let take_profit_1 = match side {
+        SignalType::Buy => requested_tp1.max(min_tp1),
+        SignalType::Sell => requested_tp1.min(min_tp1),
+    };
+    let requested_tp2 = round2(setup.take_profit_2?);
+    let take_profit_2 = match side {
+        SignalType::Buy => requested_tp2.max(round2(take_profit_1 + 0.02)),
+        SignalType::Sell => requested_tp2.min(round2(take_profit_1 - 0.02)),
+    };
     let reward_tp1 = (take_profit_1 - entry).abs();
     let reward_tp2 = (take_profit_2 - entry).abs();
     let rr = reward_tp2 / risk.max(1e-9);
@@ -574,10 +584,10 @@ fn build_live_signal(
         symbol: config.symbol.clone(),
         signal_type: side,
         timeframe: Timeframe::M15,
-        entry_price: round2(entry),
-        stop_loss: round2(stop_loss),
-        take_profit_1: round2(take_profit_1),
-        take_profit_2: round2(take_profit_2),
+        entry_price: entry,
+        stop_loss,
+        take_profit_1,
+        take_profit_2,
         risk_points: round2(risk),
         reward_points_tp1: round2(reward_tp1),
         reward_points_tp2: round2(reward_tp2),
@@ -803,6 +813,67 @@ mod tests {
             None,
             now,
         )
+    }
+
+    #[test]
+    fn live_signal_rounds_tp1_outward_for_minimum_2r() {
+        let now = Utc::now();
+        let last = Candle {
+            timestamp: now.timestamp_millis() - Timeframe::M15.duration_millis(),
+            open: 100.0,
+            high: 101.0,
+            low: 99.0,
+            close: 100.01,
+            volume: 1.0,
+            taker_buy_volume: 0.0,
+            timeframe: Timeframe::M15,
+        };
+        let setup = Rsi50Setup {
+            id: "test-rounding".into(),
+            direction: "BUY".into(),
+            divergence_tf: "H4".into(),
+            divergence_direction: "BULLISH".into(),
+            detected_at: now,
+            detected_candle: last.timestamp,
+            expires_candle: last.timestamp,
+            rsi_at_detect: 50.0,
+            rsi_pullback_seen: true,
+            pullback_at: Some(now),
+            zone_kind: None,
+            zone_price: None,
+            entry: Some(100.01),
+            stop_loss: Some(90.00),
+            take_profit_1: Some(120.01),
+            take_profit_2: Some(130.00),
+            risk_reward: Some(3.0),
+            trigger_candle: Some(last.timestamp),
+            trigger_at: Some(now),
+            status: "TRIGGERED".into(),
+            outcome: None,
+            outcome_at: None,
+            r_multiple: None,
+            notes: vec![],
+        };
+        let signal = build_live_signal(
+            &BotConfig::default(),
+            &setup,
+            &last,
+            "TEST",
+            &context("BULLISH", "BULLISH"),
+            None,
+            now,
+        )
+        .expect("TP1 must be rounded outward instead of being rejected as 1.998R");
+        assert_eq!(signal.entry_price, 100.01);
+        assert_eq!(signal.stop_loss, 90.0);
+        assert!(
+            signal.take_profit_1 >= 120.03 - 1e-9,
+            "tp1={} must be >= 120.03",
+            signal.take_profit_1
+        );
+        let risk = (signal.entry_price - signal.stop_loss).abs();
+        assert!((signal.take_profit_1 - signal.entry_price).abs() / risk >= 2.0 - 1e-9);
+        assert!(signal.take_profit_2 > signal.take_profit_1 + 0.01);
     }
 
     #[test]

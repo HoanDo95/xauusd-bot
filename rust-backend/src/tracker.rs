@@ -188,7 +188,8 @@ pub(crate) fn pending_confirmation_ok(
 /// Quy tắc an toàn:
 /// - Chỉ xét nến có timestamp SAU cây nến sinh tín hiệu (không look-ahead).
 /// - Nếu cùng một cây nến vừa quét SL vừa chạm TP1 → tính SL (kịch bản xấu nhất).
-/// - Từ nến sau TP1, chạm BE+1 thì đóng runner, chạm TP2 thì nâng lên TP2Hit.
+/// - Từ nến sau TP1, chạm TP1 thì đóng runner (Target1Closed, khóa 2R), chạm TP2 thì nâng lên Target2Hit.
+/// - Target1Hit là runner đang mở, chưa book R vào stats/guardrail cho tới khi đóng.
 pub fn evaluate_active_signals(
     signals: &mut [Signal],
     candles: &[Candle],
@@ -532,8 +533,8 @@ pub fn compute_stats(signals: &[Signal]) -> SignalStats {
 
         stats.live += 1;
         match signal.status {
-            SignalStatus::Active => stats.active += 1,
-            SignalStatus::Target1Hit | SignalStatus::Target1Closed => {
+            SignalStatus::Active | SignalStatus::Target1Hit => stats.active += 1,
+            SignalStatus::Target1Closed => {
                 stats.tp1_hits += 1;
                 stats.closed += 1;
             }
@@ -571,9 +572,7 @@ pub fn compute_stats(signals: &[Signal]) -> SignalStats {
         }
 
         let r = match signal.status {
-            SignalStatus::Target1Hit | SignalStatus::Target1Closed => {
-                (signal.take_profit_1 - signal.entry_price).abs() / risk
-            }
+            SignalStatus::Target1Closed => (signal.take_profit_1 - signal.entry_price).abs() / risk,
             SignalStatus::Target2Hit => (signal.take_profit_2 - signal.entry_price).abs() / risk,
             SignalStatus::StopLossHit => -1.0,
             SignalStatus::Cancelled => signal
@@ -583,7 +582,7 @@ pub fn compute_stats(signals: &[Signal]) -> SignalStats {
                     SignalType::Sell => (signal.entry_price - exit) / risk,
                 })
                 .unwrap_or(0.0),
-            SignalStatus::Active => continue,
+            SignalStatus::Active | SignalStatus::Target1Hit => continue,
         };
 
         net += r;
@@ -831,6 +830,12 @@ mod tests {
             assert!(evaluate_active_signals(&mut signals, &bars, confirmation).is_empty());
             assert_eq!(signals[0].status, SignalStatus::Target1Hit);
             assert_eq!(signals[0].outcome_at, updates[0].outcome_at);
+            let live_stats = compute_stats(std::slice::from_ref(&signals[0]));
+            assert_eq!(
+                (live_stats.active, live_stats.closed, live_stats.tp1_hits),
+                (1, 0, 0)
+            );
+            assert_eq!(live_stats.net_r, 0.0);
 
             for (next, expected) in [
                 (tp2, SignalStatus::Target2Hit),
@@ -1219,9 +1224,24 @@ mod tests {
     }
 
     #[test]
+    fn open_tp1_runner_is_not_closed_or_booked() {
+        let mut runner = signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1);
+        runner.status = SignalStatus::Target1Hit;
+
+        let stats = compute_stats(&[runner]);
+
+        assert_eq!(stats.active, 1);
+        assert_eq!(stats.closed, 0);
+        assert_eq!(stats.tp1_hits, 0);
+        assert_eq!(stats.net_r, 0.0);
+        assert_eq!(stats.avg_r, 0.0);
+        assert_eq!(stats.profit_factor, 0.0);
+    }
+
+    #[test]
     fn stats_ignore_simulated_and_compute_r() {
         let mut tp1 = signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1);
-        tp1.status = SignalStatus::Target1Hit;
+        tp1.status = SignalStatus::Target1Closed;
 
         let mut sl = signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 2);
         sl.status = SignalStatus::StopLossHit;

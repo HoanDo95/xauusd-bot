@@ -1084,7 +1084,7 @@ export interface BotConfig {
   macro_flow_enabled?: boolean;
   /** Send the read-only 08:00 daily plan to Telegram. Default true; no quota impact. */
   daily_plan_enabled?: boolean;
-  /** Live signal from Daily View PRIMARY/ALTERNATE trigger. Default true. */
+  /** Live signal from Daily View trigger. Default false (research/preview only). */
   daily_plan_signal_enabled?: boolean;
   /** Re-enable the legacy SETUP ENGINE + SCANNER SCENARIO signal flow. Default false. */
   scenario_auto_signal_enabled?: boolean;

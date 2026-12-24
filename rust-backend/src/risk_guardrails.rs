@@ -90,9 +90,10 @@ pub(crate) fn realized_r(signal: &Signal) -> f64 {
     }
     match signal.status {
         SignalStatus::StopLossHit => -1.0,
-        SignalStatus::Target1Hit | SignalStatus::Target1Closed => {
-            (signal.take_profit_1 - signal.entry_price).abs() / risk
-        }
+        // Runner TP1 is still open; its 2R lock is not realized until the
+        // runner closes at TP1 (Target1Closed) or reaches TP2.
+        SignalStatus::Target1Hit => 0.0,
+        SignalStatus::Target1Closed => (signal.take_profit_1 - signal.entry_price).abs() / risk,
         SignalStatus::Target2Hit => (signal.take_profit_2 - signal.entry_price).abs() / risk,
         SignalStatus::Cancelled => signal
             .exit_price
@@ -168,10 +169,10 @@ pub fn evaluate_risk_guardrails_for_ledger(
         .filter(|signal| {
             matches!(
                 signal.status,
-                SignalStatus::Target1Hit
-                    | SignalStatus::Target1Closed
+                SignalStatus::Target1Closed
                     | SignalStatus::Target2Hit
                     | SignalStatus::StopLossHit
+                    | SignalStatus::Cancelled
             )
         })
         .filter(|signal| {
@@ -448,6 +449,43 @@ mod tests {
         );
         assert_eq!(realized_r(&runner), 2.0);
         assert!(!is_open(&runner));
+    }
+
+    #[test]
+    fn open_tp1_runner_does_not_book_r_until_closed() {
+        let now = at(2026, 12, 24, 10, 0);
+        let mut runner = signal(SignalStatus::Target1Hit, SignalType::Buy, now, 0.0, false);
+        runner.outcome_at = Some(now);
+        assert_eq!(realized_r(&runner), 0.0);
+        runner.status = SignalStatus::Target1Closed;
+        assert_eq!(realized_r(&runner), 2.0);
+    }
+
+    #[test]
+    fn open_tp1_runner_does_not_offset_daily_loss_limit() {
+        let now = at(2026, 12, 24, 10, 0);
+        let mut first = signal(SignalStatus::StopLossHit, SignalType::Buy, now, 0.0, false);
+        first.outcome_at = Some(now);
+        let mut second = signal(SignalStatus::StopLossHit, SignalType::Sell, now, 0.0, false);
+        second.outcome_at = Some(now);
+        let mut runner = signal(SignalStatus::Target1Hit, SignalType::Buy, now, 0.0, false);
+        runner.outcome_at = Some(now);
+        let mut cfg = config();
+        cfg.max_concurrent_signals = 5;
+        cfg.max_daily_risk_percent = 0.0;
+        cfg.same_direction_cooldown_minutes = 0;
+        let decision = evaluate_risk_guardrails(
+            &cfg,
+            &[first, second, runner],
+            now,
+            Some(SignalType::Buy),
+            None,
+        );
+        assert!(
+            !decision.allowed,
+            "2 SL must block even with an open TP1 runner"
+        );
+        assert!(decision.reason.unwrap().contains("lỗ realised"));
     }
 
     #[test]

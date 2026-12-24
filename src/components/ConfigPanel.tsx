@@ -1034,24 +1034,26 @@ export const ConfigPanel: React.FC<Props> = ({
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-4 flex flex-col gap-3">
             <div>
               <div className="text-xs font-bold text-emerald-300 uppercase tracking-wider">
-                🎯 DAILY VIEW SIGNAL — nguồn signal duy nhất (giai đoạn test)
+                🎯 DAILY VIEW SIGNAL — research / preview (mặc định tắt)
               </div>
               <p className="text-[11px] text-neutral-400 leading-relaxed max-w-2xl">
-                PRIMARY + ALTERNATE của Daily View được arm theo slot. M15 close xác nhận trigger
-                mới tạo signal; chỉ một hướng active tại một thời điểm. Signal gửi scalp kèm citation.
+                PRIMARY + ALTERNATE được arm theo slot. M15 close xác nhận trigger; entry neo
+                tại giá đóng nến (không dùng giá trigger cũ), SL 15 / TP1 2R / TP2 3R. Daily
+                View + Daily Plan info vẫn hoạt động; bật signal này chỉ khi đã forward-test
+                lại bằng giá entry thực.
               </p>
             </div>
             <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
               <input
                 type="checkbox"
-                checked={formData.daily_plan_signal_enabled ?? true}
+                checked={formData.daily_plan_signal_enabled ?? false}
                 onChange={(e) =>
                   setFormData({ ...formData, daily_plan_signal_enabled: e.target.checked })
                 }
                 className="accent-emerald-500 w-4 h-4 rounded cursor-pointer"
               />
               <span className="font-semibold text-white">
-                Bật signal từ Daily View trigger
+                Bật signal từ Daily View trigger (research — mặc định tắt)
               </span>
             </label>
             <label className="flex items-center gap-2 cursor-pointer text-xs text-neutral-300 select-none">
@@ -1243,9 +1245,10 @@ Swing FTMO 0.05 live view-only (1 variant cap SL cấu trúc ≤15, sổ FTMO ri
             </label>
 
             <p className="text-[11px] text-neutral-500 leading-relaxed">
-              Mặc định: Daily View + Swing Live ON. Các luồng research yếu (ICT shadow,
-              RSI50 shadow, session shadow, retest shadow) đã được gỡ khỏi dashboard để hệ thống
-              gọn hơn; backend flag vẫn có thể bật lại qua API khi cần.
+              Mặc định: Daily View info + Swing Live ON; Daily signal research OFF (entry M15
+              close, cần forward-test trước khi bật lại); RSI50 Swing mặc định OFF. Các luồng
+              research yếu (ICT shadow, RSI50 shadow, session shadow, retest shadow) đã được gỡ
+              khỏi dashboard; backend flag vẫn có thể bật lại qua API khi cần.
             </p>
           </div>
 

@@ -3278,9 +3278,9 @@ impl TelegramNotifier {
             .as_deref()
             .is_some_and(|reason| reason.starts_with("Invalidation:"));
         let (icon, label) = match signal.status {
-            SignalStatus::Target1Hit => ("✅", "TP1 HIT"),
+            SignalStatus::Target1Hit => ("✅", "TP1 HIT (runner open, 2R locked)"),
             SignalStatus::Target1Closed if invalidated => ("✅", "TP1 CLOSED (runner invalidated)"),
-            SignalStatus::Target1Closed => ("✅", "TP1 CLOSED (runner BE+1)"),
+            SignalStatus::Target1Closed => ("✅", "TP1 CLOSED (runner stopped at TP1, 2R locked)"),
             SignalStatus::Target2Hit => ("🚀", "TP2 HIT"),
             SignalStatus::StopLossHit => ("🛑", "STOP LOSS HIT"),
             SignalStatus::Cancelled if invalidated => ("⚠️", "INVALIDATED"),
@@ -3874,6 +3874,7 @@ mod tests {
         let message = TelegramNotifier::format_outcome_message(&signal);
 
         assert!(message.contains("TP1 HIT"));
+        assert!(message.contains("runner open"));
         assert!(message.contains("+2.00R"));
         assert!(!message.contains("<script>"));
     }

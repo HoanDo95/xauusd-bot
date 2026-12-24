@@ -55,23 +55,32 @@ export const MetricCards: React.FC<Props> = ({
   spotBasis,
 }) => {
   // Statistics calculations — only REAL signals count toward performance.
+  // Target1Hit is an OPEN runner (TP1 reached, stop moved to TP1): it is not
+  // closed and must not book +2R until it becomes Target1Closed or Target2Hit.
   const liveSignals = signals.filter((s) => !s.is_simulated);
-  const closedStatuses = ['Target1Hit', 'Target1Closed', 'Target2Hit', 'StopLossHit', 'Cancelled'];
+  const closedStatuses = ['Target1Closed', 'Target2Hit', 'StopLossHit', 'Cancelled'];
   const closedSignals = liveSignals.filter((s) => closedStatuses.includes(s.status));
   const wins = liveSignals.filter(
-    (s) => s.status === 'Target1Hit' || s.status === 'Target1Closed' || s.status === 'Target2Hit',
+    (s) => s.status === 'Target1Closed' || s.status === 'Target2Hit',
   ).length;
   const losses = liveSignals.filter((s) => s.status === 'StopLossHit').length;
   const closed = closedSignals.length;
   const winRate = closed > 0 ? ((wins / closed) * 100).toFixed(1) : '—';
-  const activeCount = liveSignals.filter((s) => s.status === 'Active').length;
+  const activeCount = liveSignals.filter(
+    (s) => s.status === 'Active' || s.status === 'Target1Hit',
+  ).length;
 
   const rMultiple = (s: Signal): number => {
     const risk = Math.abs(s.entry_price - s.stop_loss);
     if (risk <= 0) return 0;
-    if (s.status === 'Target1Hit' || s.status === 'Target1Closed') return Math.abs(s.take_profit_1 - s.entry_price) / risk;
+    if (s.status === 'Target1Closed') return Math.abs(s.take_profit_1 - s.entry_price) / risk;
     if (s.status === 'Target2Hit') return Math.abs(s.take_profit_2 - s.entry_price) / risk;
     if (s.status === 'StopLossHit') return -1;
+    if (s.status === 'Cancelled' && typeof s.exit_price === 'number') {
+      return s.signal_type === 'BUY'
+        ? (s.exit_price - s.entry_price) / risk
+        : (s.entry_price - s.exit_price) / risk;
+    }
     return 0;
   };
   const avgR =
@@ -151,7 +160,7 @@ export const MetricCards: React.FC<Props> = ({
 
         {/* Metric 2: Active Signals / Queue */}
         <div className="bg-neutral-900 border border-neutral-800 rounded-xl p-3.5">
-          <div className="text-xs text-neutral-400 font-medium">Active Setups in Play</div>
+          <div className="text-xs text-neutral-400 font-medium">Active Setups / Runners in Play</div>
           <div className="flex items-baseline gap-2 mt-1">
             <span className="text-2xl font-bold font-mono text-amber-400 tabular-nums">
               {activeCount}
@@ -161,7 +170,7 @@ export const MetricCards: React.FC<Props> = ({
             </span>
           </div>
           <div className="text-xs text-neutral-500 mt-1">
-            Sniper scanner · M15 & H1 · {feedLabel(dataSource ?? config.data_source, volumeSource)}
+            Active + TP1 runner (chưa chốt) · M15 & H1
           </div>
         </div>
 

@@ -211,6 +211,24 @@ fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
+/// Round TP1 to cents on the profit side so cent rounding can never push the
+/// reward/risk below `min_rr` (e.g. 1.9999R being rejected by strict validation).
+pub(crate) fn round_tp1_outward(entry: f64, stop_loss: f64, side: SignalType, min_rr: f64) -> f64 {
+    let entry = round2(entry);
+    let stop_loss = round2(stop_loss);
+    let risk = (entry - stop_loss).abs();
+    match side {
+        SignalType::Buy => {
+            let raw = entry + risk * min_rr;
+            ((raw * 100.0) - 1e-9).ceil() / 100.0
+        }
+        SignalType::Sell => {
+            let raw = entry - risk * min_rr;
+            ((raw * 100.0) + 1e-9).floor() / 100.0
+        }
+    }
+}
+
 fn divergence_key(tf: &str, direction: RsiDivergence) -> String {
     format!("{}:{}", tf, divergence_label(direction))
 }
@@ -395,23 +413,31 @@ pub fn build_levels(
     if !entry.is_finite() || entry <= 0.0 || !h4_atr.is_finite() || h4_atr <= 0.0 {
         return None;
     }
+    let entry = round2(entry);
     let buffer = (h4_atr * 0.08).clamp(2.0, 6.0);
-    let (stop_loss, tp1, tp2) = match side {
+    let stop_loss = match side {
         SignalType::Buy => {
             let swing = swing_low(candles, 8);
-            let sl = zone_price.min(swing).min(entry) - buffer;
-            let risk = entry - sl;
-            (sl, entry + risk * 2.0, entry + risk * 3.0)
+            round2(zone_price.min(swing).min(entry) - buffer)
         }
         SignalType::Sell => {
             let swing = swing_high(candles, 8);
-            let sl = zone_price.max(swing).max(entry) + buffer;
-            let risk = sl - entry;
-            (sl, entry - risk * 2.0, entry - risk * 3.0)
+            round2(zone_price.max(swing).max(entry) + buffer)
         }
     };
     let risk = (entry - stop_loss).abs();
     if !(MIN_RISK_POINTS..=MAX_RISK_POINTS).contains(&risk) {
+        return None;
+    }
+    let tp1 = round_tp1_outward(entry, stop_loss, side, MIN_RR);
+    let tp2 = match side {
+        SignalType::Buy => round2(entry + risk * 3.0),
+        SignalType::Sell => round2(entry - risk * 3.0),
+    };
+    if match side {
+        SignalType::Buy => tp2 <= tp1 + 0.01,
+        SignalType::Sell => tp2 >= tp1 - 0.01,
+    } {
         return None;
     }
     let rr = (tp2 - entry).abs() / risk;
@@ -419,10 +445,10 @@ pub fn build_levels(
         return None;
     }
     Some((
-        round2(entry),
+        entry,
         round2(stop_loss),
-        round2(tp1),
-        round2(tp2),
+        tp1,
+        tp2,
         round2(risk),
         (rr * 100.0).round() / 100.0,
     ))
@@ -469,6 +495,7 @@ pub fn build_swing_levels(
     if candles.len() < 35 || !entry.is_finite() || entry <= 0.0 {
         return None;
     }
+    let entry = round2(entry);
     let current = candles.last()?;
     let previous = &candles[..candles.len() - 1];
     let is_buy = matches!(side, SignalType::Buy);
@@ -498,11 +525,11 @@ pub fn build_swing_levels(
             LevelsMode::Rsi50 => return None,
         };
         let stop_loss = round2(base_sl);
-        let risk = entry - stop_loss;
+        let risk = (entry - stop_loss).abs();
         if !(min_risk..=max_risk).contains(&risk) {
             return None;
         }
-        let tp1 = round2(entry + risk * MIN_RR);
+        let tp1 = round_tp1_outward(entry, stop_loss, side, MIN_RR);
         let tp2 = select_structural_tp2(true, entry, tp1, risk, &resistances);
         (stop_loss, tp1, tp2)
     } else {
@@ -529,11 +556,11 @@ pub fn build_swing_levels(
             LevelsMode::Rsi50 => return None,
         };
         let stop_loss = round2(base_sl);
-        let risk = stop_loss - entry;
+        let risk = (stop_loss - entry).abs();
         if !(min_risk..=max_risk).contains(&risk) {
             return None;
         }
-        let tp1 = round2(entry - risk * MIN_RR);
+        let tp1 = round_tp1_outward(entry, stop_loss, side, MIN_RR);
         let tp2 = select_structural_tp2(false, entry, tp1, risk, &supports);
         (stop_loss, tp1, tp2)
     };
@@ -547,7 +574,7 @@ pub fn build_swing_levels(
         return None;
     }
     let risk = (entry - stop_loss).abs();
-    Some((round2(entry), stop_loss, tp1, tp2, round2(risk)))
+    Some((entry, stop_loss, tp1, tp2, round2(risk)))
 }
 
 fn event(
@@ -1181,5 +1208,25 @@ mod tests {
         let levels = build_levels(&bars, SignalType::Buy, 100.0, 99.0, 20.0).expect("levels");
         assert!(levels.5 >= 2.0);
         assert!(levels.4 >= MIN_RISK_POINTS);
+    }
+
+    #[test]
+    fn build_levels_rounds_tp1_outward_to_keep_minimum_2r() {
+        let bars = vec![
+            candle(1, 100.0, 101.0, 99.0, 100.0),
+            candle(2, 100.0, 101.0, 99.0, 100.0),
+        ];
+        let (entry, sl, tp1, tp2, risk, _rr) =
+            build_levels(&bars, SignalType::Buy, 100.006, 99.0, 25.0).expect("levels");
+        assert_eq!(entry, 100.01);
+        assert_eq!(sl, 97.0);
+        assert_eq!(risk, 3.01);
+        assert!(
+            tp1 >= 106.03,
+            "tp1={tp1} must round outward so reward/risk stays >= 2R"
+        );
+        assert!(tp2 > tp1);
+        let actual_risk = (entry - sl).abs();
+        assert!((tp1 - entry).abs() / actual_risk >= 2.0 - 1e-9);
     }
 }
