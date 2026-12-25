@@ -29,7 +29,7 @@ function scriptFor(repo: string, action: Action) {
         "-ExecutionPolicy",
         "Bypass",
         "-File",
-        join(repo, "scripts", "windows", `${action}-bot.ps1`),
+        join(repo, "scripts", "local-wsl", `${action}-bot.ps1`),
       ],
     }
   }

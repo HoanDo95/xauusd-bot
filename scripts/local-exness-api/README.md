@@ -56,8 +56,8 @@ Biến môi trường tuỳ chọn: `EXNESS_API_ENV_FILE`, `EXNESS_API_OUT_DIR`,
 
 ## Go-live / vận hành
 
-- `scripts/local-exness-api/exness_api_exporter.mjs` được `scripts/windows/start-bot.ps1` tự khởi động (đồng thời dừng legacy Python exporter để không 2 tiến trình cùng ghi một file).
-- `scripts/windows/stop-bot.ps1` dừng cả exporter mới, legacy exporter, API, WSL và MT5.
+- `scripts/local-exness-api/exness_api_exporter.mjs` được `scripts/local-wsl/start-bot.ps1` tự khởi động (đồng thời dừng legacy Python exporter để không 2 tiến trình cùng ghi một file).
+- `scripts/local-wsl/stop-bot.ps1` dừng cả exporter mới, legacy exporter, API, WSL và MT5.
 - Log: `gold-signal-bot/logs/exness_api_exporter.out.log` / `.err.log`.
 - MT5 terminal không còn được start tự động; có thể đóng để tiết kiệm RAM.
 
