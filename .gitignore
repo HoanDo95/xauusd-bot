@@ -26,3 +26,6 @@ scripts/local-mt5/.exness_server_offset
 .opencode/xauusd-autostart.enabled
 
 .vercel
+
+# MT5 exporter virtualenv
+.venv-mt5/

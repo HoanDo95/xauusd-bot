@@ -1,9 +1,10 @@
 //! Read-only Exness MT5 bar feed.
 //!
-//! The Exness MT5 terminal (Wine) runs an MQL5 exporter that writes
-//! `MQL5/Files/xauusd_bars.json`. A host-side sync copies that file to
-//! `data/exness_bars.json`, which is mounted into the API container. This module
-//! parses the file and converts it to `Candle` vectors for the existing feed.
+//! On Windows, `mt5/mt5_bars_exporter.py` reads closed bars from a running MT5
+//! terminal through the `MetaTrader5` Python package and writes
+//! `data/exness_bars.json` (started by `scripts/windows/start-bot.ps1`). This
+//! module parses that file and converts it to `Candle` vectors for the
+//! existing feed.
 //!
 //! It never places orders and never talks to the broker directly.
 
@@ -218,6 +219,32 @@ mod tests {
         assert_eq!(candles[1].close, 4118.21);
         assert_eq!(candles[1].volume, 2907.0);
         assert_eq!(candles[1].taker_buy_volume, 0.0);
+    }
+
+    #[test]
+    fn exporter_snapshot_uses_utc_seconds_for_all_four_series() {
+        let snapshot = file(
+            r#"{
+            "symbol":"XAUUSDm","server":"Exness-MT5Trial7","updated_at":"2025.01.02 00:00:05",
+            "tick":{"bid":2650.120,"ask":2650.360,"time":1735776004},
+            "timeframes":{
+                "M15":[{"t":1735775100,"o":2650.010,"h":2651.000,"l":2649.900,"c":2650.120,"v":824}],
+                "H1":[{"t":1735772400,"o":2649.900,"h":2652.000,"l":2649.500,"c":2650.120,"v":3021}],
+                "H4":[{"t":1735761600,"o":2648.100,"h":2653.000,"l":2648.000,"c":2650.120,"v":11200}],
+                "D1":[{"t":1735689600,"o":2645.000,"h":2655.000,"l":2643.000,"c":2650.120,"v":53612}]
+            }
+        }"#,
+        );
+        let updated = snapshot.updated_at_utc().unwrap().timestamp();
+        assert_eq!(snapshot.tick.as_ref().unwrap().time, updated - 1);
+        for (label, seconds) in [("M15", 900), ("H1", 3600), ("H4", 14400), ("D1", 86400)] {
+            let bar = &snapshot.timeframes[label][0];
+            assert!(valid_bar(bar));
+            assert_eq!(bar.t + seconds, updated - 5);
+        }
+        let candles = exness_candles(&snapshot, "H4", Timeframe::H4, 500);
+        assert_eq!(candles[0].timestamp, 1_735_761_600_000);
+        assert_eq!(candles[0].volume, 11200.0);
     }
 
     #[test]

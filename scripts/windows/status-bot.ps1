@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [int]$ApiPort = 8090,
-    [int]$WebPort = 3000
+    [int]$WebPort = 3000,
+    [switch]$NoWeb
 )
 
 $ErrorActionPreference = "Continue"
@@ -32,8 +33,16 @@ function Show-PidStatus {
 }
 
 Show-PidStatus -Label "api" -PidFile (Join-Path $DataDir "api.pid")
-Show-PidStatus -Label "web" -PidFile (Join-Path $DataDir "web.pid")
-Show-PidStatus -Label "exness-sync" -PidFile (Join-Path $DataDir "exness-sync.pid")
+if (-not $NoWeb) {
+    Show-PidStatus -Label "web" -PidFile (Join-Path $DataDir "web.pid")
+}
+Show-PidStatus -Label "mt5-exporter" -PidFile (Join-Path $DataDir "mt5-exporter.pid")
+$barsFile = Join-Path $DataDir "exness_bars.json"
+if (Test-Path $barsFile) {
+    $ageSecs = [int]((Get-Date) - (Get-Item $barsFile).LastWriteTime).TotalSeconds
+    $ageColor = if ($ageSecs -le 180) { "Green" } else { "Red" }
+    Write-Host ("[mt5-exporter] data\exness_bars.json updated {0}s ago" -f $ageSecs) -ForegroundColor $ageColor
+}
 
 $healthUrl = "http://127.0.0.1:$ApiPort/api/health"
 $statusCode = 0
@@ -72,6 +81,10 @@ if ($statusCode -gt 0 -and -not [string]::IsNullOrWhiteSpace($body)) {
     Write-Host "API Health: UNREACHABLE at $healthUrl" -ForegroundColor Red
 }
 
+if ($NoWeb) { return }
+if (-not (Get-Command node.exe -ErrorAction SilentlyContinue)) {
+    throw "Dashboard requires Node.js 24. Install Node.js 24 (https://nodejs.org/download/release/latest-v24.x/), reopen PowerShell, or use -NoWeb for API only."
+}
 try {
     $webResp = Invoke-WebRequest -Uri "http://127.0.0.1:$WebPort" -UseBasicParsing -TimeoutSec 5
     Write-Host ("Web UI: HTTP {0} at http://127.0.0.1:{1}" -f [int]$webResp.StatusCode, $WebPort) -ForegroundColor Green

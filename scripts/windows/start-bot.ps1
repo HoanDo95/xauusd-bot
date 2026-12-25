@@ -1,8 +1,9 @@
 [CmdletBinding()]
 param(
     [switch]$Build,
-    [switch]$WithExnessSync,
-    [string]$ExnessSourcePath = "",
+    [switch]$NoMt5,
+    [string]$Mt5TerminalPath = "",
+    [string]$Mt5Symbol = "",
     [int]$ApiPort = 8090,
     [int]$WebPort = 3000,
     [switch]$NoWeb
@@ -10,12 +11,20 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+if (-not $NoWeb -and (-not (Get-Command node.exe -ErrorAction SilentlyContinue) -or
+    ($Build -and (-not (Get-Command npm.cmd -ErrorAction SilentlyContinue) -or
+                  -not (Get-Command npx.cmd -ErrorAction SilentlyContinue))))) {
+    throw "Dashboard requires Node.js 24 with npm. Install Node.js 24 (https://nodejs.org/download/release/latest-v24.x/), reopen PowerShell, or use -NoWeb for API only."
+}
+
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $DataDir = Join-Path $RepoRoot "data"
 $LogDir = Join-Path $DataDir "logs"
 $ApiBin = Join-Path $RepoRoot "rust-backend\target\release\gold-signal-bot.exe"
 $NextBin = Join-Path $RepoRoot "node_modules\next\dist\bin\next"
 $NextBuildId = Join-Path $RepoRoot ".next\BUILD_ID"
+$Mt5Python = Join-Path $RepoRoot ".venv-mt5\Scripts\python.exe"
+$Mt5Exporter = Join-Path $RepoRoot "mt5\mt5_bars_exporter.py"
 $EnvCandidates = @(
     (Join-Path $RepoRoot "rust-backend\.env"),
     (Join-Path $RepoRoot ".env")
@@ -108,6 +117,18 @@ if ($Build) {
         Pop-Location
     }
 
+    if (-not $NoMt5 -and -not (Test-Path $Mt5Python)) {
+        Write-Host "[build] Creating MT5 exporter venv (.venv-mt5)..." -ForegroundColor Cyan
+        python -m venv (Join-Path $RepoRoot ".venv-mt5")
+        if ($LASTEXITCODE -ne 0) {
+            throw "python -m venv failed with exit code $LASTEXITCODE"
+        }
+        & $Mt5Python -m pip install --disable-pip-version-check -q -r (Join-Path $RepoRoot "mt5\requirements.txt")
+        if ($LASTEXITCODE -ne 0) {
+            throw "pip install MetaTrader5 failed with exit code $LASTEXITCODE"
+        }
+    }
+
     if (-not $NoWeb) {
         Write-Host "[build] Building Next.js dashboard..." -ForegroundColor Cyan
         Push-Location $RepoRoot
@@ -152,39 +173,57 @@ if (-not (Test-Path $stateFile)) {
     Write-Warning "No data\bot_state.json found yet. Bot will start with clean default profile."
 }
 
-# Start Exness MT5 sync if requested or if MT5 xauusd_bars.json is already present.
-$syncPidFile = Join-Path $DataDir "exness-sync.pid"
-$detectedMt5 = $null
-if (-not [string]::IsNullOrWhiteSpace($ExnessSourcePath)) {
-    $detectedMt5 = $ExnessSourcePath
-} else {
-    $mt5Candidate = Get-ChildItem -Path "$env:APPDATA\MetaQuotes\Terminal\*\MQL5\Files\xauusd_bars.json" -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTimeUtc -Descending |
-        Select-Object -First 1
-    if ($null -ne $mt5Candidate) {
-        $detectedMt5 = $mt5Candidate.FullName
-    }
-}
-
-if ($WithExnessSync -or ($null -ne $detectedMt5)) {
-    $runningSync = Get-RunningProcessFromPidFile -PidFile $syncPidFile
-    if ($null -ne $runningSync) {
-        Write-Host "[exness-sync] Already running (PID $($runningSync.Id))" -ForegroundColor Yellow
+# Start the read-only MT5 exporter (Python MetaTrader5 package -> data\exness_bars.json).
+# Terminal: -Mt5TerminalPath, else MT5_TERMINAL_PATH in .env, else the running terminal64.exe.
+if (-not $NoMt5) {
+    $mt5PidFile = Join-Path $DataDir "mt5-exporter.pid"
+    $runningExporter = Get-RunningProcessFromPidFile -PidFile $mt5PidFile
+    if ($null -ne $runningExporter) {
+        Write-Host "[mt5-exporter] Already running (PID $($runningExporter.Id))" -ForegroundColor Yellow
+    } elseif (-not (Test-Path $Mt5Python)) {
+        Write-Warning "[mt5-exporter] Missing .venv-mt5. Run with -Build once (needs Python). Bot will use its fallback data source."
     } else {
-        $syncScript = Join-Path $PSScriptRoot "sync-exness-bars.ps1"
-        $syncArgs = @("-NoProfile", "-File", $syncScript)
-        if (-not [string]::IsNullOrWhiteSpace($ExnessSourcePath)) {
-            $syncArgs += @("-SourcePath", $ExnessSourcePath)
+        $terminalPath = $Mt5TerminalPath
+        if ([string]::IsNullOrWhiteSpace($terminalPath)) { $terminalPath = $dotEnv["MT5_TERMINAL_PATH"] }
+        if ([string]::IsNullOrWhiteSpace($terminalPath)) {
+            $terminalProc = Get-Process terminal64 -ErrorAction SilentlyContinue |
+                Where-Object { $_.Path } | Select-Object -First 1
+            if ($null -ne $terminalProc) { $terminalPath = $terminalProc.Path }
         }
-        $syncProc = Start-Process -FilePath "powershell.exe" `
-            -ArgumentList $syncArgs `
-            -WorkingDirectory $RepoRoot `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput (Join-Path $LogDir "exness-sync.out.log") `
-            -RedirectStandardError (Join-Path $LogDir "exness-sync.err.log") `
-            -PassThru
-        Set-Content -Path $syncPidFile -Value $syncProc.Id -Encoding ASCII
-        Write-Host "[exness-sync] Started (PID $($syncProc.Id))" -ForegroundColor Green
+        if ([string]::IsNullOrWhiteSpace($terminalPath)) {
+            Write-Warning "[mt5-exporter] No running MT5 terminal found and MT5_TERMINAL_PATH is not set. Open MT5 first. Bot will use its fallback data source."
+        } else {
+            $symbol = $Mt5Symbol
+            if ([string]::IsNullOrWhiteSpace($symbol)) { $symbol = $dotEnv["MT5_SYMBOL"] }
+            $exporterArgs = @("-I", "`"$Mt5Exporter`"", "--terminal-path", "`"$terminalPath`"")
+            if (-not [string]::IsNullOrWhiteSpace($symbol)) { $exporterArgs += @("--symbol", $symbol) }
+            if (-not [string]::IsNullOrWhiteSpace($dotEnv["MT5_SERVER_UTC_OFFSET"])) {
+                $exporterArgs += @("--server-utc-offset", $dotEnv["MT5_SERVER_UTC_OFFSET"])
+            }
+            $exporterProc = Start-Process -FilePath $Mt5Python `
+                -ArgumentList $exporterArgs `
+                -WorkingDirectory $RepoRoot `
+                -WindowStyle Hidden `
+                -RedirectStandardOutput (Join-Path $LogDir "mt5-exporter.out.log") `
+                -RedirectStandardError (Join-Path $LogDir "mt5-exporter.err.log") `
+                -PassThru
+            Set-Content -Path $mt5PidFile -Value $exporterProc.Id -Encoding ASCII
+            Write-Host "[mt5-exporter] Started (PID $($exporterProc.Id)) attached to $terminalPath" -ForegroundColor Green
+
+            # Give the exporter a moment to write its first snapshot so the API starts on MT5 data.
+            $barsFile = Join-Path $DataDir "exness_bars.json"
+            $startedAt = Get-Date
+            for ($i = 0; $i -lt 30; $i++) {
+                if ((Test-Path $barsFile) -and (Get-Item $barsFile).LastWriteTime -ge $startedAt.AddSeconds(-1)) { break }
+                if ($exporterProc.HasExited) { break }
+                Start-Sleep -Milliseconds 500
+            }
+            if ((Test-Path $barsFile) -and (Get-Item $barsFile).LastWriteTime -ge $startedAt.AddSeconds(-1)) {
+                Write-Host "[mt5-exporter] First snapshot written to $barsFile" -ForegroundColor Green
+            } else {
+                Write-Warning "[mt5-exporter] No snapshot yet. Check $LogDir\mt5-exporter.out.log"
+            }
+        }
     }
 }
 

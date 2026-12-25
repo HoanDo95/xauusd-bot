@@ -31,4 +31,4 @@ function Stop-FromPidFile {
 
 Stop-FromPidFile -Label "web" -PidFile (Join-Path $DataDir "web.pid")
 Stop-FromPidFile -Label "api" -PidFile (Join-Path $DataDir "api.pid")
-Stop-FromPidFile -Label "exness-sync" -PidFile (Join-Path $DataDir "exness-sync.pid")
+Stop-FromPidFile -Label "mt5-exporter" -PidFile (Join-Path $DataDir "mt5-exporter.pid")
