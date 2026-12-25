@@ -1,11 +1,11 @@
-//! Live view-only Swing FTMO 0.05 worker (2 variants, 2 isolated FTMO ledgers).
+//! Live view-only Swing FTMO 0.01 worker (1 variant cap_struct_15, isolated FTMO ledger).
 //!
-//! Mirrors the approved `htf_h4_d1` 0.05-lot research/shadow logic:
+//! Mirrors the approved `htf_h4_d1` research/shadow logic with live risk reduced
+//! from 0.05 to 0.01 lot for forward safety:
 //! - one analyzer signal per VN day (consumed even if HTF/variant gate rejects);
 //! - M15 split session 08:00–05:00 VN + HTF H4/D1 filter;
-//! - `filter_struct_15_20`: structural SL risk 15–20 points, TP1 2R / TP2 3R;
-//! - `fixed_sl_15`: fixed 15-point SL, TP1 2R / TP2 3R;
-//! - fixed 0.05 lot ($5/price point), its own FTMO ledger per variant
+//! - `cap_struct_15`: structural SL if risk <= 15 points, cap to 15 if wider; TP1 2R / TP2 3R;
+//! - fixed 0.01 lot ($1/price point), its own FTMO ledger
 //!   (max 1 open, 3 fills/day, daily loss -2R, daily risk 3%, 60m cooldown).
 //!
 //! Only the newest fresh closed M15 bar (close age <= 180s) is evaluated, so a
@@ -24,8 +24,7 @@ use crate::models::{
 use crate::risk_guardrails::ftmo_ledger_block_reason;
 use crate::storage::PersistentStore;
 use crate::swing_ftmo_shadow::{
-    build_levels, filter_closed, frozen_analyzer_config, vn_date, VariantLevels, VARIANTS,
-    WINDOW_SIZE,
+    build_levels, filter_closed, frozen_analyzer_config, vn_date, VariantLevels, WINDOW_SIZE,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -39,8 +38,9 @@ const H4_MS: i64 = 4 * H1_MS;
 const D1_MS: i64 = 24 * H1_MS;
 const M15_MS: i64 = 15 * 60 * 1000;
 const STATE_FILE: &str = "swing_ftmo_live_state.json";
-const USD_PER_PRICE_UNIT: f64 = 5.0;
-const FIXED_LOT: f64 = 0.05;
+const LIVE_VARIANTS: [&str; 1] = ["cap_struct_15"];
+const USD_PER_PRICE_UNIT: f64 = 1.0;
+const FIXED_LOT: f64 = 0.01;
 const ENGINE_BALANCE_REF: f64 = 10_000.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,7 +73,7 @@ impl Default for SwingFtmoLiveState {
 pub fn ledger_for_variant(variant: &str) -> &'static str {
     match variant {
         "filter_struct_15_20" => LEDGER_SWING_FTMO_FILTER,
-        "fixed_sl_15" => LEDGER_SWING_FTMO_FIXED,
+        "fixed_sl_15" | "cap_struct_15" => LEDGER_SWING_FTMO_FIXED,
         other => {
             if other == LEDGER_SWING_FTMO_FIXED {
                 LEDGER_SWING_FTMO_FIXED
@@ -86,8 +86,9 @@ pub fn ledger_for_variant(variant: &str) -> &'static str {
 
 pub fn variant_label(variant: &str) -> &str {
     match variant {
-        "filter_struct_15_20" => "Filter SL cấu trúc 15–20",
+        "filter_struct_15_20" => "Filter SL cấu trúc 15-20",
         "fixed_sl_15" => "Fixed SL 15",
+        "cap_struct_15" => "Cap SL cấu trúc ≤15",
         other => other,
     }
 }
@@ -202,6 +203,13 @@ fn build_live_signal(
         context.d1.bias
     );
     let sl_reason = match variant {
+        "cap_struct_15" => format!(
+            "SL cấu trúc tối đa 15 tại {:.2} = entry {:.2} {} {:.2} giá; TP1 2R / TP2 3R.",
+            levels.stop_loss,
+            levels.entry,
+            if side == "BUY" { "-" } else { "+" },
+            levels.risk_points
+        ),
         "fixed_sl_15" => format!(
             "SL cố định 15 giá tại {:.2} = entry {:.2} {} 15 giá; TP1 2R / TP2 3R.",
             levels.stop_loss,
@@ -238,7 +246,7 @@ fn build_live_signal(
         potential_profit_tp1_usd: reward_tp1 * USD_PER_PRICE_UNIT,
         potential_profit_tp2_usd: reward_tp2 * USD_PER_PRICE_UNIT,
         price_action_notes: format!(
-            "[SWING FTMO 0.05 · {}] {} · H4 {} / D1 {}",
+            "[SWING FTMO 0.01 · {}] {} · H4 {} / D1 {}",
             label,
             if analyzer_entry_line.is_empty() {
                 "htf_h4_d1 deterministic setup"
@@ -249,10 +257,10 @@ fn build_live_signal(
             context.d1.bias
         ),
         volume_analysis_notes: format!(
-            "Fixed 0.05 lot ($5/giá); TP1 2R / TP2 3R; ledger riêng {ledger}; standard management SL-first."
+            "Fixed 0.01 lot ($1/giá); TP1 2R / TP2 3R; ledger riêng {ledger}; standard management SL-first."
         ),
         full_rationale: format!(
-            "Swing FTMO 0.05 · {}: {}. HTF H4 {} / D1 {} thuận hướng. Risk ${:.2} ({} giá × $5/giá). View-only, không auto-trade.",
+            "Swing FTMO 0.01 · {}: {}. HTF H4 {} / D1 {} thuận hướng. Risk ${:.2} ({} giá × $1/giá). View-only, không auto-trade.",
             label,
             analyzer.full_rationale,
             context.h4.bias,
@@ -291,26 +299,29 @@ fn build_live_signal(
         rsi_divergence: analyzer.rsi_divergence.clone(),
         macro_flow_alignment: analyzer.macro_flow_alignment.clone(),
         macro_flow_note: Some(format!(
-            "Swing FTMO 0.05 · {label} · live view-only · ledger {ledger}"
+            "Swing FTMO 0.01 · {label} · live view-only · ledger {ledger}"
         )),
         cancel_reason: None,
         management_note: Some(format!(
-            "Swing FTMO 0.05 · {label}: fixed 0.05 lot, TP1 2R / TP2 3R, ledger riêng {ledger}; view-only, không auto-trade."
+            "Swing FTMO 0.01 · {label}: fixed 0.01 lot, TP1 2R / TP2 3R, ledger riêng {ledger}; view-only, không auto-trade."
         )),
     }
 }
 
 /// Build the dashboard notification HTML for a newly opened Swing FTMO signal.
 fn live_signal_notification_html(signal: &Signal) -> String {
-    let variant = match signal.ledger() {
-        LEDGER_SWING_FTMO_FIXED => "fixed_sl_15",
-        _ => "filter_struct_15_20",
+    let variant = if signal.id.starts_with("SIG-SWFTMO-cap_struct_15-") {
+        "cap_struct_15"
+    } else if signal.ledger() == LEDGER_SWING_FTMO_FIXED {
+        "fixed_sl_15"
+    } else {
+        "filter_struct_15_20"
     };
     let risk_pct = signal.risk_amount_usd / ENGINE_BALANCE_REF * 100.0;
     format!(
-        "🎯 <b>LIVE · SWING FTMO 0.05 — {} {} · {}</b>\n\
+        "🎯 <b>LIVE · SWING FTMO 0.01 — {} {} · {}</b>\n\
          Entry <code>{:.2}</code> · SL <code>{:.2}</code> · TP1 <code>{:.2}</code> (2.0R) · TP2 <code>{:.2}</code> (3.0R)\n\
-         0.05 lot ($5/giá) · risk ${:.2} ({:.2}%) · R:R 1:{:.2}\n\
+         0.01 lot ($1/giá) · risk ${:.2} ({:.2}%) · R:R 1:{:.2}\n\
          • Vì sao Entry: {}\n\
          • Vì sao SL: {}\n\
          Workflow: M15 CLOSE → HTF H4/D1 → htf_h4_d1 → {} → FTMO LEDGER → LIVE → TP1/TP2/SL\n\
@@ -376,7 +387,7 @@ fn create_candidates_for_analyzer(
         return Vec::new();
     }
     let mut out = Vec::new();
-    for variant in VARIANTS {
+    for variant in LIVE_VARIANTS {
         let Some(levels) = build_levels(side, analyzer.entry_price, analyzer.stop_loss, variant)
         else {
             continue;
@@ -510,7 +521,7 @@ async fn insert_live_signals(state: &AppState, signals: Vec<Signal>) -> usize {
         }
         crate::workflow_events::record_live_open(
             signal,
-            "Swing FTMO 0.05",
+            "Swing FTMO 0.01",
             &delivery_status,
             &delivery_detail,
         );
@@ -537,10 +548,10 @@ pub fn spawn_swing_ftmo_live_worker(state: AppState) {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("data"));
     info!(
-        "[SwingFTMO-Live] worker starting: feed={} data_dir={} variants={:?} (view-only, 2 ledgers)",
+        "[SwingFTMO-Live] worker starting: feed={} data_dir={} variants={:?} (view-only, 1 ledger cap_struct_15)",
         feed_path,
         data_dir.display(),
-        VARIANTS
+        LIVE_VARIANTS
     );
     tokio::spawn(async move {
         let mut live_state = load_state(&data_dir);
@@ -730,9 +741,9 @@ mod tests {
             now,
         );
         assert_eq!(filter.ledger(), LEDGER_SWING_FTMO_FILTER);
-        assert_eq!(filter.recommended_lot_size, 0.05);
+        assert_eq!(filter.recommended_lot_size, 0.01);
         assert_eq!(filter.risk_points, 17.0);
-        assert!((filter.risk_amount_usd - 85.0).abs() < 1e-9);
+        assert!((filter.risk_amount_usd - 17.0).abs() < 1e-9);
         assert!((filter.take_profit_1 - 4034.0).abs() < 1e-9);
         assert!((filter.take_profit_2 - 4051.0).abs() < 1e-9);
         assert!(!filter.entry_reason.is_empty() && !filter.sl_reason.is_empty());
@@ -755,9 +766,9 @@ mod tests {
             now,
         );
         assert_eq!(fixed.ledger(), LEDGER_SWING_FTMO_FIXED);
-        assert_eq!(fixed.recommended_lot_size, 0.05);
+        assert_eq!(fixed.recommended_lot_size, 0.01);
         assert_eq!(fixed.risk_points, 15.0);
-        assert!((fixed.risk_amount_usd - 75.0).abs() < 1e-9);
+        assert!((fixed.risk_amount_usd - 15.0).abs() < 1e-9);
         assert!(fixed.sl_reason.contains("cố định 15"));
         assert_ne!(filter.dedup_key, fixed.dedup_key);
     }
@@ -780,7 +791,7 @@ mod tests {
             now,
         );
         let html = live_signal_notification_html(&signal);
-        assert!(html.contains("LIVE · SWING FTMO 0.05"));
+        assert!(html.contains("LIVE · SWING FTMO 0.01"));
         assert!(html.contains("Vì sao Entry"));
         assert!(html.contains("Vì sao SL"));
         assert!(html.contains(&signal.entry_reason));
@@ -788,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn candidates_allow_both_variants_with_independent_ledgers_and_consume_day() {
+    fn candidates_emit_single_fixed_variant_and_consume_day() {
         let now = Utc.with_ymd_and_hms(2026, 12, 22, 7, 15, 0).unwrap();
         let bar_ts = now.timestamp_millis() - M15_MS; // 07:00 UTC = 14:00 VN (in session)
         let bar = base_bar(bar_ts, 4000.0);
@@ -813,10 +824,12 @@ mod tests {
             now,
             SOURCE_EXNESS,
         );
-        assert_eq!(signals.len(), 2, "both variants open on separate ledgers");
-        let ledgers: Vec<&str> = signals.iter().map(|s| s.ledger()).collect();
-        assert!(ledgers.contains(&LEDGER_SWING_FTMO_FILTER));
-        assert!(ledgers.contains(&LEDGER_SWING_FTMO_FIXED));
+        assert_eq!(signals.len(), 1, "live only emits cap_struct_15");
+        assert_eq!(signals[0].ledger(), LEDGER_SWING_FTMO_FIXED);
+        assert!(signals[0].dedup_key.starts_with("SWFTMO_cap_struct_15_"));
+        assert!(signals[0].id.starts_with("SIG-SWFTMO-cap_struct_15-"));
+        assert_eq!(signals[0].risk_points, 15.0);
+        assert!(signals[0].sl_reason.contains("tối đa 15"));
         assert!(live_state.last_signal_day.is_some());
 
         // Same VN day is consumed: no new analyzer signal/backfill.
@@ -836,7 +849,7 @@ mod tests {
     }
 
     #[test]
-    fn candidates_skip_htf_opposed_and_rejecting_other_ledger_does_not_block_new_one() {
+    fn candidates_skip_htf_opposed_and_existing_fixed_ledger_blocks_same_stream() {
         let now = Utc.with_ymd_and_hms(2026, 12, 22, 7, 15, 0).unwrap();
         let bar_ts = now.timestamp_millis() - M15_MS;
         let bar = base_bar(bar_ts, 4000.0);
@@ -865,8 +878,7 @@ mod tests {
         );
         assert!(blocked.is_empty());
 
-        // An existing open signal in the fixed ledger blocks only fixed variant;
-        // filter ledger remains free.
+        // The only live stream is fixed_sl_15; an existing open fixed signal blocks it.
         let mut existing_state = SwingFtmoLiveState::default();
         let ctx = context_with_trend("BULLISH", "BULLISH");
         let initial = create_candidates_for_analyzer(
@@ -881,11 +893,9 @@ mod tests {
             now,
             SOURCE_EXNESS,
         );
-        let fixed_signal = initial
-            .iter()
-            .find(|s| s.ledger() == LEDGER_SWING_FTMO_FIXED)
-            .unwrap()
-            .clone();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].ledger(), LEDGER_SWING_FTMO_FIXED);
+        let fixed_signal = initial[0].clone();
         let mut next_state = SwingFtmoLiveState::default();
         let next = create_candidates_for_analyzer(
             &mut next_state,
@@ -899,8 +909,51 @@ mod tests {
             now + ChronoDuration::hours(1),
             SOURCE_EXNESS,
         );
-        assert_eq!(next.len(), 1);
-        assert_eq!(next[0].ledger(), LEDGER_SWING_FTMO_FILTER);
+        assert!(
+            next.is_empty(),
+            "existing fixed ledger blocks the only live stream"
+        );
+    }
+
+    #[test]
+    fn cap_live_variant_keeps_structural_sl_within_15_and_caps_wider_sl() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 22, 7, 15, 0).unwrap();
+        let bar_ts = now.timestamp_millis() - M15_MS;
+        let bar = base_bar(bar_ts, 4000.0);
+        let mut analyzer = sample_analyzer_signal();
+        analyzer.stop_loss = 3987.0; // risk 13 <= 15: keep structural SL
+        let ctx = context_with_trend("BULLISH", "BULLISH");
+        let config = BotConfig {
+            account_balance: 10_000.0,
+            risk_percentage: 0.8,
+            ..BotConfig::default()
+        };
+        let mut state = SwingFtmoLiveState::default();
+        let signals = create_candidates_for_analyzer(
+            &mut state,
+            &[],
+            &config,
+            true,
+            Some(analyzer),
+            &ctx,
+            &bar,
+            bar_ts,
+            now,
+            SOURCE_EXNESS,
+        );
+        assert_eq!(signals.len(), 1);
+        let signal = &signals[0];
+        assert_eq!(signal.risk_points, 13.0);
+        assert_eq!(signal.stop_loss, 3987.0);
+        assert!((signal.take_profit_1 - 4026.0).abs() < 1e-9);
+        assert!((signal.take_profit_2 - 4039.0).abs() < 1e-9);
+        assert!((signal.risk_amount_usd - 13.0).abs() < 1e-9);
+        assert_eq!(signal.ledger(), LEDGER_SWING_FTMO_FIXED);
+        assert!(signal.id.starts_with("SIG-SWFTMO-cap_struct_15-"));
+        assert!(signal.dedup_key.starts_with("SWFTMO_cap_struct_15_"));
+        assert!(signal.sl_reason.contains("tối đa 15"));
+        let html = live_signal_notification_html(signal);
+        assert!(html.contains("Cap SL cấu trúc"));
     }
 
     #[test]
@@ -1007,8 +1060,9 @@ mod tests {
         );
         assert_eq!(
             allowed.len(),
-            2,
-            "same day can still trigger after news window"
+            1,
+            "same day can still trigger one cap_struct_15 signal after news window"
         );
+        assert_eq!(allowed[0].ledger(), LEDGER_SWING_FTMO_FIXED);
     }
 }

@@ -8,32 +8,6 @@ const DISABLE_ENV = "OPENCODE_XAUUSD_AUTOSTART"
 
 type Action = "start" | "stop"
 
-/**
- * Local-build schedule: bot + MT5 only run 08:00–01:00 Asia/Ho_Chi_Minh.
- * Returns true when now is inside [08:00, 24:00) or [00:00, 01:00).
- */
-function inActiveWindow(nowMs = Date.now()): boolean {
-  const vn = new Date(nowMs + 7 * 60 * 60 * 1000)
-  const minutes = vn.getUTCHours() * 60 + vn.getUTCMinutes()
-  return minutes >= 8 * 60 || minutes < 60
-}
-
-function msUntilNextWindow(nowMs = Date.now()): number {
-  const vn = new Date(nowMs + 7 * 60 * 60 * 1000)
-  const minutes = vn.getUTCHours() * 60 + vn.getUTCMinutes()
-  const ms = vn.getUTCSeconds() * 1000 + vn.getUTCMilliseconds()
-  if (minutes >= 8 * 60) {
-    // After 08:00 inside window; next window is tomorrow 08:00.
-    return (24 * 60 - minutes) * 60 * 1000 - ms
-  }
-  if (minutes < 60) {
-    // 00:00–00:59 still inside window; next window is today 08:00.
-    return (8 * 60 - minutes) * 60 * 1000 - ms
-  }
-  // 01:00–07:59 closed; opens at 08:00 today.
-  return (8 * 60 - minutes) * 60 * 1000 - ms
-}
-
 function findRepo(start: string): string | null {
   let directory = start
   for (;;) {
@@ -84,13 +58,12 @@ export default Plugin.define({
 
     let running = false
     let starting = false
-    let stoppedBySchedule = false
 
     const runStart = () => {
-      if (running || starting || !inActiveWindow()) return
+      if (running || starting) return
       starting = true
       const start = scriptFor(repo, "start")
-      toast("Đang khởi động MT5 + XAU/USD backend...", "info")
+      toast("Đang khởi động MT5 + XAU/USD backend (24/7)...", "info")
       execFile(
         start.command,
         start.args,
@@ -101,7 +74,7 @@ export default Plugin.define({
             toast(`Không start được bot: ${stderr || error.message}`, "error")
           } else {
             running = true
-            toast("XAU/USD bot + MT5 đã chạy (08:00–01:00)", "success")
+            toast("XAU/USD bot + MT5 đã chạy (24/7; chỉ dừng khi đóng OpenCode)", "success")
           }
         },
       )
@@ -117,33 +90,14 @@ export default Plugin.define({
           windowsHide: true,
           stdio: "ignore",
         })
-        running = false
-        starting = false
       } catch {}
+      running = false
+      starting = false
     }
 
-    if (inActiveWindow()) {
-      runStart()
-    } else {
-      const waitMin = Math.max(1, Math.ceil(msUntilNextWindow() / 60000))
-      toast(`Ngoài khung 08:00–01:00; sẽ tự bật sau ~${waitMin} phút nếu OpenCode còn mở.`, "info")
-    }
-
-    // Check twice a minute: start at 08:00, stop at 01:00.
-    const timer = setInterval(() => {
-      if (inActiveWindow()) {
-        if (stoppedBySchedule || (!running && !starting)) {
-          stoppedBySchedule = false
-          runStart()
-        }
-      } else if (running || starting) {
-        stoppedBySchedule = true
-        runStop()
-      }
-    }, 30_000)
+    runStart()
 
     return () => {
-      clearInterval(timer)
       runStop()
     }
   },

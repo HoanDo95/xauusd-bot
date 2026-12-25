@@ -1,4 +1,5 @@
 import { Signal, TopdownPaRecord, WorkflowEvent } from '../types';
+import { isSingleTpSignal, signalStatusLabel } from './pnl';
 
 export type WorkflowNodeState = 'done' | 'active' | 'waiting' | 'blocked';
 
@@ -51,7 +52,7 @@ export function workflowKindLabel(signal?: Signal | null): string {
     case 'swing_live':
       return 'SWING VIEW';
     case 'swing_ftmo':
-      return 'SWING FTMO 0.05';
+      return 'SWING FTMO 0.01';
     case 'topdown':
       return 'TOPDOWN V2.2';
     case 'swing':
@@ -158,11 +159,12 @@ export function activeNodeOf(
 
 function tp1Node(signal: Signal, daily: boolean): WorkflowNode {
   const status = signal.status;
+  const singleTp = isSingleTpSignal(signal);
   const tp1Hit = status === 'Target1Hit' || status === 'Target1Closed' || status === 'Target2Hit';
   const blocked = status === 'StopLossHit' || status === 'Cancelled';
   return {
     id: 'tp1',
-    title: daily ? 'TP1 zone 20 giá' : 'TP1 +2R',
+    title: singleTp ? 'TP (single)' : daily ? 'TP1 +2R (30 giá)' : 'TP1 +2R',
     detail: tp1Hit
       ? `Đã chạm ${signal.take_profit_1.toFixed(2)}`
       : blocked
@@ -177,10 +179,19 @@ function tp1Node(signal: Signal, daily: boolean): WorkflowNode {
 
 function runnerNode(signal: Signal, daily: boolean): WorkflowNode {
   const status = signal.status;
+  if (isSingleTpSignal(signal) && (status === 'Target1Closed' || status === 'Target2Hit')) {
+    return {
+      id: 'runner',
+      title: 'TP HIT (single TP)',
+      detail: `TP hit ${signal.take_profit_1.toFixed(2)}`,
+      time: fmtIso(signal.outcome_at),
+      state: 'done',
+    };
+  }
   if (status === 'Target2Hit') {
     return {
       id: 'runner',
-      title: daily ? 'TP2 zone 40–50' : 'Runner TP2 / kết thúc',
+      title: daily ? 'TP2 +3R (45 giá)' : 'Runner TP2 / kết thúc',
       detail: `TP2 hit ${signal.take_profit_2.toFixed(2)}`,
       time: fmtIso(signal.outcome_at),
       state: 'done',
@@ -208,7 +219,7 @@ function runnerNode(signal: Signal, daily: boolean): WorkflowNode {
     return {
       id: 'runner',
       title: daily ? 'Runner TP2' : 'Runner TP2 / kết thúc',
-      detail: 'TP1 đã book · runner dừng BE+1',
+      detail: 'Chạm TP1 2R - runner dừng tại TP1 (khóa 2R)',
       time: fmtIso(signal.outcome_at),
       state: 'done',
     };
@@ -217,13 +228,13 @@ function runnerNode(signal: Signal, daily: boolean): WorkflowNode {
     return {
       id: 'runner',
       title: daily ? 'Runner TP2' : 'Runner TP2 / kết thúc',
-      detail: 'TP1 đã book · đang chờ TP2 hoặc SL sau TP1',
+      detail: 'Chạm TP1 2R - khóa stop tại TP1, chờ TP2 3R',
       state: 'active',
     };
   }
   return {
     id: 'runner',
-    title: daily ? 'TP2 zone 40–50' : 'Runner TP2 / kết thúc',
+      title: daily ? 'TP2 +3R (45 giá)' : 'Runner TP2 / kết thúc',
     detail: 'Chờ TP1 trước',
     state: 'waiting',
   };
@@ -350,7 +361,7 @@ function genericNodes(signal: Signal): WorkflowNode[] {
     {
       id: 'outcome',
       title: 'Outcome',
-      detail: TERMINAL.has(signal.status) ? signal.status : 'Chờ TP1/TP2/SL',
+      detail: TERMINAL.has(signal.status) ? signalStatusLabel(signal) : 'Chờ TP1/TP2/SL',
       time: fmtIso(signal.outcome_at),
       state: TERMINAL.has(signal.status) ? 'done' : 'waiting',
     }
@@ -388,7 +399,7 @@ export function buildWorkflow(signal?: Signal | null): WorkflowNode[] {
       {
         id: 'signal',
         title: 'Tạo Signal',
-        detail: 'Entry/SL/TP zone view',
+        detail: 'Entry tại M15 close / SL 15 / TP 2R-3R',
         state: 'waiting',
       },
       {
@@ -400,7 +411,7 @@ export function buildWorkflow(signal?: Signal | null): WorkflowNode[] {
       {
         id: 'tp1',
         title: 'TP1',
-        detail: 'Chờ TP1 zone',
+        detail: 'Chờ TP1 2R',
         state: 'waiting',
       },
       {

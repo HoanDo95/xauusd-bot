@@ -133,7 +133,7 @@ impl EntryType {
 pub enum SignalStatus {
     Active,
     Target1Hit,
-    /// TP1 booked; runner was stopped at BE+1. Final state, no longer active.
+    /// TP1 booked; runner was stopped at TP1 (locks 2R). Final state, no longer active.
     Target1Closed,
     Target2Hit,
     StopLossHit,
@@ -603,8 +603,9 @@ pub struct BotConfig {
     #[serde(default = "default_true")]
     pub daily_plan_enabled: bool,
     /// Bật signal view-only khi Daily View scenario trigger (M15 close).
-    /// Mặc định BẬT; đây là nguồn signal live duy nhất trong giai đoạn test.
-    #[serde(default = "default_true")]
+    /// Mặc định TẮT: Daily signal chỉ còn research/preview do entry cũ bị trễ
+    /// giá; Daily Plan view vẫn bật bằng `daily_plan_enabled`.
+    #[serde(default)]
     pub daily_plan_signal_enabled: bool,
     /// Bật lại luồng scenario tự confirm thành signal cũ (SETUP ENGINE +
     /// SCANNER SCENARIO). Mặc định TẮT để tránh nhiễu/ngược chiều.
@@ -634,7 +635,7 @@ pub struct BotConfig {
     /// deterministic HTF H4/D1 swing. Mặc định TẮT; bật sau khi duyệt.
     #[serde(default)]
     pub legacy_swing_live_enabled: bool,
-    /// Bật 2 variant Swing FTMO 0.05 lot lên live view-only (ledger riêng).
+    /// Bật variant Swing FTMO 0.01 lot lên live view-only (ledger riêng).
     #[serde(default)]
     pub swing_ftmo_live_enabled: bool,
     /// Bật Top-Down PA V2.2 candidate (BREAKOUT_VA single TP strong-trend) lên live view-only.
@@ -956,7 +957,7 @@ impl Default for BotConfig {
             max_spread_proxy_atr: default_max_spread_proxy_atr(),
             macro_flow_enabled: true,
             daily_plan_enabled: true,
-            daily_plan_signal_enabled: true,
+            daily_plan_signal_enabled: false,
             scenario_auto_signal_enabled: false,
             scenario_alert_telegram_enabled: false,
             legacy_scanner_signal_enabled: false,
@@ -2009,9 +2010,9 @@ mod tests {
     }
 
     #[test]
-    fn daily_view_signal_flags_default_to_the_new_flow() {
+    fn daily_view_signal_flag_defaults_off_for_forward_safety() {
         let defaults = BotConfig::default();
-        assert!(defaults.daily_plan_signal_enabled);
+        assert!(!defaults.daily_plan_signal_enabled);
         assert!(!defaults.scenario_auto_signal_enabled);
         assert!(!defaults.scenario_alert_telegram_enabled);
         assert!(!defaults.legacy_scanner_signal_enabled);
@@ -2029,7 +2030,7 @@ mod tests {
             object.remove(key);
         }
         let legacy: BotConfig = serde_json::from_value(value).expect("deserialize legacy config");
-        assert!(legacy.daily_plan_signal_enabled);
+        assert!(!legacy.daily_plan_signal_enabled);
         assert!(!legacy.scenario_auto_signal_enabled);
         assert!(!legacy.scenario_alert_telegram_enabled);
         assert!(!legacy.legacy_scanner_signal_enabled);

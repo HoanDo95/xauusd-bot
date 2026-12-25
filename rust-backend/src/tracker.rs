@@ -1,4 +1,5 @@
 use crate::analyzer::GoldMarketAnalyzer;
+use crate::math::round2;
 use crate::models::{Candle, EntryType, Signal, SignalStatus, SignalType};
 use crate::rsi::{rsi_cross_sma, RsiCross};
 use chrono::Utc;
@@ -24,10 +25,6 @@ pub struct SignalStats {
     pub net_r: f64,
     /// Gross win R / Gross loss R. 999.0 nghĩa là chưa có lệnh thua.
     pub profit_factor: f64,
-}
-
-fn round2(value: f64) -> f64 {
-    (value * 100.0).round() / 100.0
 }
 
 /// Pending-order confirmation gate. When enabled, a pending Limit/Breakout
@@ -188,7 +185,8 @@ pub(crate) fn pending_confirmation_ok(
 /// Quy tắc an toàn:
 /// - Chỉ xét nến có timestamp SAU cây nến sinh tín hiệu (không look-ahead).
 /// - Nếu cùng một cây nến vừa quét SL vừa chạm TP1 → tính SL (kịch bản xấu nhất).
-/// - Từ nến sau TP1, chạm BE+1 thì đóng runner, chạm TP2 thì nâng lên TP2Hit.
+/// - Từ nến sau TP1, chạm TP1 thì đóng runner (Target1Closed, khóa 2R), chạm TP2 thì nâng lên Target2Hit.
+/// - Target1Hit là runner đang mở, chưa book R vào stats/guardrail cho tới khi đóng.
 pub fn evaluate_active_signals(
     signals: &mut [Signal],
     candles: &[Candle],
@@ -315,10 +313,7 @@ where
         }
         let mut changed = false;
         let mut filled = signal.is_entry_filled;
-        let runner_stop = match signal.signal_type {
-            SignalType::Buy => signal.entry_price + 1.0,
-            SignalType::Sell => signal.entry_price - 1.0,
-        };
+        let runner_stop = signal.take_profit_1;
 
         let mut waited = 0usize;
         for (index, candle) in candles
@@ -445,7 +440,11 @@ where
                 signal.tp1_hit_candle_timestamp = Some(candle.timestamp);
             }
             if hits_target(candle, signal.take_profit_2) {
-                status = SignalStatus::Target2Hit;
+                status = if crate::pnl::is_single_tp(signal) {
+                    SignalStatus::Target1Closed
+                } else {
+                    SignalStatus::Target2Hit
+                };
                 changed = true;
                 break;
             }
@@ -499,15 +498,22 @@ where
         if changed {
             if status == SignalStatus::Target1Hit && signal.management_note.is_none() {
                 signal.management_note = Some(format!(
-                    "Dời SL về entry {:.2} (break-even) cho phần còn lại; cân nhắc chốt 50% tại TP1. Trail theo cấu trúc M15.",
-                    signal.entry_price
+                    "Đã chạm TP1 2R; dời SL về TP1 {:.2} khóa 2R, runner hướng TP2 3R.",
+                    runner_stop
                 ));
             }
             if status == SignalStatus::Target1Closed && signal.cancel_reason.is_none() {
-                signal.management_note = Some(format!(
-                    "TP1 đã chốt 50%; runner dừng BE+1 tại {:.2}.",
-                    runner_stop
-                ));
+                if crate::pnl::is_single_tp(signal) {
+                    signal.management_note = Some(format!(
+                        "Đã chạm TP single tại {:.2} — đóng toàn bộ vị thế, không có runner.",
+                        signal.take_profit_1
+                    ));
+                } else {
+                    signal.management_note = Some(format!(
+                        "Đã chạm TP1 2R; runner dừng tại TP1 {:.2} (khóa 2R).",
+                        runner_stop
+                    ));
+                }
             }
             signal.status = status;
             if status != SignalStatus::Active {
@@ -521,22 +527,26 @@ where
 }
 
 /// Tính hiệu suất từ lịch sử tín hiệu. Chỉ tính lệnh THẬT (`!is_simulated`).
+/// One pass: counters + canonical closed R from `pnl::closed_r`.
 pub fn compute_stats(signals: &[Signal]) -> SignalStats {
     let mut stats = SignalStats {
         total: signals.len(),
         ..SignalStats::default()
     };
+    let mut gross_win = 0.0;
+    let mut gross_loss = 0.0;
+    let mut net = 0.0;
+    let mut r_closed = 0usize;
 
     for signal in signals {
         if signal.is_simulated {
             stats.simulated += 1;
             continue;
         }
-
         stats.live += 1;
         match signal.status {
-            SignalStatus::Active => stats.active += 1,
-            SignalStatus::Target1Hit | SignalStatus::Target1Closed => {
+            SignalStatus::Active | SignalStatus::Target1Hit => stats.active += 1,
+            SignalStatus::Target1Closed => {
                 stats.tp1_hits += 1;
                 stats.closed += 1;
             }
@@ -553,6 +563,15 @@ pub fn compute_stats(signals: &[Signal]) -> SignalStats {
                 stats.closed += 1;
             }
         }
+        if let Some(r) = crate::pnl::closed_r(signal) {
+            net += r;
+            r_closed += 1;
+            if r >= 0.0 {
+                gross_win += r;
+            } else {
+                gross_loss += -r;
+            }
+        }
     }
 
     let wins = stats.tp1_hits + stats.tp2_hits;
@@ -561,46 +580,9 @@ pub fn compute_stats(signals: &[Signal]) -> SignalStats {
     } else {
         0.0
     };
-
-    let mut gross_win = 0.0;
-    let mut gross_loss = 0.0;
-    let mut net = 0.0;
-    let mut closed = 0usize;
-
-    for signal in signals.iter().filter(|signal| !signal.is_simulated) {
-        let risk = (signal.entry_price - signal.stop_loss).abs();
-        if risk <= f64::EPSILON {
-            continue;
-        }
-
-        let r = match signal.status {
-            SignalStatus::Target1Hit | SignalStatus::Target1Closed => {
-                (signal.take_profit_1 - signal.entry_price).abs() / risk
-            }
-            SignalStatus::Target2Hit => (signal.take_profit_2 - signal.entry_price).abs() / risk,
-            SignalStatus::StopLossHit => -1.0,
-            SignalStatus::Cancelled => signal
-                .exit_price
-                .map(|exit| match signal.signal_type {
-                    SignalType::Buy => (exit - signal.entry_price) / risk,
-                    SignalType::Sell => (signal.entry_price - exit) / risk,
-                })
-                .unwrap_or(0.0),
-            SignalStatus::Active => continue,
-        };
-
-        net += r;
-        closed += 1;
-        if r >= 0.0 {
-            gross_win += r;
-        } else {
-            gross_loss += -r;
-        }
-    }
-
     stats.net_r = round2(net);
-    stats.avg_r = if closed > 0 {
-        round2(net / closed as f64)
+    stats.avg_r = if r_closed > 0 {
+        round2(net / r_closed as f64)
     } else {
         0.0
     };
@@ -812,14 +794,14 @@ mod tests {
                 signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1),
                 candle(2, 100.0, 104.0, 99.0, 101.0),
                 candle(3, 101.0, 110.0, 100.0, 109.0),
-                candle(4, 109.0, 115.0, 108.0, 114.0),
+                candle(4, 110.5, 115.0, 110.5, 114.0),
                 candle(4, 109.0, 110.0, 101.0, 102.0),
             ),
             (
                 signal(SignalType::Sell, 100.0, 105.0, 90.0, 85.0, 1),
                 candle(2, 100.0, 101.0, 96.0, 99.0),
                 candle(3, 99.0, 100.0, 90.0, 91.0),
-                candle(4, 91.0, 92.0, 85.0, 86.0),
+                candle(4, 89.0, 89.8, 85.0, 86.0),
                 candle(4, 91.0, 99.0, 90.0, 98.0),
             ),
         ] {
@@ -834,6 +816,12 @@ mod tests {
             assert!(evaluate_active_signals(&mut signals, &bars, confirmation).is_empty());
             assert_eq!(signals[0].status, SignalStatus::Target1Hit);
             assert_eq!(signals[0].outcome_at, updates[0].outcome_at);
+            let live_stats = compute_stats(std::slice::from_ref(&signals[0]));
+            assert_eq!(
+                (live_stats.active, live_stats.closed, live_stats.tp1_hits),
+                (1, 0, 0)
+            );
+            assert_eq!(live_stats.net_r, 0.0);
 
             for (next, expected) in [
                 (tp2, SignalStatus::Target2Hit),
@@ -851,24 +839,64 @@ mod tests {
     }
 
     #[test]
-    fn runner_invalidation_waits_for_a_later_candle() {
-        let mut signals = [signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1)];
+    fn active_invalidation_waits_for_a_later_candle() {
+        let mut signals = [signal(SignalType::Buy, 100.0, 95.0, 130.0, 140.0, 1)];
         signals[0].invalidation_price = Some(104.0);
         let bars = [
-            candle(2, 100.0, 110.0, 99.0, 103.0),
-            candle(3, 103.0, 108.0, 102.0, 103.0),
+            candle(2, 104.2, 105.0, 103.8, 104.8),
+            candle(3, 104.8, 105.0, 102.0, 103.5),
         ];
         let confirmation = PendingConfirmation::default();
         evaluate_active_signals(&mut signals, &bars[..1], confirmation);
-        assert_eq!(signals[0].status, SignalStatus::Target1Hit);
+        assert_eq!(signals[0].status, SignalStatus::Active);
         assert!(evaluate_active_signals(&mut signals, &bars[..1], confirmation).is_empty());
         evaluate_active_signals(&mut signals, &bars, confirmation);
-        assert_eq!(signals[0].status, SignalStatus::Target1Closed);
+        assert_eq!(signals[0].status, SignalStatus::Cancelled);
+        assert_eq!(signals[0].exit_price, Some(103.5));
         assert!(signals[0]
             .cancel_reason
             .as_deref()
             .unwrap()
             .contains("Invalidation"));
+    }
+
+    #[test]
+    fn runner_stop_moves_to_tp1_and_waits_until_touch() {
+        for (trade, tp1_bar, hold_bar, stop_bar) in [
+            (
+                signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1),
+                candle(2, 100.0, 111.0, 99.0, 110.5),
+                candle(3, 110.5, 112.0, 110.2, 111.0),
+                candle(4, 111.0, 111.0, 109.8, 110.2),
+            ),
+            (
+                signal(SignalType::Sell, 100.0, 105.0, 90.0, 85.0, 1),
+                candle(2, 100.0, 101.0, 89.0, 90.5),
+                candle(3, 89.5, 89.8, 88.5, 89.0),
+                candle(4, 89.0, 90.2, 88.8, 90.1),
+            ),
+        ] {
+            let mut signals = [trade];
+            let mut bars = vec![tp1_bar];
+            let confirmation = PendingConfirmation::default();
+            let updates = evaluate_active_signals(&mut signals, &bars, confirmation);
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].status, SignalStatus::Target1Hit);
+
+            bars.push(hold_bar);
+            assert!(evaluate_active_signals(&mut signals, &bars, confirmation).is_empty());
+            assert_eq!(signals[0].status, SignalStatus::Target1Hit);
+
+            bars.push(stop_bar);
+            let updates = evaluate_active_signals(&mut signals, &bars, confirmation);
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].status, SignalStatus::Target1Closed);
+            assert!(updates[0]
+                .management_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("TP1"));
+        }
     }
 
     #[test]
@@ -885,7 +913,7 @@ mod tests {
             candle(1, 100.0, 112.0, 99.0, 102.0),
             candle(2, 102.0, 104.0, 99.0, 101.0),
             candle(3, 101.0, 110.0, 100.0, 109.0),
-            candle(4, 109.0, 115.0, 108.0, 114.0),
+            candle(4, 110.5, 116.0, 110.5, 115.0),
         ];
         let confirmation = PendingConfirmation::default();
         let (updates, recovered) =
@@ -911,7 +939,7 @@ mod tests {
         signals[0].status = SignalStatus::Target1Hit;
         let bars = [
             candle(2 * step, 100.0, 105.0, 99.0, 104.0),
-            candle(3 * step, 104.0, 115.0, 103.0, 114.0),
+            candle(3 * step, 110.5, 115.0, 110.5, 114.0),
         ];
         let confirmation = PendingConfirmation::default();
         assert!(evaluate_active_signals(&mut signals, &bars[..1], confirmation).is_empty());
@@ -919,6 +947,36 @@ mod tests {
         assert!(evaluate_active_signals(&mut signals, &bars[..1], confirmation).is_empty());
         evaluate_active_signals(&mut signals, &bars, confirmation);
         assert_eq!(signals[0].status, SignalStatus::Target2Hit);
+    }
+
+    #[test]
+    fn single_tp_target_hit_closes_as_target1_closed() {
+        let mut signals = vec![signal(SignalType::Buy, 100.0, 95.0, 110.0, 110.0, 1)];
+        let candles = vec![candle(2, 100.0, 111.0, 99.0, 110.5)];
+        evaluate_active_signals(&mut signals, &candles, PendingConfirmation::default());
+        assert_eq!(signals[0].status, SignalStatus::Target1Closed);
+        let note = signals[0].management_note.as_deref().unwrap_or("");
+        assert!(note.contains("single"));
+        let stats = compute_stats(&signals);
+        assert_eq!((stats.tp1_hits, stats.tp2_hits, stats.closed), (1, 0, 1));
+        assert_eq!(stats.net_r, 2.0);
+    }
+
+    #[test]
+    fn single_tp_same_candle_sl_and_target_is_stop_loss() {
+        let mut signals = vec![signal(SignalType::Buy, 100.0, 95.0, 110.0, 110.0, 1)];
+        let candles = vec![candle(2, 100.0, 111.0, 94.0, 100.0)];
+        evaluate_active_signals(&mut signals, &candles, PendingConfirmation::default());
+        assert_eq!(signals[0].status, SignalStatus::StopLossHit);
+    }
+
+    #[test]
+    fn legacy_single_tp_target2hit_remains_readable() {
+        let mut legacy = signal(SignalType::Buy, 100.0, 95.0, 110.0, 110.0, 1);
+        legacy.status = SignalStatus::Target2Hit;
+        let stats = compute_stats(&[legacy]);
+        assert_eq!((stats.tp2_hits, stats.closed), (1, 1));
+        assert_eq!(stats.net_r, 2.0);
     }
 
     #[test]
@@ -936,7 +994,7 @@ mod tests {
         let mut signals = vec![signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1)];
         let candles = vec![
             candle(2, 100.0, 111.0, 99.0, 110.5),
-            candle(3, 110.5, 116.0, 110.0, 115.5),
+            candle(3, 110.5, 116.0, 110.5, 115.5),
         ];
 
         let updates =
@@ -948,22 +1006,20 @@ mod tests {
     }
 
     #[test]
-    fn buy_tp1_then_runner_be_stop_closes_as_target1_closed() {
+    fn buy_tp1_then_runner_stop_at_tp1_closes_as_target1_closed() {
         let mut signals = vec![signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1)];
         let candles = vec![
             candle(2, 100.0, 111.0, 99.0, 110.5),
-            candle(3, 110.5, 111.0, 100.5, 101.0),
+            candle(3, 110.5, 111.0, 104.0, 105.0),
         ];
 
         evaluate_active_signals(&mut signals, &candles, PendingConfirmation::default());
 
         assert_eq!(signals[0].status, SignalStatus::Target1Closed);
         assert!(signals[0].outcome_at.is_some());
-        assert!(signals[0]
-            .management_note
-            .as_deref()
-            .unwrap_or("")
-            .contains("BE+1"));
+        let note = signals[0].management_note.as_deref().unwrap_or("");
+        assert!(note.contains("TP1"));
+        assert!(!note.contains("BE+1"));
     }
 
     #[test]
@@ -1184,9 +1240,24 @@ mod tests {
     }
 
     #[test]
+    fn open_tp1_runner_is_not_closed_or_booked() {
+        let mut runner = signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1);
+        runner.status = SignalStatus::Target1Hit;
+
+        let stats = compute_stats(&[runner]);
+
+        assert_eq!(stats.active, 1);
+        assert_eq!(stats.closed, 0);
+        assert_eq!(stats.tp1_hits, 0);
+        assert_eq!(stats.net_r, 0.0);
+        assert_eq!(stats.avg_r, 0.0);
+        assert_eq!(stats.profit_factor, 0.0);
+    }
+
+    #[test]
     fn stats_ignore_simulated_and_compute_r() {
         let mut tp1 = signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1);
-        tp1.status = SignalStatus::Target1Hit;
+        tp1.status = SignalStatus::Target1Closed;
 
         let mut sl = signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 2);
         sl.status = SignalStatus::StopLossHit;

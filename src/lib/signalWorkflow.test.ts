@@ -92,6 +92,12 @@ test('TopDown badge counts only PENDING/OPEN triggered records', () => {
   assert.equal(isOpenTopdownRecord({ decision: 'BLOCKED', status: 'OPEN' }), false);
 });
 
+test('single-TP terminal outcome uses TP HIT label', () => {
+  const signal = makeSignal({ status: 'Target1Closed' });
+  const nodes = buildWorkflow(signal);
+  assert.equal(nodes.find((node) => node.id === 'outcome')?.detail, 'TP HIT (single TP)');
+});
+
 test('workflow events apply status and dashboard delivery labels', () => {
   const signal = makeSignal({ status: 'StopLossHit', telegram_message_id: 42 });
   assert.equal(telegramStatusText(signal, []), '#42');

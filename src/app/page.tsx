@@ -167,7 +167,7 @@ const DEFAULT_CONFIG: BotConfig = {
   max_spread_proxy_atr: 1.0,
   macro_flow_enabled: true,
   daily_plan_enabled: true,
-  daily_plan_signal_enabled: true,
+  daily_plan_signal_enabled: false,
   scenario_auto_signal_enabled: false,
   scenario_alert_telegram_enabled: false,
   legacy_scanner_signal_enabled: false,

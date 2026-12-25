@@ -79,31 +79,7 @@ pub fn opposite_live_signal_exists(signals: &[Signal], side: SignalType) -> bool
     opposite_live_signal_exists_in_ledger(signals, side, LEDGER_LEGACY)
 }
 
-fn risk_points(signal: &Signal) -> f64 {
-    (signal.entry_price - signal.stop_loss).abs()
-}
-
-pub(crate) fn realized_r(signal: &Signal) -> f64 {
-    let risk = risk_points(signal);
-    if !risk.is_finite() || risk <= 0.0 {
-        return 0.0;
-    }
-    match signal.status {
-        SignalStatus::StopLossHit => -1.0,
-        SignalStatus::Target1Hit | SignalStatus::Target1Closed => {
-            (signal.take_profit_1 - signal.entry_price).abs() / risk
-        }
-        SignalStatus::Target2Hit => (signal.take_profit_2 - signal.entry_price).abs() / risk,
-        SignalStatus::Cancelled => signal
-            .exit_price
-            .map(|exit| match signal.signal_type {
-                SignalType::Buy => (exit - signal.entry_price) / risk,
-                SignalType::Sell => (signal.entry_price - exit) / risk,
-            })
-            .unwrap_or(0.0),
-        SignalStatus::Active => 0.0,
-    }
-}
+pub(crate) use crate::pnl::realized_r;
 
 fn is_live_exposure(signal: &Signal) -> bool {
     !signal.is_simulated
@@ -111,6 +87,7 @@ fn is_live_exposure(signal: &Signal) -> bool {
             signal.status,
             SignalStatus::Active
                 | SignalStatus::Target1Hit
+                | SignalStatus::Target1Closed
                 | SignalStatus::Target2Hit
                 | SignalStatus::StopLossHit
         )
@@ -146,40 +123,52 @@ pub fn evaluate_risk_guardrails_for_ledger(
         return RiskGuardrailDecision::allow();
     }
 
-    let scoped = || {
-        signals
-            .iter()
-            .filter(move |signal| signal.ledger() == ledger)
-    };
+    // One scoped pass: concurrent open count, live exposure risk today,
+    // realized R today (closed statuses only), and latest same-direction time.
+    let mut open_count = 0usize;
+    let mut risk_used_today = 0.0;
+    let mut realized_r_today = 0.0;
+    let mut latest_same_direction: Option<DateTime<Utc>> = None;
+    for signal in signals.iter().filter(|s| s.ledger() == ledger) {
+        if is_open(signal) {
+            open_count += 1;
+        }
+        if is_live_exposure(signal) && is_same_trading_day(signal.created_at, now) {
+            risk_used_today += effective_signal_risk_usd(config, signal);
+        }
+        if !signal.is_simulated
+            && matches!(
+                signal.status,
+                SignalStatus::Target1Closed
+                    | SignalStatus::Target2Hit
+                    | SignalStatus::StopLossHit
+                    | SignalStatus::Cancelled
+            )
+        {
+            let closed_at = signal.outcome_at.unwrap_or(signal.created_at);
+            if is_same_trading_day(closed_at, now) {
+                realized_r_today += realized_r(signal);
+            }
+        }
+        if let Some(side) = candidate_side {
+            if !signal.is_simulated
+                && signal.signal_type == side
+                && (signal.status != SignalStatus::Cancelled || signal.exit_price.is_some())
+                && is_same_trading_day(signal.created_at, now)
+            {
+                latest_same_direction = Some(
+                    latest_same_direction.map_or(signal.created_at, |v| v.max(signal.created_at)),
+                );
+            }
+        }
+    }
 
-    let open_count = scoped().filter(|signal| is_open(signal)).count();
     if config.max_concurrent_signals > 0 && open_count >= config.max_concurrent_signals {
         return RiskGuardrailDecision::block(format!(
             "Risk guardrail: đã có {} tín hiệu đang mở (tối đa {}).",
             open_count, config.max_concurrent_signals
         ));
     }
-
-    let today_signals = scoped()
-        .filter(|signal| is_live_exposure(signal) && is_same_trading_day(signal.created_at, now));
-
-    let realized_r_today: f64 = scoped()
-        .filter(|signal| !signal.is_simulated)
-        .filter(|signal| {
-            matches!(
-                signal.status,
-                SignalStatus::Target1Hit
-                    | SignalStatus::Target1Closed
-                    | SignalStatus::Target2Hit
-                    | SignalStatus::StopLossHit
-            )
-        })
-        .filter(|signal| {
-            let closed_at = signal.outcome_at.unwrap_or(signal.created_at);
-            is_same_trading_day(closed_at, now)
-        })
-        .map(realized_r)
-        .sum();
 
     if config.max_daily_loss_r > 0.0 && realized_r_today <= -config.max_daily_loss_r {
         return RiskGuardrailDecision::block(format!(
@@ -188,9 +177,6 @@ pub fn evaluate_risk_guardrails_for_ledger(
         ));
     }
 
-    let risk_used_today: f64 = today_signals
-        .map(|signal| effective_signal_risk_usd(config, signal))
-        .sum();
     let candidate_risk = candidate_risk_usd
         .filter(|value| value.is_finite() && *value > 0.0)
         .unwrap_or_else(|| configured_risk_usd(config));
@@ -206,25 +192,15 @@ pub fn evaluate_risk_guardrails_for_ledger(
     }
 
     if config.same_direction_cooldown_minutes > 0 {
-        if let Some(side) = candidate_side {
-            let latest_same_direction = scoped()
-                .filter(|signal| !signal.is_simulated)
-                .filter(|signal| signal.signal_type == side)
-                .filter(|signal| {
-                    signal.status != SignalStatus::Cancelled || signal.exit_price.is_some()
-                })
-                .filter(|signal| is_same_trading_day(signal.created_at, now))
-                .max_by_key(|signal| signal.created_at);
-            if let Some(latest) = latest_same_direction {
-                let elapsed = now - latest.created_at;
-                if elapsed < Duration::minutes(config.same_direction_cooldown_minutes) {
-                    return RiskGuardrailDecision::block(format!(
-                        "Risk guardrail: tín hiệu {} gần nhất mới {:.0} phút trước (cooldown {} phút).",
-                        side.as_str(),
-                        elapsed.num_seconds() as f64 / 60.0,
-                        config.same_direction_cooldown_minutes
-                    ));
-                }
+        if let (Some(side), Some(latest)) = (candidate_side, latest_same_direction) {
+            let elapsed = now - latest;
+            if elapsed < Duration::minutes(config.same_direction_cooldown_minutes) {
+                return RiskGuardrailDecision::block(format!(
+                    "Risk guardrail: tín hiệu {} gần nhất mới {:.0} phút trước (cooldown {} phút).",
+                    side.as_str(),
+                    elapsed.num_seconds() as f64 / 60.0,
+                    config.same_direction_cooldown_minutes
+                ));
             }
         }
     }
@@ -448,6 +424,72 @@ mod tests {
         );
         assert_eq!(realized_r(&runner), 2.0);
         assert!(!is_open(&runner));
+    }
+
+    #[test]
+    fn open_tp1_runner_does_not_book_r_until_closed() {
+        let now = at(2026, 12, 24, 10, 0);
+        let mut runner = signal(SignalStatus::Target1Hit, SignalType::Buy, now, 0.0, false);
+        runner.outcome_at = Some(now);
+        assert_eq!(realized_r(&runner), 0.0);
+        runner.status = SignalStatus::Target1Closed;
+        assert_eq!(realized_r(&runner), 2.0);
+    }
+
+    #[test]
+    fn open_tp1_runner_does_not_offset_daily_loss_limit() {
+        let now = at(2026, 12, 24, 10, 0);
+        let mut first = signal(SignalStatus::StopLossHit, SignalType::Buy, now, 0.0, false);
+        first.outcome_at = Some(now);
+        let mut second = signal(SignalStatus::StopLossHit, SignalType::Sell, now, 0.0, false);
+        second.outcome_at = Some(now);
+        let mut runner = signal(SignalStatus::Target1Hit, SignalType::Buy, now, 0.0, false);
+        runner.outcome_at = Some(now);
+        let mut cfg = config();
+        cfg.max_concurrent_signals = 5;
+        cfg.max_daily_risk_percent = 0.0;
+        cfg.same_direction_cooldown_minutes = 0;
+        let decision = evaluate_risk_guardrails(
+            &cfg,
+            &[first, second, runner],
+            now,
+            Some(SignalType::Buy),
+            None,
+        );
+        assert!(
+            !decision.allowed,
+            "2 SL must block even with an open TP1 runner"
+        );
+        assert!(decision.reason.unwrap().contains("lỗ realised"));
+    }
+
+    #[test]
+    fn target1_closed_risk_stays_in_daily_risk_budget() {
+        let now = at(2026, 12, 25, 10, 0);
+        let mut cfg = config();
+        cfg.account_balance = 10_000.0;
+        cfg.risk_percentage = 1.5;
+        cfg.max_daily_risk_percent = 3.0;
+        cfg.max_daily_loss_r = 0.0;
+        cfg.max_concurrent_signals = 5;
+        cfg.same_direction_cooldown_minutes = 0;
+        let mut first = signal(
+            SignalStatus::Target1Closed,
+            SignalType::Buy,
+            now,
+            0.0,
+            false,
+        );
+        first.outcome_at = Some(now);
+        let mut second = first.clone();
+        second.id = "SIG-GUARD-2".to_string();
+        let decision =
+            evaluate_risk_guardrails(&cfg, &[first, second], now, Some(SignalType::Buy), None);
+        assert!(
+            !decision.allowed,
+            "two closed TP trades at 1.5% risk must consume 3% daily risk"
+        );
+        assert!(decision.reason.unwrap().contains("risk hôm nay"));
     }
 
     #[test]
