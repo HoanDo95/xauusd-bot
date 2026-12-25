@@ -39,7 +39,7 @@ const USD_PER_PRICE_UNIT: f64 = 5.0;
 const START_BALANCE: f64 = 10_000.0;
 pub(crate) const WINDOW_SIZE: usize = 300;
 
-pub const VARIANTS: [&str; 2] = ["filter_struct_15_20", "fixed_sl_15"];
+pub const VARIANTS: [&str; 3] = ["filter_struct_15_20", "fixed_sl_15", "cap_struct_15"];
 
 pub(crate) fn vn_date(ms: i64) -> String {
     Utc.timestamp_millis_opt(ms)
@@ -613,6 +613,7 @@ fn variant_label(variant: &str) -> &str {
     match variant {
         "filter_struct_15_20" => "Filter SL cấu trúc 15–20 giá",
         "fixed_sl_15" => "Fixed SL 15 giá",
+        "cap_struct_15" => "Cap SL cấu trúc ≤ 15 giá",
         other => other,
     }
 }
@@ -985,6 +986,17 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[test]
+    fn test_cap_struct_variant_is_tracked_in_summary() {
+        assert!(VARIANTS.contains(&"cap_struct_15"));
+        let rec = sample_record("cap_struct_15", "BUY", true);
+        let summary = compute_summary(std::slice::from_ref(&rec));
+        assert!(summary["variants"]["cap_struct_15"]["raw"]["trades"]
+            .as_u64()
+            .is_some());
+        assert_eq!(variant_label("cap_struct_15"), "Cap SL cấu trúc ≤ 15 giá");
     }
 
     #[test]

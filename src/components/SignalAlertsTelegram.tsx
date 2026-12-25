@@ -58,7 +58,7 @@ const CHAT_META: ChatMeta[] = [
     id: 'shadow_ftmo',
     folder: 'shadow',
     label: 'Shadow FTMO 0.05',
-    subtitle: 'Research snapshot 0.05 lot · filter_struct_15_20 · fixed_sl_15 (live chạy 0.01 lot)',
+    subtitle: 'Research snapshot 0.05 lot · 3 variants (filter_struct_15_20 · fixed_sl_15 · cap_struct_15) (live chạy 0.01 lot)',
     icon: '✦',
     avatar: 'from-violet-500 to-indigo-700',
   },
@@ -106,6 +106,7 @@ const FOLDERS: Array<{ id: FolderId; label: string }> = [
 const SHADOW_VARIANT_LABEL: Record<string, string> = {
   filter_struct_15_20: 'Filter SL cấu trúc 15–20',
   fixed_sl_15: 'Fixed SL 15',
+  cap_struct_15: 'Cap SL cấu trúc ≤ 15',
 };
 
 function fmt(v?: number | null, d = 2): string {
@@ -274,8 +275,8 @@ const ShadowFtmoSummary: React.FC<{ data: SwingFtmoShadowResponse }> = ({ data }
       <div className="mb-0.5 h-8 w-8 shrink-0 rounded-full bg-gradient-to-br from-violet-500 to-indigo-700 flex items-center justify-center text-[11px] font-bold text-white shadow">✦</div>
       <div className="max-w-[88%] rounded-2xl rounded-bl-sm border border-violet-400/20 bg-[#1c1b33] px-3 py-2 shadow-lg">
         <div className="text-[11px] font-bold text-white mb-1.5">Shadow FTMO 0.05 — guarded summary (read-only)</div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-          {['filter_struct_15_20', 'fixed_sl_15'].map((variant) => {
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+          {['filter_struct_15_20', 'fixed_sl_15', 'cap_struct_15'].map((variant) => {
             const s = variants[variant];
             if (!s) return null;
             const g = s.guarded;

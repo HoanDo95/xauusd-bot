@@ -3330,12 +3330,12 @@ impl TelegramNotifier {
             .is_some_and(|reason| reason.starts_with("Invalidation:"));
         // The RSI50 worker keeps the original stop after TP1; every other
         // tracked signal moves it to TP1.
-        let is_rsi50 = signal.dedup_key.starts_with("RSI50SWING_");
+        let is_rsi50_swing = signal.dedup_key.starts_with("RSI50SWING_");
         let (icon, label) = match signal.status {
-            SignalStatus::Target1Hit if is_rsi50 => {
-                ("✅", "TP1 HIT (runner open, SL gốc giữ nguyên)")
+            SignalStatus::Target1Hit if is_rsi50_swing => {
+                ("✅", "TP1 HIT (runner open, original SL kept)")
             }
-            SignalStatus::Target1Hit => ("✅", "TP1 HIT (runner open, 2R locked)"),
+            SignalStatus::Target1Hit => ("✅", "TP1 HIT (runner open, TP1 stop)"),
             SignalStatus::Target1Closed if crate::pnl::is_single_tp(signal) => {
                 ("✅", "TP HIT (single TP)")
             }
@@ -3343,8 +3343,7 @@ impl TelegramNotifier {
                 ("✅", "TP HIT (single TP)")
             }
             SignalStatus::Target1Closed if invalidated => ("✅", "TP1 CLOSED (runner invalidated)"),
-            SignalStatus::Target1Closed if is_rsi50 => ("✅", "TP1 CLOSED (runner dừng ở SL gốc)"),
-            SignalStatus::Target1Closed => ("✅", "TP1 CLOSED (runner stopped at TP1, 2R locked)"),
+            SignalStatus::Target1Closed => ("✅", "TP1 CLOSED (runner stopped at TP1)"),
             SignalStatus::Target2Hit => ("🚀", "TP2 HIT"),
             SignalStatus::StopLossHit => ("🛑", "STOP LOSS HIT"),
             SignalStatus::Cancelled if invalidated => ("⚠️", "INVALIDATED"),
@@ -3352,28 +3351,8 @@ impl TelegramNotifier {
             SignalStatus::Active => ("ℹ️", "UPDATE"),
         };
 
-        let risk = (signal.entry_price - signal.stop_loss).abs();
-        let r = if risk > f64::EPSILON {
-            match signal.status {
-                SignalStatus::Target1Hit | SignalStatus::Target1Closed => {
-                    (signal.take_profit_1 - signal.entry_price).abs() / risk
-                }
-                SignalStatus::Target2Hit => {
-                    (signal.take_profit_2 - signal.entry_price).abs() / risk
-                }
-                SignalStatus::StopLossHit => -1.0,
-                SignalStatus::Cancelled => signal
-                    .exit_price
-                    .map(|exit| match signal.signal_type {
-                        SignalType::Buy => (exit - signal.entry_price) / risk,
-                        SignalType::Sell => (signal.entry_price - exit) / risk,
-                    })
-                    .unwrap_or(0.0),
-                _ => 0.0,
-            }
-        } else {
-            0.0
-        };
+        // Canonical realized R (actual exit_price when recorded; 0 while open).
+        let r = crate::pnl::closed_r(signal).unwrap_or(0.0);
 
         let outcome_time = signal
             .outcome_at
@@ -3401,7 +3380,7 @@ impl TelegramNotifier {
                 )
             })
             .unwrap_or_default();
-        let strategy_label = if is_rsi50 {
+        let strategy_label = if is_rsi50_swing {
             "RSI50 SWING · "
         } else if signal.dedup_key.starts_with("SWINGLIVE_") {
             "SWING VIEW · "
@@ -3409,7 +3388,7 @@ impl TelegramNotifier {
             ""
         };
         let source_line = if signal.dedup_key.starts_with("DAILY_")
-            || is_rsi50
+            || is_rsi50_swing
             || signal.dedup_key.starts_with("SWINGLIVE_")
         {
             signal
@@ -3934,23 +3913,22 @@ mod tests {
 
         assert!(message.contains("TP1 HIT"));
         assert!(message.contains("runner open"));
-        assert!(message.contains("+2.00R"));
+        assert!(message.contains("TP1 stop"));
+        assert!(message.contains("+0.00R"));
+        assert!(!message.contains("2R locked"));
         assert!(!message.contains("<script>"));
     }
 
     #[test]
-    fn rsi50_outcome_says_the_original_stop_is_kept() {
+    fn closed_tp1_outcome_uses_actual_exit_fill_r() {
         let mut signal = sample_signal();
-        signal.dedup_key = "RSI50SWING_XAUUSD_M15_1".to_string();
-        signal.status = SignalStatus::Target1Hit;
-        let message = TelegramNotifier::format_outcome_message(&signal);
-        assert!(message.contains("RSI50 SWING · TP1 HIT (runner open, SL gốc giữ nguyên)"));
-        assert!(!message.contains("locked"));
-
         signal.status = SignalStatus::Target1Closed;
+        signal.exit_price = Some(2700.0);
+        signal.outcome_at = Some(Utc::now());
         let message = TelegramNotifier::format_outcome_message(&signal);
-        assert!(message.contains("runner dừng ở SL gốc"));
-        assert!(!message.contains("locked"));
+        assert!(message.contains("TP1 CLOSED (runner stopped at TP1)"));
+        assert!(message.contains("+1.48R"));
+        assert!(!message.contains("2R locked"));
     }
 
     #[test]
@@ -4042,6 +4020,8 @@ mod tests {
         signal.outcome_at = Some(Utc::now());
         let text = TelegramNotifier::format_outcome_message(&signal);
         assert!(text.contains("RSI50 SWING · TP1 HIT"));
+        assert!(text.contains("original SL kept"));
+        assert!(!text.contains("2R locked"));
     }
 
     #[test]
