@@ -9,7 +9,7 @@
 //! - 30 minutes before London open
 //! - 30 minutes before NYSE open
 //!
-//! Winter: 08:00 / 14:30 / 19:30 VN. Summer: 08:00 / 13:30 / 18:30 VN.
+//! Winter: 08:00 / 14:30 / 21:00 VN. Summer: 08:00 / 13:30 / 20:00 VN.
 
 use crate::models::{Candle, Timeframe};
 use crate::scenarios::ScenarioResponse;
@@ -63,7 +63,8 @@ pub fn candles_include_last_closed_m15(candles: &[Candle], now: DateTime<Utc>) -
     let expected_open = last_closed_m15_open_ms(now);
     // Exact match rejects both a stale last bar and a forming bar that opened
     // after the latest close. A forming bar must never be treated as closed.
-    last.timestamp == expected_open
+    last.timeframe == Timeframe::M15
+        && last.timestamp == expected_open
         && last
             .timestamp
             .saturating_add(Timeframe::M15.duration_millis())
@@ -79,7 +80,9 @@ pub fn candles_closed_by_slot(candles: &[Candle], slot_time: DateTime<Utc>) -> O
     let expected_open = data_ready_ms.div_euclid(step) * step - step;
     let closed: Vec<Candle> = candles
         .iter()
-        .filter(|candle| candle.timestamp + step <= data_ready_ms)
+        .filter(|candle| {
+            candle.timeframe == Timeframe::M15 && candle.timestamp + step <= data_ready_ms
+        })
         .cloned()
         .collect();
     let last = closed.last()?;
@@ -402,6 +405,20 @@ mod tests {
     }
 
     #[test]
+    fn slot_snapshot_requires_m15_even_at_the_exact_slot_timestamp() {
+        let slot = utc(2026, 11, 30, 14, 0);
+        let mut hourly = candle_at(2026, 11, 30, 14, 0);
+        hourly.timeframe = Timeframe::H1;
+        let mut candles = vec![candle_at(2026, 11, 30, 13, 45), hourly];
+        assert!(candles_closed_by_slot(&candles, slot).is_none());
+
+        candles.push(candle_at(2026, 11, 30, 14, 0));
+        let snapshot = candles_closed_by_slot(&candles, slot).unwrap();
+        assert_eq!(snapshot.len(), 2);
+        assert!(snapshot.iter().all(|c| c.timeframe == Timeframe::M15));
+    }
+
+    #[test]
     fn slot_snapshot_rejects_a_missing_slot_bar() {
         let candles = vec![
             candle_at(2026, 11, 30, 13, 30),
@@ -476,6 +493,12 @@ mod tests {
         ));
         assert!(!candles_include_last_closed_m15(
             &[candle_at(2026, 11, 30, 13, 30)],
+            utc(2026, 11, 30, 14, 10)
+        ));
+        let mut hourly = candle_at(2026, 11, 30, 13, 45);
+        hourly.timeframe = Timeframe::H1;
+        assert!(!candles_include_last_closed_m15(
+            &[hourly],
             utc(2026, 11, 30, 14, 10)
         ));
         // A forming 14:00 bar must not pass just because it is newer.

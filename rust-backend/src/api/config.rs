@@ -40,11 +40,24 @@ pub(super) async fn get_config(State(state): State<AppState>) -> impl IntoRespon
     Json(redacted_config(config))
 }
 
+fn validate_update(config: &BotConfig) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    crate::config_guard::validate_timeframe(config.timeframe).map_err(|issue| {
+        error!("🛡️ [Config Guard] {}: {}", issue.code, issue.message);
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"status": "error", "code": issue.code, "message": issue.message})),
+        )
+    })
+}
+
 /// Cập nhật cấu hình bot từ Dashboard và lưu bền vững xuống đĩa.
 pub(super) async fn update_config(
     State(state): State<AppState>,
     Json(new_config): Json<BotConfig>,
 ) -> impl IntoResponse {
+    if let Err(response) = validate_update(&new_config) {
+        return response;
+    }
     let current_config = state.config.read().await.clone();
     let new_config = merge_secrets(new_config.sanitized(), &current_config);
     {
@@ -178,6 +191,23 @@ pub(super) async fn calculate_lot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_non_m15_timeframes_block_updates() {
+        use crate::models::Timeframe;
+        let mut config = BotConfig {
+            trigger_confirmation_enabled: false,
+            ..BotConfig::default()
+        };
+        assert!(validate_update(&config).is_ok());
+        for timeframe in [Timeframe::H1, Timeframe::H4] {
+            config.timeframe = timeframe;
+            let (status, Json(body)) = validate_update(&config).unwrap_err();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body["code"], "timeframe_not_m15");
+            assert!(body["message"].as_str().unwrap().contains("M15"));
+        }
+    }
 
     fn config_with_secrets() -> BotConfig {
         BotConfig {

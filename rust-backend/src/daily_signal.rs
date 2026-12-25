@@ -227,6 +227,21 @@ pub fn carried_plan_expired(
         && origin.is_some_and(|origin| (now - origin).num_minutes() > MAX_CARRIED_PLAN_AGE_MINUTES)
 }
 
+/// A carried plan is re-confirmed by the slot that rebuilt the same levels, so
+/// its age counts from that slot. Never moves the origin backwards and leaves
+/// non-carried plans untouched.
+pub fn refreshed_carry_origin(
+    carried_from: Option<&str>,
+    origin: Option<DateTime<Utc>>,
+    confirmed_at: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    match (carried_from, origin) {
+        (Some(_), Some(origin)) if origin < confirmed_at => Some(confirmed_at),
+        (Some(_), None) => Some(confirmed_at),
+        _ => origin,
+    }
+}
+
 /// After one side hits SL in a plan, the opposite side waits for a fresh plan.
 pub fn failed_side_blocks(failed_side: Option<&str>, side: SignalType) -> bool {
     failed_side.is_some_and(|failed| !failed.eq_ignore_ascii_case(side.as_str()))
@@ -650,6 +665,23 @@ async fn evaluate_daily_signals(state: &AppState) {
             .as_deref()
             .and_then(slot_key_utc)
             .or(Some(plan.generated_at));
+        changed = true;
+    }
+    // A carry happens only when the current slot rebuilt the same levels from
+    // fresh data, so the carried plan is re-confirmed: its age restarts at the
+    // current slot. Keeping the 07:00 origin blocked every carried trigger for
+    // the rest of the day. Also repairs state persisted with an older origin.
+    let refreshed_origin = refreshed_carry_origin(
+        daily.carried_from.as_deref(),
+        daily.origin_generated_at,
+        plan.generated_at,
+    );
+    if refreshed_origin != daily.origin_generated_at {
+        info!(
+            "🔁 [Daily Signal] Plan carry được slot {} xác nhận lại — tính tuổi plan từ slot mới.",
+            plan.slot_key
+        );
+        daily.origin_generated_at = refreshed_origin;
         changed = true;
     }
     let carried_plan_too_old = carried_plan_expired(
@@ -1691,6 +1723,27 @@ mod tests {
             after
         ));
         assert!(!carried_plan_expired(None, Some(origin), after));
+    }
+
+    #[test]
+    fn carried_plan_age_restarts_at_the_confirming_slot() {
+        // 07:00 VN plan carried into the 14:30 VN London slot.
+        let morning = Utc.with_ymd_and_hms(2026, 12, 16, 0, 0, 0).unwrap();
+        let london = Utc.with_ymd_and_hms(2026, 12, 16, 7, 30, 0).unwrap();
+        let origin = refreshed_carry_origin(Some("2026-12-16:0700"), Some(morning), london);
+        assert_eq!(origin, Some(london));
+        // 15:20 VN: the re-confirmed London plan is still eligible.
+        let now = london + Duration::minutes(50);
+        assert!(!carried_plan_expired(Some("2026-12-16:0700"), origin, now));
+        // Never moves backwards; a non-carried plan is untouched.
+        assert_eq!(
+            refreshed_carry_origin(Some("x"), Some(london), morning),
+            Some(london)
+        );
+        assert_eq!(
+            refreshed_carry_origin(None, Some(morning), london),
+            Some(morning)
+        );
     }
 
     #[test]

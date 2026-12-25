@@ -48,19 +48,24 @@ fn changed(actual: f64, expected: f64) -> bool {
     (actual - expected).abs() > 1e-9
 }
 
+/// Only timeframe drift blocks a config update. Other findings remain advisory.
+pub fn validate_timeframe(timeframe: Timeframe) -> Result<(), ConfigWarning> {
+    if timeframe != Timeframe::M15 {
+        return Err(ConfigWarning::error(
+            "timeframe_not_m15",
+            format!("timeframe={timeframe} is invalid for live entry. Use M15."),
+        ));
+    }
+    Ok(())
+}
+
 /// Evaluate the frozen profile. Errors are hard contract violations; warnings
 /// are intentional-change reminders.
 pub fn evaluate(config: &BotConfig) -> Vec<ConfigWarning> {
     let mut warnings = Vec::new();
 
-    if config.timeframe != Timeframe::M15 {
-        warnings.push(ConfigWarning::error(
-            "timeframe_not_m15",
-            format!(
-                "timeframe={:?}; live entry must stay M15 (H1 is confirmation/context only).",
-                config.timeframe
-            ),
-        ));
+    if let Err(issue) = validate_timeframe(config.timeframe) {
+        warnings.push(issue);
     }
     if !config.trigger_confirmation_enabled {
         warnings.push(ConfigWarning::error(
