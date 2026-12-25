@@ -1,5 +1,5 @@
 import { Signal, TopdownPaRecord, WorkflowEvent } from '../types';
-import { isSingleTpSignal, signalStatusLabel } from './pnl';
+import { closedRMultiple, isSingleTpSignal, signalStatusLabel } from './pnl';
 
 export type WorkflowNodeState = 'done' | 'active' | 'waiting' | 'blocked';
 
@@ -160,7 +160,11 @@ export function activeNodeOf(
 function tp1Node(signal: Signal, daily: boolean): WorkflowNode {
   const status = signal.status;
   const singleTp = isSingleTpSignal(signal);
-  const tp1Hit = status === 'Target1Hit' || status === 'Target1Closed' || status === 'Target2Hit';
+  const tp1Hit =
+    status === 'Target1Hit' ||
+    status === 'Target1Closed' ||
+    status === 'Target2Hit' ||
+    signal.tp1_hit_candle_timestamp != null;
   const blocked = status === 'StopLossHit' || status === 'Cancelled';
   return {
     id: 'tp1',
@@ -179,7 +183,7 @@ function tp1Node(signal: Signal, daily: boolean): WorkflowNode {
 
 function runnerNode(signal: Signal, daily: boolean): WorkflowNode {
   const status = signal.status;
-  // The RSI50 worker keeps the original stop after TP1; other signals lock 2R.
+  // The RSI50 worker keeps the original stop after TP1; other signals move it to TP1.
   const isRsi50 = signal.dedup_key?.startsWith('RSI50SWING_');
   if (isSingleTpSignal(signal) && (status === 'Target1Closed' || status === 'Target2Hit')) {
     return {
@@ -203,7 +207,7 @@ function runnerNode(signal: Signal, daily: boolean): WorkflowNode {
     return {
       id: 'runner',
       title: daily ? 'TP2 / SL' : 'Runner TP2 / kết thúc',
-      detail: `SL hit ${signal.stop_loss.toFixed(2)} · -1R`,
+      detail: `SL hit ${signal.stop_loss.toFixed(2)} · ${(closedRMultiple(signal) ?? -1).toFixed(2)}R`,
       time: fmtIso(signal.outcome_at),
       state: 'blocked',
     };
@@ -223,7 +227,7 @@ function runnerNode(signal: Signal, daily: boolean): WorkflowNode {
       title: daily ? 'Runner TP2' : 'Runner TP2 / kết thúc',
       detail: isRsi50
         ? 'Chạm TP1 2R - runner dừng ở SL gốc, sổ giữ +2R'
-        : 'Chạm TP1 2R - runner dừng tại TP1 (khóa 2R)',
+        : 'Chạm TP1 2R - runner dừng tại TP1',
       time: fmtIso(signal.outcome_at),
       state: 'done',
     };

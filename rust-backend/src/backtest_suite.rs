@@ -523,10 +523,13 @@ impl Ledger {
 /// How a strategy's own rules manage the position after TP1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Manage {
-    /// `tracker.rs`: "TP1 HIT (runner open, 2R locked)", stop to TP1, run to TP2.
+    /// `tracker.rs`: "TP1 HIT (runner open, TP1 stop)", stop to TP1, run to TP2.
     Tracker,
-    /// Same message, but the books keep the original stop after TP1 and still
-    /// record TP1 when it is hit (RSI50 Swing worker, FTMO shadow).
+    /// RSI50 Swing worker: TP1 is only a milestone. The original stop stays until
+    /// TP2 and the books take the actual fill.
+    Hold,
+    /// The position follows `Tracker`, but the books keep the original stop after
+    /// TP1 and still record TP1 when it is hit (FTMO shadow).
     KeepStop,
     /// Everything closes at TP1.
     Full,
@@ -581,7 +584,7 @@ impl Data {
                 Some(Manage::Tracker | Manage::KeepStop) => (e.tp1, 0.0),
                 Some(Manage::Full) => (e.tp1, 1.0),
                 Some(Manage::HalfBe) => (entry + dir, 0.5),
-                None => (e.sl, 0.0),
+                Some(Manage::Hold) | None => (e.sl, 0.0),
             };
             let plan = Plan {
                 buy,
@@ -671,7 +674,7 @@ impl Data {
                 open
             }
             // `rsi50_swing::manage_live_signal` / `swing_ftmo_shadow::update_open_records`.
-            Manage::KeepStop => {
+            Manage::Hold | Manage::KeepStop => {
                 let tp2 = e.tp2.unwrap_or(e.tp1);
                 let mut tp1_hit = false;
                 for c in &self.m15[i + 1..] {
@@ -682,7 +685,10 @@ impl Data {
                     };
                     let reached = |price: f64| dir * (favourable - price) >= 0.0;
                     let closed = if dir * (adverse - e.sl) <= 0.0 {
-                        Some(if tp1_hit {
+                        Some(if e.manage == Manage::Hold {
+                            let fill = crate::pnl::stop_fill_price(e.side, c.open, e.sl);
+                            (Exit::Sl, gain(fill))
+                        } else if tp1_hit {
                             (Exit::RunnerStop, gain(e.tp1))
                         } else {
                             (Exit::Sl, -1.0)
@@ -1127,7 +1133,7 @@ impl Rsi50 {
                 invalidation: None,
                 cap_bars: (!self.swing).then_some(crate::rsi50_shadow::MAX_TRADE_BARS),
                 manage: if self.swing {
-                    Manage::KeepStop
+                    Manage::Hold
                 } else {
                     Manage::Full
                 },
@@ -2089,6 +2095,72 @@ mod tests {
         ];
         let sim = simulate(&held, 0, &trail);
         assert_eq!((sim.exit, sim.exit_price), (Exit::RunnerStop, 110.0));
+    }
+
+    #[test]
+    fn rsi50_runner_keeps_the_original_stop_and_books_the_actual_fill() {
+        // Signal at 100, TP1 110 touched, then a gap below the stop at 90.
+        let ohlc = [
+            (100.0, 101.0, 99.0, 100.0),
+            (100.0, 111.0, 99.0, 109.0),
+            (84.0, 85.0, 83.0, 84.0),
+        ];
+        let data = Data {
+            m5: (0..9)
+                .map(|n| {
+                    let (o, h, l, c) = ohlc[n as usize / 3];
+                    bar(n, o, h, l, c)
+                })
+                .collect(),
+            m15: ohlc
+                .iter()
+                .enumerate()
+                .map(|(n, &(open, high, low, close))| Candle {
+                    timestamp: n as i64 * M15_MS,
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume: 1.0,
+                    taker_buy_volume: 0.0,
+                    timeframe: Timeframe::M15,
+                })
+                .collect(),
+            h1: vec![],
+            h4: vec![],
+            d1: vec![],
+            contexts: HashMap::new(),
+            macro_history: None,
+            start: 0,
+            end: 3,
+        };
+        let run = |manage| {
+            data.trade(
+                0,
+                Emit {
+                    strategy: "test",
+                    side: SignalType::Buy,
+                    entry: 100.0,
+                    sl: 90.0,
+                    tp1: 110.0,
+                    tp2: Some(120.0),
+                    invalidation: None,
+                    cap_bars: None,
+                    manage,
+                    next_open: false,
+                    at_entry: false,
+                    tag: String::new(),
+                },
+            )
+        };
+        let (rsi50, books) = run(Manage::Hold);
+        assert_eq!(
+            (rsi50.r, rsi50.r_booked, books.exit),
+            (-1.6, -1.6, Exit::Sl)
+        );
+        // The FTMO shadow still settles TP1.
+        let (_, books) = run(Manage::KeepStop);
+        assert_eq!((books.r, books.exit), (1.0, Exit::RunnerStop));
     }
 
     #[test]

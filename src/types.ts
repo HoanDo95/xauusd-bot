@@ -483,8 +483,10 @@ export interface Signal {
   outcome_at?: string | null;
   /** Daily View plan invalidation level; M15 close beyond it cancels early. */
   invalidation_price?: number | null;
-  /** Actual exit price used for invalidation/cancel R accounting. */
+  /** Actual exit price used for R accounting. */
   exit_price?: number | null;
+  /** Open time (ms) of the candle that reached TP1; stays set after a later stop. */
+  tp1_hit_candle_timestamp?: number | null;
   telegram_message_id?: number | null;
   recommended_lot_size?: number;
   risk_amount_usd?: number;

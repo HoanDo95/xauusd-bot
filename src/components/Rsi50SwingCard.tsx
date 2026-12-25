@@ -111,7 +111,7 @@ export const Rsi50SwingCard: React.FC<Props> = ({ data }) => {
           </div>
           {active.status === 'Target1Hit' && (
             <div className="text-[10px] text-amber-300">
-              TP1 +2R đã khớp · SL gốc {num(active.stop_loss)} giữ nguyên · runner chờ TP2{' '}
+              Đã chạm TP1 2R · SL gốc {num(active.stop_loss)} giữ nguyên · runner chờ TP2{' '}
               {num(active.take_profit_2)}
             </div>
           )}

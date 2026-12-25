@@ -74,7 +74,8 @@ async fn evaluate(state: &AppState, store: &Rsi50ShadowStore) {
     let mut swing_state = store.load_state();
 
     // 1. One live signal at a time. This worker owns the RSI50 Swing outcome
-    // semantics: after TP1, a later runner stop books TP1 (+2R), not -1R.
+    // semantics: TP1 is a milestone, the runner keeps the original stop and a
+    // later stop closes the trade at its actual fill.
     if swing_state.live_signal_id.is_some() {
         if manage_live_signal(state, store, &mut swing_state, &bars, &config, now).await {
             return;

@@ -66,7 +66,19 @@ test('legacy terminal signal without Telegram message id is not stuck at Telegra
   assert.equal(telegramStatusText(signal, []), 'dashboard-only');
 });
 
-test('RSI50 keeps the original stop after TP1 while other signals lock 2R', () => {
+test('RSI50 runner stopped at the original SL still shows TP1 as reached', () => {
+  const nodes = buildWorkflow(
+    makeSignal({
+      dedup_key: 'RSI50SWING_XAUUSD_M15_1',
+      take_profit_2: 3560,
+      tp1_hit_candle_timestamp: 1797949800000,
+    }),
+  );
+  assert.equal(nodes.find((node) => node.id === 'tp1')?.state, 'done');
+  assert.match(nodes.find((node) => node.id === 'runner')?.detail ?? '', /SL hit 3620\.59 · -1\.00R/);
+});
+
+test('RSI50 keeps the original stop after TP1 while other signals move it to TP1', () => {
   const hit = { status: 'Target1Hit', take_profit_2: 3560 } as const;
   const runner = (dedup_key: string) =>
     buildWorkflow(makeSignal({ ...hit, dedup_key })).find((node) => node.id === 'runner')?.detail;
