@@ -489,7 +489,10 @@ fn reset_live_state(swing_state: &mut Rsi50ShadowState) {
 /// is too loose for entries: a SELL with H4 NEUTRAL and H1 BULLISH is a
 /// counter-trend entry in the active H1 leg. Require H4 confirmation, or at
 /// minimum H1 not opposing the trade.
-fn swing_htf_allows(context: &crate::market_context::MarketContext, side: SignalType) -> bool {
+pub(crate) fn swing_htf_allows(
+    context: &crate::market_context::MarketContext,
+    side: SignalType,
+) -> bool {
     match side {
         SignalType::Sell => {
             context.h4.bias.eq_ignore_ascii_case("BEARISH")

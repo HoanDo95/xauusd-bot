@@ -5,6 +5,7 @@ pub mod ai_decision;
 pub mod ai_providers;
 pub mod analyzer;
 pub mod api;
+pub mod backtest_suite;
 pub mod config_guard;
 pub mod daily_plan;
 pub mod daily_signal;

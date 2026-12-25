@@ -29,16 +29,16 @@ use tracing::{info, warn};
 pub const ICT_SHADOW_INTERVAL_SECS: u64 = 30;
 const SCHEMA: u32 = 1;
 const M15_MS: i64 = 15 * 60 * 1000;
-const MAX_ARM_BARS: i64 = 12;
-const MAX_TRADE_BARS: i64 = 96;
-const SWEEP_BUFFER_ATR: f64 = 0.05;
-const MIN_POOL_DISTANCE_ATR: f64 = 0.25;
-const MAX_POOL_DISTANCE_ATR: f64 = 2.0;
-const DISPLACEMENT_BODY_ATR: f64 = 0.60;
-const DISPLACEMENT_MAX_BARS: i64 = 3;
-const SL_BUFFER_ATR: f64 = 0.25;
-const MIN_RISK_ATR: f64 = 0.20;
-const MAX_RISK_ATR: f64 = 1.50;
+pub(crate) const MAX_ARM_BARS: i64 = 12;
+pub(crate) const MAX_TRADE_BARS: i64 = 96;
+pub(crate) const SWEEP_BUFFER_ATR: f64 = 0.05;
+pub(crate) const MIN_POOL_DISTANCE_ATR: f64 = 0.25;
+pub(crate) const MAX_POOL_DISTANCE_ATR: f64 = 2.0;
+pub(crate) const DISPLACEMENT_BODY_ATR: f64 = 0.60;
+pub(crate) const DISPLACEMENT_MAX_BARS: i64 = 3;
+pub(crate) const SL_BUFFER_ATR: f64 = 0.25;
+pub(crate) const MIN_RISK_ATR: f64 = 0.20;
+pub(crate) const MAX_RISK_ATR: f64 = 1.50;
 
 const STATUS_ARMED: &str = "ARMED";
 const STATUS_TRIGGERED: &str = "TRIGGERED";
@@ -184,7 +184,7 @@ fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
-fn atr14(bars: &[Candle]) -> f64 {
+pub(crate) fn atr14(bars: &[Candle]) -> f64 {
     if bars.is_empty() {
         return 0.0;
     }
@@ -213,7 +213,7 @@ fn atr14(bars: &[Candle]) -> f64 {
     }
 }
 
-fn swing_highs(bars: &[Candle], end_idx: usize) -> Vec<f64> {
+pub(crate) fn swing_highs(bars: &[Candle], end_idx: usize) -> Vec<f64> {
     let mut out = Vec::new();
     let start = end_idx.saturating_sub(50).max(2);
     let end = end_idx.saturating_sub(2);
@@ -230,7 +230,7 @@ fn swing_highs(bars: &[Candle], end_idx: usize) -> Vec<f64> {
     out
 }
 
-fn swing_lows(bars: &[Candle], end_idx: usize) -> Vec<f64> {
+pub(crate) fn swing_lows(bars: &[Candle], end_idx: usize) -> Vec<f64> {
     let mut out = Vec::new();
     let start = end_idx.saturating_sub(50).max(2);
     let end = end_idx.saturating_sub(2);
@@ -248,12 +248,12 @@ fn swing_lows(bars: &[Candle], end_idx: usize) -> Vec<f64> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Killzone {
+pub(crate) enum Killzone {
     London,
     NewYork,
 }
 
-fn killzone(now: DateTime<Utc>) -> Option<(Killzone, DateTime<Utc>)> {
+pub(crate) fn killzone(now: DateTime<Utc>) -> Option<(Killzone, DateTime<Utc>)> {
     let london = now.with_timezone(&London);
     if !matches!(
         london.weekday(),
@@ -280,7 +280,11 @@ fn killzone(now: DateTime<Utc>) -> Option<(Killzone, DateTime<Utc>)> {
     None
 }
 
-fn session_high(bars: &[Candle], start: DateTime<Utc>, latest_idx: usize) -> Option<f64> {
+pub(crate) fn session_high(
+    bars: &[Candle],
+    start: DateTime<Utc>,
+    latest_idx: usize,
+) -> Option<f64> {
     let start_ms = start.timestamp_millis();
     let end_ms = bars.get(latest_idx)?.timestamp;
     bars.iter()
@@ -289,7 +293,7 @@ fn session_high(bars: &[Candle], start: DateTime<Utc>, latest_idx: usize) -> Opt
         .reduce(f64::max)
 }
 
-fn session_low(bars: &[Candle], start: DateTime<Utc>, latest_idx: usize) -> Option<f64> {
+pub(crate) fn session_low(bars: &[Candle], start: DateTime<Utc>, latest_idx: usize) -> Option<f64> {
     let start_ms = start.timestamp_millis();
     let end_ms = bars.get(latest_idx)?.timestamp;
     bars.iter()
@@ -298,7 +302,7 @@ fn session_low(bars: &[Candle], start: DateTime<Utc>, latest_idx: usize) -> Opti
         .reduce(f64::min)
 }
 
-fn previous_day_high(d1: &[Candle], now: DateTime<Utc>) -> Option<f64> {
+pub(crate) fn previous_day_high(d1: &[Candle], now: DateTime<Utc>) -> Option<f64> {
     let now_ms = now.timestamp_millis();
     d1.iter()
         .rev()
@@ -306,7 +310,7 @@ fn previous_day_high(d1: &[Candle], now: DateTime<Utc>) -> Option<f64> {
         .map(|bar| bar.high)
 }
 
-fn previous_day_low(d1: &[Candle], now: DateTime<Utc>) -> Option<f64> {
+pub(crate) fn previous_day_low(d1: &[Candle], now: DateTime<Utc>) -> Option<f64> {
     let now_ms = now.timestamp_millis();
     d1.iter()
         .rev()
@@ -314,7 +318,12 @@ fn previous_day_low(d1: &[Candle], now: DateTime<Utc>) -> Option<f64> {
         .map(|bar| bar.low)
 }
 
-fn entry_zone(bars: &[Candle], sweep_idx: usize, disp_idx: usize, atr: f64) -> Option<(f64, f64)> {
+pub(crate) fn entry_zone(
+    bars: &[Candle],
+    sweep_idx: usize,
+    disp_idx: usize,
+    atr: f64,
+) -> Option<(f64, f64)> {
     let mut zone = None;
     let start = (sweep_idx + 2).max(disp_idx.saturating_sub(2));
     for k in start..=disp_idx {
@@ -344,7 +353,7 @@ fn entry_zone(bars: &[Candle], sweep_idx: usize, disp_idx: usize, atr: f64) -> O
     None
 }
 
-fn opposite_target(entry: f64, risk: f64, pools: &[f64]) -> f64 {
+pub(crate) fn opposite_target(entry: f64, risk: f64, pools: &[f64]) -> f64 {
     let target = pools
         .iter()
         .copied()

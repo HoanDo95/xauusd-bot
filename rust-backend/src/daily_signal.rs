@@ -36,9 +36,9 @@ const MAX_SIGNAL_CANDLE_AGE_MINUTES: i64 = 20;
 const MAX_SIGNAL_PLAN_AGE_MINUTES: i64 = 30;
 
 /// Unified Daily View signal geometry: fixed SL 15 points, TP1 2R, TP2 3R.
-const DAILY_SIGNAL_SL_POINTS: f64 = 15.0;
-const DAILY_SIGNAL_TP1_R: f64 = 2.0;
-const DAILY_SIGNAL_TP2_R: f64 = 3.0;
+pub(crate) const DAILY_SIGNAL_SL_POINTS: f64 = 15.0;
+pub(crate) const DAILY_SIGNAL_TP1_R: f64 = 2.0;
+pub(crate) const DAILY_SIGNAL_TP2_R: f64 = 3.0;
 /// A carried plan may keep an untriggered scenario eligible, but only while the
 /// original plan is still fresh. Beyond this, the trigger is a late chase.
 pub(crate) const MAX_CARRIED_PLAN_AGE_MINUTES: i64 = 180;

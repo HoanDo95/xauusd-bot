@@ -1818,7 +1818,7 @@ pub fn spawn_session_alerts(state: AppState) {
     });
 }
 
-fn legacy_swing_rsi_regime_allows(
+pub(crate) fn legacy_swing_rsi_regime_allows(
     signal_type: crate::models::SignalType,
     candles: &[crate::models::Candle],
     period: usize,
