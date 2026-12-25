@@ -3,6 +3,7 @@
 import React, { useState } from 'react';
 import { MarketOutlook, OutlookScenario } from '../types';
 import { isReferenceOnlyScenario } from '../lib/scenarioQuality';
+import { ZONE_PLAN } from '../lib/zonePlan';
 
 interface Props {
   data: MarketOutlook | null;
@@ -174,17 +175,17 @@ function ScenarioBlock({
       ) : null}
       <div className="grid grid-cols-3 gap-2 text-[10px]">
         <div>
-          <div className="text-neutral-500 uppercase tracking-wider">SL 20</div>
+          <div className="text-neutral-500 uppercase tracking-wider">SL {ZONE_PLAN.sl}</div>
           <div className="font-mono font-bold text-rose-300">{level(scenario.stop_loss)}</div>
         </div>
         <div>
-          <div className="text-neutral-500 uppercase tracking-wider">TP1 20</div>
+          <div className="text-neutral-500 uppercase tracking-wider">TP1 {ZONE_PLAN.tp1}</div>
           <div className="font-mono font-bold text-emerald-300">
             {level(scenario.take_profit_1)}
           </div>
         </div>
         <div>
-          <div className="text-neutral-500 uppercase tracking-wider">TP2 40–50</div>
+          <div className="text-neutral-500 uppercase tracking-wider">TP2 {ZONE_PLAN.tp2}</div>
           <div className="font-mono font-bold text-emerald-300">
             {level(scenario.take_profit_2)}
           </div>

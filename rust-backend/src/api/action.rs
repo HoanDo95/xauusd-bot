@@ -248,12 +248,11 @@ fn primary_scenario(scenarios: &ScenarioResponse) -> Option<Scenario> {
         "BEARISH" => "SELL",
         _ => return Some(scenario),
     };
-    let (stop_loss, take_profit_1, take_profit_2, tp2_points) =
-        zone_plan::levels(entry, side, scenario.take_profit_2);
+    let (stop_loss, take_profit_1, take_profit_2) = zone_plan::levels(entry, side);
     scenario.stop_loss = Some(stop_loss);
     scenario.take_profit_1 = Some(take_profit_1);
     scenario.take_profit_2 = Some(take_profit_2);
-    scenario.risk_reward = Some(tp2_points / zone_plan::SL_POINTS);
+    scenario.risk_reward = Some(zone_plan::TP2_R);
     Some(scenario)
 }
 

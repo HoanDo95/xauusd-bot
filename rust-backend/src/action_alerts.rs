@@ -419,8 +419,7 @@ fn confirmed_setup_signal(
         .entry
         .or(scenario.trigger_price)
         .filter(|value| value.is_finite() && *value > 0.0)?;
-    let (stop_loss, take_profit_1, take_profit_2, _tp2_points) =
-        zone_plan::levels(entry, side.as_str(), scenario.take_profit_2);
+    let (stop_loss, take_profit_1, take_profit_2) = zone_plan::levels(entry, side.as_str());
     let ordered = match side {
         SignalType::Buy => {
             stop_loss < entry && entry < take_profit_1 && take_profit_1 < take_profit_2
@@ -1565,9 +1564,9 @@ mod tests {
         .expect("confirmed signal");
 
         assert_eq!(signal.entry_price, 2701.0);
-        assert_eq!(signal.stop_loss, 2681.0);
-        assert_eq!(signal.take_profit_1, 2721.0);
-        assert_eq!(signal.take_profit_2, 2741.0);
+        assert_eq!(signal.stop_loss, 2686.0);
+        assert_eq!(signal.take_profit_1, 2731.0);
+        assert_eq!(signal.take_profit_2, 2746.0);
         assert_eq!(signal.recommended_lot_size, 0.0);
         assert_eq!(signal.risk_amount_usd, 0.0);
         assert!(signal.is_entry_filled);

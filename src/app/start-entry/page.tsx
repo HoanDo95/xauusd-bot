@@ -3,6 +3,7 @@
 import React, { useState } from 'react';
 import { runAiEntryCheck } from '../../lib/api';
 import type { EntryCheckResult } from '../../types';
+import { ZONE_PLAN } from '../../lib/zonePlan';
 
 function fmt(value: number | null | undefined, digits = 2): string {
   return value != null && Number.isFinite(value) ? value.toFixed(digits) : '—';
@@ -147,9 +148,9 @@ export default function StartEntryPage() {
                   <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
                     {[
                       ['Entry', fmt(plan.entry)],
-                      ['SL (20 giá)', fmt(plan.stop_loss)],
-                      ['TP1 (20 giá)', fmt(plan.take_profit_1)],
-                      ['TP2 (40–50 giá)', fmt(plan.take_profit_2)],
+                      [`SL (${ZONE_PLAN.sl} giá)`, fmt(plan.stop_loss)],
+                      [`TP1 (${ZONE_PLAN.tp1} giá)`, fmt(plan.take_profit_1)],
+                      [`TP2 (${ZONE_PLAN.tp2} giá)`, fmt(plan.take_profit_2)],
                       ['R:R TP2', plan.risk_reward ? `1:${plan.risk_reward.toFixed(2)}` : '—'],
                       ['Readiness', plan.readiness != null ? `${plan.readiness}%` : '—'],
                     ].map(([label, value]) => (

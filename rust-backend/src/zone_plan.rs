@@ -1,45 +1,42 @@
 //! Zone-advisory reference profile.
 //!
-//! The bot is a market-view/alert tool. A zone plan uses a fixed 20-point
-//! stop, a 20-point first target (50% partial), and a 40–50-point runner
-//! target chosen from the structural scenario target. It never sizes a
-//! position or checks the account risk budget.
+//! Plan messages and cards show the same geometry as the live Daily View
+//! signal, so a plan never disagrees with the signal it triggers: a fixed
+//! stop, TP1 at 2R (the stop then moves to TP1) and TP2 at 3R. It never sizes
+//! a position or checks the account risk budget. The dashboard labels mirror
+//! these distances in `src/lib/zonePlan.ts`.
+
+use crate::daily_signal::{DAILY_SIGNAL_SL_POINTS, DAILY_SIGNAL_TP1_R, DAILY_SIGNAL_TP2_R};
 
 /// Fixed stop-loss distance in gold price points.
-pub const SL_POINTS: f64 = 20.0;
-/// First-target distance in gold price points (50% partial).
-pub const TP1_POINTS: f64 = 20.0;
-/// Minimum runner-target distance in gold price points.
-pub const TP2_MIN_POINTS: f64 = 40.0;
-/// Maximum runner-target distance in gold price points.
-pub const TP2_MAX_POINTS: f64 = 50.0;
+pub const SL_POINTS: f64 = DAILY_SIGNAL_SL_POINTS;
+/// First-target distance in gold price points.
+pub const TP1_POINTS: f64 = SL_POINTS * DAILY_SIGNAL_TP1_R;
+/// Final-target distance in gold price points.
+pub const TP2_POINTS: f64 = SL_POINTS * DAILY_SIGNAL_TP2_R;
+/// Reward of the final target in R.
+pub const TP2_R: f64 = DAILY_SIGNAL_TP2_R;
 
-/// Return `(stop_loss, take_profit_1, take_profit_2, tp2_points)`.
-///
-/// `scenario_tp2` is the structural target from the scenario. Its distance is
-/// clamped into `40..=50`; when absent, the widest reference target is used.
-pub fn levels(entry: f64, side: &str, scenario_tp2: Option<f64>) -> (f64, f64, f64, f64) {
-    let is_buy = side.trim().eq_ignore_ascii_case("BUY");
-    let tp2_points = scenario_tp2
-        .map(|tp2| (tp2 - entry).abs())
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .unwrap_or(TP2_MAX_POINTS)
-        .clamp(TP2_MIN_POINTS, TP2_MAX_POINTS);
-    if is_buy {
-        (
-            entry - SL_POINTS,
-            entry + TP1_POINTS,
-            entry + tp2_points,
-            tp2_points,
-        )
+/// Return `(stop_loss, take_profit_1, take_profit_2)`.
+pub fn levels(entry: f64, side: &str) -> (f64, f64, f64) {
+    let dir = if side.trim().eq_ignore_ascii_case("BUY") {
+        1.0
     } else {
-        (
-            entry + SL_POINTS,
-            entry - TP1_POINTS,
-            entry - tp2_points,
-            tp2_points,
-        )
-    }
+        -1.0
+    };
+    (
+        entry - dir * SL_POINTS,
+        entry + dir * TP1_POINTS,
+        entry + dir * TP2_POINTS,
+    )
+}
+
+/// The levels and stop rule exactly as every plan message prints them.
+pub fn describe(entry: f64, side: &str) -> String {
+    let (stop_loss, take_profit_1, take_profit_2) = levels(entry, side);
+    format!(
+        "SL {SL_POINTS:.0} giá → {stop_loss:.2} · TP1 {TP1_POINTS:.0} giá → {take_profit_1:.2} ({DAILY_SIGNAL_TP1_R:.0}R, dời SL về TP1) · TP2 {TP2_POINTS:.0} giá → {take_profit_2:.2} ({TP2_R:.0}R)"
+    )
 }
 
 #[cfg(test)]
@@ -47,22 +44,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn buy_levels_use_fixed_sl_and_clamped_tp2() {
-        assert_eq!(
-            levels(100.0, "BUY", Some(130.0)),
-            (80.0, 120.0, 140.0, 40.0)
-        );
-        assert_eq!(
-            levels(100.0, "BUY", Some(200.0)),
-            (80.0, 120.0, 150.0, 50.0)
-        );
-        assert_eq!(levels(100.0, "BUY", None), (80.0, 120.0, 150.0, 50.0));
+    fn levels_match_the_daily_view_signal() {
+        assert_eq!(levels(100.0, "BUY"), (85.0, 130.0, 145.0));
+        assert_eq!(levels(100.0, "SELL"), (115.0, 70.0, 55.0));
     }
 
     #[test]
-    fn sell_levels_mirror_buy_levels() {
-        assert_eq!(levels(100.0, "SELL", Some(70.0)), (120.0, 80.0, 60.0, 40.0));
-        assert_eq!(levels(100.0, "SELL", Some(0.0)), (120.0, 80.0, 50.0, 50.0));
-        assert_eq!(levels(100.0, "SELL", Some(90.0)), (120.0, 80.0, 60.0, 40.0));
+    fn description_states_points_levels_and_the_stop_rule() {
+        assert_eq!(
+            describe(3610.74, "SELL"),
+            "SL 15 giá → 3625.74 · TP1 30 giá → 3580.74 (2R, dời SL về TP1) · TP2 45 giá → 3565.74 (3R)"
+        );
     }
 }

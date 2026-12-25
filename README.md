@@ -580,17 +580,19 @@ The Daily View is the primary live signal source in this phase. A separate
 RSI50 Swing view-only stream was added on 2026-11-27 (see below); it does not
 replace or modify Daily View:
 
-- **3 slots, DST-aware**: 07:00 VN morning + 60 minutes before London open +
-  60 minutes before New York open. Winter **07:00 / 14:00 / 20:30 VN**; summer
-  **07:00 / 13:00 / 19:30 VN**.
+- **3 slots, DST-aware**: 08:00 VN morning + 30 minutes before London open +
+  30 minutes before New York open. Winter **08:00 / 14:30 / 21:00 VN**; summer
+  **08:00 / 13:30 / 20:00 VN**.
 - PRIMARY + ALTERNATE from the frozen plan are armed. WATCHLIST/reference-only
   scenarios never signal.
 - A closed M15 candle must confirm the trigger. TOUCH scenarios also need the
   close back in the bias direction.
-- Entry is the Daily View trigger; SL/TP use the same zone view as the Daily
-  View message: **SL 20 giá / TP1 20 giá / TP2 40–50 giá**. Signals are view-only
-  (zero lot/risk). The structural scenario SL/TP remain trigger/invalidation
-  context, not the displayed signal levels.
+- Entry is the M15 close that confirms the trigger, with fixed levels from that
+  close: **SL 15 giá / TP1 30 giá (2R) / TP2 45 giá (3R)**; after TP1 the stop
+  moves to TP1. Plan messages and dashboard cards use the same distances
+  (`zone_plan.rs`), measured from the trigger. Signals are view-only (zero
+  lot/risk). The structural scenario SL/TP remain trigger/invalidation context,
+  not the displayed signal levels.
 - One active direction at a time. Opposite triggers are logged as blocked
   references, never inserted. If the active signal hits SL/TP, the opposite
   scenario may trigger later in the same slot only on a fresh M15 close.
@@ -600,7 +602,7 @@ replace or modify Daily View:
 - A triggered signal stays active until SL/TP; no early close at session end or
   on a warning candle.
 - Signals go to the **scalp channel only** with citation:
-  `Daily View 14:00 26/11/2026 (London brief) · PRIMARY · bearish_breakdown` plus
+  `Daily View 14:30 26/11/2026 (London brief) · PRIMARY · bearish_breakdown` plus
   slot and trigger-close time. Daily View/Brief and the 07:00 plan stay on the
   primary chat.
 - Legacy `SETUP ENGINE` + `SCANNER SCENARIO` signal insertion/Telegram are off;
@@ -652,8 +654,9 @@ A second live stream runs alongside Daily View:
 - **View-only:** no lot/risk/account %, no auto-trade; scalp Telegram only.
 - **Flags:** `rsi50_swing_enabled`, `rsi50_swing_telegram_enabled`,
   `rsi50_swing_direction_lock` (all default true).
-- **Outcome semantics:** TP1 books +2R; a later runner stop keeps TP1 (does not turn into -1R);
-  TP2 uses the structural target.
+- **Outcome semantics:** TP1 books +2R and the stop stays at the original structural SL (it is
+  not moved to TP1); a later runner stop keeps TP1 (does not turn into -1R); TP2 uses the
+  structural target.
 - The existing RSI50 journal shadow stays unchanged (48-bar TP1-only) for comparison.
 - The **Signal Alerts** tab now has a dedicated **RSI50 Swing — Live View** card:
   enabled/Telegram/direction-lock flags, active signal or waiting state with last skip

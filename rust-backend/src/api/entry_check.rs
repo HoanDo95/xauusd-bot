@@ -38,7 +38,7 @@ pub(crate) const MARKET_CLOSED_MESSAGE: &str =
     "Thị trường vàng đóng cửa cuối tuần — không có entry check. Weekend brief 08:00.";
 
 /// Zone-advisory reference plan derived from a deterministic candidate or
-/// scenario. Levels use the fixed zone profile (SL 20, TP1 20, TP2 40–50), not
+/// scenario. Levels use the fixed zone profile (`zone_plan`), not
 /// the structural stop. It is display-only; it is never inserted as a trade
 /// signal and carries no lot, account % or risk budget.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,7 +51,7 @@ pub struct EntryPlan {
     pub stop_loss: f64,
     pub take_profit_1: f64,
     pub take_profit_2: f64,
-    /// TP2 reward / 20-point SL (2.0–2.5), not the structural R:R.
+    /// TP2 reward in R of the zone profile, not the structural R:R.
     pub risk_reward: f64,
     /// True when the source levels are ordered. Never an account-risk verdict.
     pub valid: bool,
@@ -176,19 +176,16 @@ fn scenario_levels_ordered(scenario: &Scenario) -> bool {
 }
 
 /// Build the zone-advisory reference plan. Levels are the fixed zone profile;
-/// the underlying source only contributes the entry and the structural TP2
-/// distance. Account risk, lot size and margin are deliberately not evaluated.
+/// the underlying source only contributes the entry. Account risk, lot size and
+/// margin are deliberately not evaluated.
 fn build_entry_plan(
     side: SignalType,
     source: &str,
     entry: f64,
-    scenario_tp2: Option<f64>,
     note: String,
     source_valid: bool,
 ) -> EntryPlan {
-    let (stop_loss, take_profit_1, take_profit_2, tp2_points) =
-        zone_plan::levels(entry, side.as_str(), scenario_tp2);
-    let risk_reward = tp2_points / zone_plan::SL_POINTS;
+    let (stop_loss, take_profit_1, take_profit_2) = zone_plan::levels(entry, side.as_str());
     let mut plan = EntryPlan {
         side: side.as_str().to_string(),
         source: source.trim().to_uppercase(),
@@ -196,7 +193,7 @@ fn build_entry_plan(
         stop_loss,
         take_profit_1,
         take_profit_2,
-        risk_reward,
+        risk_reward: zone_plan::TP2_R,
         valid: source_valid && entry.is_finite() && entry > 0.0,
         readiness: None,
         early_entry: false,
@@ -227,7 +224,6 @@ fn plan_from_candidate(candidate: &Signal) -> EntryPlan {
         side,
         "CANDIDATE",
         candidate.entry_price,
-        Some(candidate.take_profit_2),
         if candidate.dedup_key.contains("_SCENARIO_") {
             format!(
                 "Kế hoạch tham khảo từ scenario {} — entry tại trigger, chờ xác nhận.",
@@ -264,7 +260,6 @@ fn plan_from_scenario(scenario: &Scenario, config: &BotConfig, note: String) -> 
         side,
         &source,
         entry,
-        scenario.take_profit_2,
         note,
         scenario_levels_ordered(scenario),
     );
@@ -469,10 +464,11 @@ pub(crate) fn build_entry_conflicts(
         };
         if let Some((label, level)) = zone {
             conflicts.push(format!(
-                "SL reference {:.2} sát {label} {:.2} ({:.2} USD) — dễ bị sweep; đây là SL20 cố định, không phải structural SL.",
+                "SL reference {:.2} sát {label} {:.2} ({:.2} USD) — dễ bị sweep; đây là SL {:.0} giá cố định, không phải structural SL.",
                 plan.stop_loss,
                 level,
-                (plan.stop_loss - level).abs()
+                (plan.stop_loss - level).abs(),
+                zone_plan::SL_POINTS
             ));
         }
     }
@@ -1060,10 +1056,10 @@ mod tests {
         assert_eq!(plan.side, "BUY");
         assert_eq!(plan.source, "CANDIDATE");
         assert_eq!(plan.entry, 2684.5);
-        assert_eq!(plan.stop_loss, 2664.5);
-        assert_eq!(plan.take_profit_1, 2704.5);
-        assert_eq!(plan.take_profit_2, 2724.5);
-        assert_eq!(plan.risk_reward, 2.0);
+        assert_eq!(plan.stop_loss, 2669.5);
+        assert_eq!(plan.take_profit_1, 2714.5);
+        assert_eq!(plan.take_profit_2, 2729.5);
+        assert_eq!(plan.risk_reward, 3.0);
         assert_eq!(plan.readiness, Some(90));
         assert!(!plan.early_entry);
         assert!(plan.valid, "valid candidate must pass zone-plan checks");
@@ -1081,9 +1077,9 @@ mod tests {
         assert_eq!(plan.side, "BUY");
         assert_eq!(plan.source, "PRIMARY");
         assert_eq!(plan.entry, 2701.0);
-        assert_eq!(plan.stop_loss, 2681.0);
-        assert_eq!(plan.take_profit_1, 2721.0);
-        assert_eq!(plan.take_profit_2, 2741.0);
+        assert_eq!(plan.stop_loss, 2686.0);
+        assert_eq!(plan.take_profit_1, 2731.0);
+        assert_eq!(plan.take_profit_2, 2746.0);
         assert_eq!(plan.readiness, Some(85));
         assert!(!plan.early_entry);
         assert!(plan.valid);
@@ -1123,7 +1119,7 @@ mod tests {
     #[test]
     fn wide_structural_stop_does_not_block_zone_view() {
         // The real PRIMARY uses a ~61.75-point structural stop. The view must
-        // still show the fixed 20-point zone stop instead of rejecting it on the
+        // still show the fixed zone stop instead of rejecting it on the
         // account risk budget or the old 45-point structural cap.
         let decision = decision("STANDBY", None);
         let mut primary = scenario("PRIMARY", "BEARISH");
@@ -1139,10 +1135,10 @@ mod tests {
         let plan = select_entry_plan(&decision, None, &scenarios, &cfg).expect("zone plan");
 
         assert!(plan.valid);
-        assert_eq!(plan.stop_loss, 3510.31);
-        assert_eq!(plan.take_profit_1, 3470.31);
-        assert_eq!(plan.take_profit_2, 3440.31);
-        assert!((plan.risk_reward - 2.5).abs() < 1e-9);
+        assert_eq!(plan.stop_loss, 3505.31);
+        assert_eq!(plan.take_profit_1, 3460.31);
+        assert_eq!(plan.take_profit_2, 3445.31);
+        assert_eq!(plan.risk_reward, 3.0);
     }
 
     #[test]

@@ -301,7 +301,8 @@ fn close_stopped_runner(
     signal.status = SignalStatus::Target1Closed;
     signal.outcome_at = Some(outcome_time);
     signal.management_note = Some(
-        "RSI50 Swing — runner stopped after TP1; TP1 +2R booked, no new Telegram.".to_string(),
+        "RSI50 Swing — runner dừng ở SL gốc sau TP1; sổ bot giữ +2R tại TP1, không gửi Telegram."
+            .to_string(),
     );
     reset_live_state(swing_state);
     true
@@ -392,7 +393,7 @@ async fn manage_live_signal(
                 "RUNNER_STOP",
                 outcome_time,
                 "done",
-                "Runner stopped after TP1 · TP1 +2R kept",
+                "Runner stopped at the original SL after TP1 · TP1 +2R kept",
             );
             let _ = store.save_state(swing_state);
             return false;
@@ -418,9 +419,10 @@ async fn manage_live_signal(
             signal.status = SignalStatus::Target1Hit;
             signal.tp1_hit_candle_timestamp = Some(candle.timestamp);
             signal.outcome_at = Some(outcome_time);
-            signal.management_note = Some(
-                "RSI50 Swing — TP1 +2R booked; runner to structural TP2 remains open.".to_string(),
-            );
+            signal.management_note = Some(format!(
+                "RSI50 Swing — đã chạm TP1 2R; SL giữ ở mức gốc {:.2}, không dời về TP1; runner chờ TP2 {:.2}. Sổ bot ghi +2R tại TP1.",
+                signal.stop_loss, signal.take_profit_2
+            ));
             send_outcome(state, config, &signal).await;
             set_signal(state, &signal).await;
             crate::workflow_events::record_at(

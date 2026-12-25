@@ -3,6 +3,7 @@
 import React from 'react';
 import { BotConfig, Signal, SupportResistanceZone, TrendBias } from '../types';
 import { computeLiveStats } from '../lib/pnl';
+import { ZONE_PLAN } from '../lib/zonePlan';
 
 interface Props {
   signals: Signal[];
@@ -175,7 +176,7 @@ export const MetricCards: React.FC<Props> = ({
             <span className="text-xs text-neutral-500 font-mono">buffer</span>
           </div>
           <div className="text-xs text-neutral-500 mt-1">
-            Zone view SL 20 giá · structural SL 3–45 · view-only
+            Zone view SL {ZONE_PLAN.sl} giá · structural SL 3–45 · view-only
           </div>
         </div>
       </div>

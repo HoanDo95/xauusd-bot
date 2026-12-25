@@ -436,8 +436,7 @@ fn outlook_scenario(
         "WATCH_BUY" => "BUY",
         _ => "",
     };
-    let zone_levels =
-        (!side.is_empty()).then(|| zone_plan::levels(anchor, side, scenario.take_profit_2));
+    let zone_levels = (!side.is_empty()).then(|| zone_plan::levels(anchor, side));
     Some(OutlookScenario {
         role: scenario.role.trim().to_uppercase(),
         scenario_id: scenario.id.clone(),

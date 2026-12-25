@@ -66,6 +66,14 @@ test('legacy terminal signal without Telegram message id is not stuck at Telegra
   assert.equal(telegramStatusText(signal, []), 'dashboard-only');
 });
 
+test('RSI50 keeps the original stop after TP1 while other signals lock 2R', () => {
+  const hit = { status: 'Target1Hit', take_profit_2: 3560 } as const;
+  const runner = (dedup_key: string) =>
+    buildWorkflow(makeSignal({ ...hit, dedup_key })).find((node) => node.id === 'runner')?.detail;
+  assert.match(runner('RSI50SWING_XAUUSD_M15_1') ?? '', /SL giữ ở mức gốc/);
+  assert.match(runner('DAILY_XAUUSD_M15_1') ?? '', /khóa stop tại TP1/);
+});
+
 test('Target1Closed is terminal while Target1Hit is still open', () => {
   assert.equal(isTerminalStatus('Target1Closed'), true);
   assert.equal(isTerminalStatus('Target2Hit'), true);

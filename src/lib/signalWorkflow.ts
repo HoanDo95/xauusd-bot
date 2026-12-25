@@ -179,6 +179,8 @@ function tp1Node(signal: Signal, daily: boolean): WorkflowNode {
 
 function runnerNode(signal: Signal, daily: boolean): WorkflowNode {
   const status = signal.status;
+  // The RSI50 worker keeps the original stop after TP1; other signals lock 2R.
+  const isRsi50 = signal.dedup_key?.startsWith('RSI50SWING_');
   if (isSingleTpSignal(signal) && (status === 'Target1Closed' || status === 'Target2Hit')) {
     return {
       id: 'runner',
@@ -219,7 +221,9 @@ function runnerNode(signal: Signal, daily: boolean): WorkflowNode {
     return {
       id: 'runner',
       title: daily ? 'Runner TP2' : 'Runner TP2 / kết thúc',
-      detail: 'Chạm TP1 2R - runner dừng tại TP1 (khóa 2R)',
+      detail: isRsi50
+        ? 'Chạm TP1 2R - runner dừng ở SL gốc, sổ giữ +2R'
+        : 'Chạm TP1 2R - runner dừng tại TP1 (khóa 2R)',
       time: fmtIso(signal.outcome_at),
       state: 'done',
     };
@@ -228,7 +232,9 @@ function runnerNode(signal: Signal, daily: boolean): WorkflowNode {
     return {
       id: 'runner',
       title: daily ? 'Runner TP2' : 'Runner TP2 / kết thúc',
-      detail: 'Chạm TP1 2R - khóa stop tại TP1, chờ TP2 3R',
+      detail: isRsi50
+        ? 'Chạm TP1 2R - SL giữ ở mức gốc, chờ TP2'
+        : 'Chạm TP1 2R - khóa stop tại TP1, chờ TP2 3R',
       state: 'active',
     };
   }

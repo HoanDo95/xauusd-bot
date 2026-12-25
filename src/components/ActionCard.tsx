@@ -9,6 +9,7 @@ import {
   MarketOutlook,
 } from '../types';
 import { runAiEntryCheck } from '../lib/api';
+import { ZONE_PLAN } from '../lib/zonePlan';
 
 interface Props {
   data: ActionViewResponse | null;
@@ -254,7 +255,7 @@ export const ActionCard: React.FC<Props> = ({
           </div>
           <div className="mt-1">
             PRIMARY {previewView.primary.scenario_id} · Zone {price(previewView.primary.zone_low)}–
-            {price(previewView.primary.zone_high)} · SL20 {price(previewView.primary.stop_loss)} ·
+            {price(previewView.primary.zone_high)} · SL{ZONE_PLAN.sl} {price(previewView.primary.stop_loss)} ·
             Conf {previewView.primary.confidence}%
           </div>
           {previewView.alternative ? (
@@ -422,17 +423,17 @@ export const ActionCard: React.FC<Props> = ({
               <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 font-mono">
                 <Metric label="Entry" value={price(entryPlan.entry)} />
                 <Metric
-                  label="SL (20 giá)"
+                  label={`SL (${ZONE_PLAN.sl} giá)`}
                   value={price(entryPlan.stop_loss)}
                   valueClass="text-rose-400"
                 />
                 <Metric
-                  label="TP1 (20 giá)"
+                  label={`TP1 (${ZONE_PLAN.tp1} giá)`}
                   value={price(entryPlan.take_profit_1)}
                   valueClass="text-emerald-400"
                 />
                 <Metric
-                  label="TP2 (40–50 giá)"
+                  label={`TP2 (${ZONE_PLAN.tp2} giá)`}
                   value={price(entryPlan.take_profit_2)}
                   valueClass="text-emerald-300"
                 />
@@ -614,17 +615,17 @@ export const ActionCard: React.FC<Props> = ({
           <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 font-mono">
             <Metric label="Entry" value={price(primary.entry)} />
             <Metric
-              label="SL (20 giá)"
+              label={`SL (${ZONE_PLAN.sl} giá)`}
               value={price(primary.stop_loss)}
               valueClass="text-rose-400"
             />
             <Metric
-              label="TP1 (20 giá)"
+              label={`TP1 (${ZONE_PLAN.tp1} giá)`}
               value={price(primary.take_profit_1)}
               valueClass="text-emerald-400"
             />
             <Metric
-              label="TP2 (40–50 giá)"
+              label={`TP2 (${ZONE_PLAN.tp2} giá)`}
               value={price(primary.take_profit_2)}
               valueClass="text-emerald-300"
             />
