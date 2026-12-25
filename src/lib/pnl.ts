@@ -43,27 +43,32 @@ export function isSingleTpSignal(
   return Math.abs(signal.take_profit_2 - signal.take_profit_1) <= SINGLE_TP_EPSILON;
 }
 
+function rAtExit(signal: PnlSignal, exitPrice: number, risk: number): number {
+  return signal.signal_type === 'BUY'
+    ? (exitPrice - signal.entry_price) / risk
+    : (signal.entry_price - exitPrice) / risk;
+}
+
 /** Canonical closed-trade R; mirrors Rust `pnl::closed_r`. */
 export function closedRMultiple(signal: PnlSignal): number | null {
   const risk = Math.abs(signal.entry_price - signal.stop_loss);
   if (!Number.isFinite(risk) || risk <= 0) return null;
+  const exitR =
+    typeof signal.exit_price === 'number' && Number.isFinite(signal.exit_price)
+      ? rAtExit(signal, signal.exit_price, risk)
+      : null;
   switch (signal.status) {
     case 'Active':
     case 'Target1Hit':
       return null;
     case 'Target1Closed':
-      return Math.abs(signal.take_profit_1 - signal.entry_price) / risk;
+      return exitR ?? Math.abs(signal.take_profit_1 - signal.entry_price) / risk;
     case 'Target2Hit':
-      return Math.abs(signal.take_profit_2 - signal.entry_price) / risk;
+      return exitR ?? Math.abs(signal.take_profit_2 - signal.entry_price) / risk;
     case 'StopLossHit':
-      return -1;
+      return exitR ?? -1;
     case 'Cancelled':
-      if (typeof signal.exit_price === 'number') {
-        return signal.signal_type === 'BUY'
-          ? (signal.exit_price - signal.entry_price) / risk
-          : (signal.entry_price - signal.exit_price) / risk;
-      }
-      return 0;
+      return exitR ?? 0;
   }
 }
 

@@ -1565,9 +1565,9 @@ mod tests {
         .expect("confirmed signal");
 
         assert_eq!(signal.entry_price, 2701.0);
-        assert_eq!(signal.stop_loss, 2681.0);
-        assert_eq!(signal.take_profit_1, 2721.0);
-        assert_eq!(signal.take_profit_2, 2741.0);
+        assert_eq!(signal.stop_loss, 2686.0);
+        assert_eq!(signal.take_profit_1, 2731.0);
+        assert_eq!(signal.take_profit_2, 2746.0);
         assert_eq!(signal.recommended_lot_size, 0.0);
         assert_eq!(signal.risk_amount_usd, 0.0);
         assert!(signal.is_entry_filled);

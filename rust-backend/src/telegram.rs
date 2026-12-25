@@ -566,7 +566,7 @@ impl TelegramNotifier {
             .replace('>', "&gt;")
     }
 
-    /// Zone-advisory alert: fixed 20-point SL, TP1 20 (50% partial), TP2 40-50.
+    /// Unified advisory alert: fixed SL 15, TP1 30 (2R), TP2 45 (3R).
     /// Never shows lot, account %, risk budget or position management.
     pub fn format_zone_signal_message(signal: &Signal) -> String {
         let side = match signal.signal_type {
@@ -580,16 +580,12 @@ impl TelegramNotifier {
         format!(
             "🎯 <b>ZONE ALERT — {symbol} · {side}</b>\n\
              Entry (trigger) <code>{:.2}</code>\n\
-             SL <b>{:.0} giá</b> → {:.2} · TP1 <b>{:.0} giá</b> → {:.2} (chốt 50%, BE+1)\n\
-             TP2 <b>{:.0}–{:.0} giá</b> → {:.2} ({:.1} giá) · R:R TP2 1:{:.2}\n\
+             SL <b>15 giá</b> → {:.2} · TP1 <b>30 giá</b> → {:.2} (2R)\n\
+             TP2 <b>45 giá</b> → {:.2} ({:.1} giá) · R:R TP2 1:{:.2}\n\
              ⚠️ Reference only: không lot/risk/account %, không auto-trade, không phải GOLD SIGNAL.",
             signal.entry_price,
-            zone_plan::SL_POINTS,
             stop_loss,
-            zone_plan::TP1_POINTS,
             take_profit_1,
-            zone_plan::TP2_MIN_POINTS,
-            zone_plan::TP2_MAX_POINTS,
             take_profit_2,
             tp2_points,
             rr2
@@ -1121,7 +1117,7 @@ impl TelegramNotifier {
              Trigger {trigger} · Zone <code>{zone_low:.2}–{zone_high:.2}</code>\n\
              Setup: {setup_text}\n\
              Context: {context_line}\n\
-             Entry <code>{entry:.2}</code> · SL 20 giá → {stop_loss:.2} · TP1 20 giá → {take_profit_1:.2} (50%, BE+1) · TP2 40–50 giá → {take_profit_2:.2} ({tp2_points:.1} giá) · R:R TP2 1:{rr:.2}\n\
+             Entry <code>{entry:.2}</code> · SL 15 giá → {stop_loss:.2} · TP1 30 giá → {take_profit_1:.2} (2R) · TP2 45 giá → {take_profit_2:.2} ({tp2_points:.1} giá) · R:R TP2 1:{rr:.2}\n\
              Retest zone <code>{retest_low:.2}–{retest_high:.2}</code> · Confirmation: {confirmation}\n\
              Invalidation: {invalidation}\n\
              Macro/Flow: {alignment}\n\
@@ -1408,11 +1404,7 @@ impl TelegramNotifier {
                 zone_plan::levels(entry, side, scenario.take_profit_2);
             let rr2 = tp2_points / zone_plan::SL_POINTS;
             format!(
-                "\n🎯 Zone plan: Limit <code>{entry:.2}</code> · SL {:.0} giá → {stop_loss:.2} · TP1 {:.0} giá → {take_profit_1:.2} (50%, BE+1) · TP2 {:.0}–{:.0} giá → {take_profit_2:.2} ({tp2_points:.1} giá) · R:R TP2 1:{rr2:.2} (reference, no lot/risk)",
-                zone_plan::SL_POINTS,
-                zone_plan::TP1_POINTS,
-                zone_plan::TP2_MIN_POINTS,
-                zone_plan::TP2_MAX_POINTS
+                "\n🎯 Zone plan: Limit <code>{entry:.2}</code> · SL 15 giá → {stop_loss:.2} · TP1 30 giá → {take_profit_1:.2} (2R) · TP2 45 giá → {take_profit_2:.2} ({tp2_points:.1} giá) · R:R TP2 1:{rr2:.2} (reference, no lot/risk)"
             )
         };
         let reference_note = if is_reference_only_scenario(&scenario.scenario_id) {
@@ -2407,13 +2399,9 @@ impl TelegramNotifier {
             let (stop_loss, take_profit_1, take_profit_2, tp2_points) =
                 zone_plan::levels(zone_entry, side, scenario.take_profit_2);
             format!(
-                "SL {:.0} giá → {:.2} · TP1 {:.0} giá → {:.2} · TP2 {:.0}–{:.0} giá → {:.2} · R:R TP2 1:{:.2}",
-                zone_plan::SL_POINTS,
+                "SL 15 giá → {:.2} · TP1 30 giá → {:.2} · TP2 45 giá → {:.2} · R:R TP2 1:{:.2}",
                 stop_loss,
-                zone_plan::TP1_POINTS,
                 take_profit_1,
-                zone_plan::TP2_MIN_POINTS,
-                zone_plan::TP2_MAX_POINTS,
                 take_profit_2,
                 tp2_points / zone_plan::SL_POINTS
             )
@@ -2834,15 +2822,11 @@ impl TelegramNotifier {
                 let zrr2 = ztp2_points / zone_plan::SL_POINTS;
                 let mut block = format!(
                     "Plan: {source} (reference) · {side} · {status}{readiness}{early}\n\
-                     🎯 Entry {:.2} · SL {:.0} giá → {:.2} · TP1 {:.0} giá → {:.2} (50%, BE+1) · TP2 {:.0}–{:.0} giá → {:.2} ({:.1} giá) · R:R TP2 1:{:.2}\n\
+                     🎯 Entry {:.2} · SL 15 giá → {:.2} · TP1 30 giá → {:.2} (2R) · TP2 45 giá → {:.2} ({:.1} giá) · R:R TP2 1:{:.2}\n\
                      ⚠️ Reference only: không lot/risk/account %.",
                     plan.entry,
-                    zone_plan::SL_POINTS,
                     zsl,
-                    zone_plan::TP1_POINTS,
                     ztp1,
-                    zone_plan::TP2_MIN_POINTS,
-                    zone_plan::TP2_MAX_POINTS,
                     ztp2,
                     ztp2_points,
                     zrr2
@@ -3277,8 +3261,12 @@ impl TelegramNotifier {
             .cancel_reason
             .as_deref()
             .is_some_and(|reason| reason.starts_with("Invalidation:"));
+        let is_rsi50_swing = signal.dedup_key.starts_with("RSI50SWING_");
         let (icon, label) = match signal.status {
-            SignalStatus::Target1Hit => ("✅", "TP1 HIT (runner open, 2R locked)"),
+            SignalStatus::Target1Hit if is_rsi50_swing => {
+                ("✅", "TP1 HIT (runner open, original SL kept)")
+            }
+            SignalStatus::Target1Hit => ("✅", "TP1 HIT (runner open, TP1 stop)"),
             SignalStatus::Target1Closed if crate::pnl::is_single_tp(signal) => {
                 ("✅", "TP HIT (single TP)")
             }
@@ -3286,7 +3274,7 @@ impl TelegramNotifier {
                 ("✅", "TP HIT (single TP)")
             }
             SignalStatus::Target1Closed if invalidated => ("✅", "TP1 CLOSED (runner invalidated)"),
-            SignalStatus::Target1Closed => ("✅", "TP1 CLOSED (runner stopped at TP1, 2R locked)"),
+            SignalStatus::Target1Closed => ("✅", "TP1 CLOSED (runner stopped at TP1)"),
             SignalStatus::Target2Hit => ("🚀", "TP2 HIT"),
             SignalStatus::StopLossHit => ("🛑", "STOP LOSS HIT"),
             SignalStatus::Cancelled if invalidated => ("⚠️", "INVALIDATED"),
@@ -3294,28 +3282,8 @@ impl TelegramNotifier {
             SignalStatus::Active => ("ℹ️", "UPDATE"),
         };
 
-        let risk = (signal.entry_price - signal.stop_loss).abs();
-        let r = if risk > f64::EPSILON {
-            match signal.status {
-                SignalStatus::Target1Hit | SignalStatus::Target1Closed => {
-                    (signal.take_profit_1 - signal.entry_price).abs() / risk
-                }
-                SignalStatus::Target2Hit => {
-                    (signal.take_profit_2 - signal.entry_price).abs() / risk
-                }
-                SignalStatus::StopLossHit => -1.0,
-                SignalStatus::Cancelled => signal
-                    .exit_price
-                    .map(|exit| match signal.signal_type {
-                        SignalType::Buy => (exit - signal.entry_price) / risk,
-                        SignalType::Sell => (signal.entry_price - exit) / risk,
-                    })
-                    .unwrap_or(0.0),
-                _ => 0.0,
-            }
-        } else {
-            0.0
-        };
+        // Canonical realized R (actual exit_price when recorded; 0 while open).
+        let r = crate::pnl::closed_r(signal).unwrap_or(0.0);
 
         let outcome_time = signal
             .outcome_at
@@ -3726,8 +3694,8 @@ fn scenario_watchlist_line(items: &[&Scenario], truncated: bool) -> String {
 }
 
 /// Zone levels for the compact scenario blocks. Returns None when the scenario
-/// has no numeric entry or no directional bias. The levels are always the
-/// view-only zone profile (SL 20, TP1 20, TP2 40–50), never the structural stop.
+/// has no numeric entry or no directional bias. Levels use unified geometry
+/// (SL 15, TP1 30, TP2 45), never the structural stop.
 fn scenario_zone_line(scenario: &Scenario, include_tp2: bool) -> Option<String> {
     let entry = scenario
         .entry
@@ -3741,14 +3709,12 @@ fn scenario_zone_line(scenario: &Scenario, include_tp2: bool) -> Option<String> 
         zone_plan::levels(entry, side, scenario.take_profit_2);
     let mut levels = vec![
         format!("Entry {entry:.2}"),
-        format!("SL {:.0} giá → {stop_loss:.2}", zone_plan::SL_POINTS),
-        format!("TP1 {:.0} giá → {take_profit_1:.2}", zone_plan::TP1_POINTS),
+        format!("SL 15 giá → {stop_loss:.2}"),
+        format!("TP1 30 giá → {take_profit_1:.2}"),
     ];
     if include_tp2 {
         levels.push(format!(
-            "TP2 {:.0}–{:.0} giá → {take_profit_2:.2} ({tp2_points:.1} giá)",
-            zone_plan::TP2_MIN_POINTS,
-            zone_plan::TP2_MAX_POINTS
+            "TP2 45 giá → {take_profit_2:.2} ({tp2_points:.1} giá)"
         ));
     }
     levels.push(format!(
@@ -3881,8 +3847,22 @@ mod tests {
 
         assert!(message.contains("TP1 HIT"));
         assert!(message.contains("runner open"));
-        assert!(message.contains("+2.00R"));
+        assert!(message.contains("TP1 stop"));
+        assert!(message.contains("+0.00R"));
+        assert!(!message.contains("2R locked"));
         assert!(!message.contains("<script>"));
+    }
+
+    #[test]
+    fn closed_tp1_outcome_uses_actual_exit_fill_r() {
+        let mut signal = sample_signal();
+        signal.status = SignalStatus::Target1Closed;
+        signal.exit_price = Some(2700.0);
+        signal.outcome_at = Some(Utc::now());
+        let message = TelegramNotifier::format_outcome_message(&signal);
+        assert!(message.contains("TP1 CLOSED (runner stopped at TP1)"));
+        assert!(message.contains("+1.48R"));
+        assert!(!message.contains("2R locked"));
     }
 
     #[test]
@@ -3973,6 +3953,8 @@ mod tests {
         signal.outcome_at = Some(Utc::now());
         let text = TelegramNotifier::format_outcome_message(&signal);
         assert!(text.contains("RSI50 SWING · TP1 HIT"));
+        assert!(text.contains("original SL kept"));
+        assert!(!text.contains("2R locked"));
     }
 
     #[test]
@@ -3993,18 +3975,18 @@ mod tests {
     }
 
     #[test]
-    fn zone_plan_levels_clamp_tp2_and_use_fixed_sl() {
+    fn zone_plan_levels_use_unified_sl15_tp2r3r() {
         assert_eq!(
             zone_plan::levels(100.0, "BUY", Some(130.0)),
-            (80.0, 120.0, 140.0, 40.0)
+            (85.0, 130.0, 145.0, 45.0)
         );
         assert_eq!(
             zone_plan::levels(100.0, "SELL", Some(50.0)),
-            (120.0, 80.0, 50.0, 50.0)
+            (115.0, 70.0, 55.0, 45.0)
         );
         assert_eq!(
             zone_plan::levels(100.0, "SELL", Some(90.0)),
-            (120.0, 80.0, 60.0, 40.0)
+            (115.0, 70.0, 55.0, 45.0)
         );
     }
 
@@ -4013,10 +3995,10 @@ mod tests {
         let signal = sample_signal();
         let message = TelegramNotifier::format_zone_signal_message(&signal);
         assert!(message.contains("ZONE ALERT"));
-        assert!(message.contains("SL <b>20 giá</b>"));
-        assert!(message.contains("TP1 <b>20 giá</b>"));
-        assert!(message.contains("TP2 <b>40–50 giá</b>"));
-        assert!(message.contains("chốt 50%"));
+        assert!(message.contains("SL <b>15 giá</b>"));
+        assert!(message.contains("TP1 <b>30 giá</b>"));
+        assert!(message.contains("TP2 <b>45 giá</b>"));
+        assert!(message.contains("(2R)"));
         assert!(message.contains("không phải GOLD SIGNAL"));
         assert!(!message.contains("Lot"));
         assert!(!message.contains("Risk $"));
@@ -4445,9 +4427,9 @@ mod tests {
 
         assert!(message.contains("CONFIRMED SIGNAL — SETUP TRIGGERED"));
         assert!(message.contains("Entry <code>"));
-        assert!(message.contains("SL 20 giá"));
-        assert!(message.contains("TP1 20 giá"));
-        assert!(message.contains("TP2 40–50 giá"));
+        assert!(message.contains("SL 15 giá"));
+        assert!(message.contains("TP1 30 giá"));
+        assert!(message.contains("TP2 45 giá"));
         assert!(message.contains("Retest zone"));
         assert!(message.contains("COUNTER_TREND"));
         assert!(message.contains("OUT_SESSION"));
@@ -4500,7 +4482,7 @@ mod tests {
         assert!(message.contains("Cách trigger"));
         assert!(message.contains("CHƯA phải entry"));
         assert!(!message.contains("Entry <code>"));
-        assert!(!message.contains("SL 20 giá"));
+        assert!(!message.contains("SL 15 giá"));
         assert!(!message.contains("TP1"));
         assert!(!message.contains("TP2"));
         assert!(!message.contains("Lot "));
@@ -4817,10 +4799,10 @@ mod tests {
             "D1 BEARISH · H4 BEARISH · H1 NEUTRAL · ATR H4 22.5",
             "🎯 PRIMARY — Bearish breakdown [ALIGNED] [VALID] · confluence 95",
             "Trigger: Đóng M15 dưới 3960.00 (phá hỗ trợ 3962.00)",
-            "Entry 3960.00 · SL 20 giá → 3980.00 · TP1 20 giá → 3940.00 · TP2 40–50 giá → 3920.00 (40.0 giá) · R:R TP2 1:2.00",
+            "Entry 3960.00 · SL 15 giá → 3975.00 · TP1 30 giá → 3930.00 · TP2 45 giá → 3915.00 (45.0 giá) · R:R TP2 1:3.00",
             "Invalidation: Đóng M15 ngược hướng.",
             "🔁 ALTERNATE — Bullish breakout [COUNTER] [NOT VALID] · confluence 50",
-            "Trigger: Đóng M15 trên 3997.00 (phá kháng cự 3995.00) · Entry 3997.00 · SL 20 giá → 3977.00 · TP1 20 giá → 4017.00 · R:R TP2 1:2.00",
+            "Trigger: Đóng M15 trên 3997.00 (phá kháng cự 3995.00) · Entry 3997.00 · SL 15 giá → 3982.00 · TP1 30 giá → 4027.00 · R:R TP2 1:3.00",
             "👀 Watchlist: Bullish bounce (reference) · Bearish rejection (not valid)",
             "Bot sẽ gửi tín hiệu thật khi đủ điều kiện.",
             "không phải entry đã xác nhận.",
@@ -4947,7 +4929,7 @@ mod tests {
             "Selected scenario: PRIMARY",
             "Reason: H4/H1 supply confluence + RSI overbought",
             "Plan: PRIMARY (reference) · SELL · ZONE OK · readiness 90% · EARLY (trigger chưa xác nhận)",
-            "🎯 Entry 3960.00 · SL 20 giá → 3980.00 · TP1 20 giá → 3940.00 (50%, BE+1) · TP2 40–50 giá → 3920.00 (40.0 giá) · R:R TP2 1:2.00",
+            "🎯 Entry 3960.00 · SL 15 giá → 3975.00 · TP1 30 giá → 3930.00 (2R) · TP2 45 giá → 3915.00 (45.0 giá) · R:R TP2 1:3.00",
             "⚠️ Reference only: không lot/risk/account %.",
             "Macro/Flow: ALIGNED · bias BEARISH · 95% — Real yield và DXY cùng hỗ trợ SELL.",
             "Volume: PAXG proxy · BINANCE_PAXG_PROXY",
@@ -5351,7 +5333,7 @@ mod tests {
             "D1 BEARISH · H4 BEARISH · H1 NEUTRAL · ATR H4 22.5",
             "Tin đỏ USD: CPI 20:30 · NFP 21:30 (tối đa 4 tin)",
             "🎯 PRIMARY — Bearish breakdown [ALIGNED] [VALID] · confluence 95",
-            "Entry 3960.00 · SL 20 giá → 3980.00 · TP1 20 giá → 3940.00 · TP2 40–50 giá → 3920.00 (40.0 giá) · R:R TP2 1:2.00",
+            "Entry 3960.00 · SL 15 giá → 3975.00 · TP1 30 giá → 3930.00 · TP2 45 giá → 3915.00 (45.0 giá) · R:R TP2 1:3.00",
             "🔁 ALTERNATE — Bullish breakout [COUNTER] [NOT VALID] · confluence 50",
             "👀 Watchlist: Bullish bounce (reference) · Bearish rejection (not valid)",
             "Action: WAIT — chờ trigger của PRIMARY.",

@@ -38,7 +38,7 @@ pub(crate) const MARKET_CLOSED_MESSAGE: &str =
     "Thị trường vàng đóng cửa cuối tuần — không có entry check. Weekend brief 08:00.";
 
 /// Zone-advisory reference plan derived from a deterministic candidate or
-/// scenario. Levels use the fixed zone profile (SL 20, TP1 20, TP2 40–50), not
+/// scenario. Levels use unified geometry (SL 15, TP1 30, TP2 45), not
 /// the structural stop. It is display-only; it is never inserted as a trade
 /// signal and carries no lot, account % or risk budget.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,7 +175,7 @@ fn scenario_levels_ordered(scenario: &Scenario) -> bool {
     levels_ordered(side, entry, stop_loss, take_profit_1, take_profit_2)
 }
 
-/// Build the zone-advisory reference plan. Levels are the fixed zone profile;
+/// Build the unified reference plan (SL 15 / TP1 30 / TP2 45).
 /// the underlying source only contributes the entry and the structural TP2
 /// distance. Account risk, lot size and margin are deliberately not evaluated.
 fn build_entry_plan(
@@ -1060,10 +1060,10 @@ mod tests {
         assert_eq!(plan.side, "BUY");
         assert_eq!(plan.source, "CANDIDATE");
         assert_eq!(plan.entry, 2684.5);
-        assert_eq!(plan.stop_loss, 2664.5);
-        assert_eq!(plan.take_profit_1, 2704.5);
-        assert_eq!(plan.take_profit_2, 2724.5);
-        assert_eq!(plan.risk_reward, 2.0);
+        assert_eq!(plan.stop_loss, 2669.5);
+        assert_eq!(plan.take_profit_1, 2714.5);
+        assert_eq!(plan.take_profit_2, 2729.5);
+        assert_eq!(plan.risk_reward, 3.0);
         assert_eq!(plan.readiness, Some(90));
         assert!(!plan.early_entry);
         assert!(plan.valid, "valid candidate must pass zone-plan checks");
@@ -1081,9 +1081,9 @@ mod tests {
         assert_eq!(plan.side, "BUY");
         assert_eq!(plan.source, "PRIMARY");
         assert_eq!(plan.entry, 2701.0);
-        assert_eq!(plan.stop_loss, 2681.0);
-        assert_eq!(plan.take_profit_1, 2721.0);
-        assert_eq!(plan.take_profit_2, 2741.0);
+        assert_eq!(plan.stop_loss, 2686.0);
+        assert_eq!(plan.take_profit_1, 2731.0);
+        assert_eq!(plan.take_profit_2, 2746.0);
         assert_eq!(plan.readiness, Some(85));
         assert!(!plan.early_entry);
         assert!(plan.valid);
@@ -1123,7 +1123,7 @@ mod tests {
     #[test]
     fn wide_structural_stop_does_not_block_zone_view() {
         // The real PRIMARY uses a ~61.75-point structural stop. The view must
-        // still show the fixed 20-point zone stop instead of rejecting it on the
+        // still show the unified 15-point zone stop instead of rejecting it on the
         // account risk budget or the old 45-point structural cap.
         let decision = decision("STANDBY", None);
         let mut primary = scenario("PRIMARY", "BEARISH");
@@ -1139,10 +1139,10 @@ mod tests {
         let plan = select_entry_plan(&decision, None, &scenarios, &cfg).expect("zone plan");
 
         assert!(plan.valid);
-        assert_eq!(plan.stop_loss, 3510.31);
-        assert_eq!(plan.take_profit_1, 3470.31);
-        assert_eq!(plan.take_profit_2, 3440.31);
-        assert!((plan.risk_reward - 2.5).abs() < 1e-9);
+        assert_eq!(plan.stop_loss, 3505.31);
+        assert_eq!(plan.take_profit_1, 3460.31);
+        assert_eq!(plan.take_profit_2, 3445.31);
+        assert!((plan.risk_reward - 3.0).abs() < 1e-9);
     }
 
     #[test]

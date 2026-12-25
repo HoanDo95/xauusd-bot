@@ -1,30 +1,26 @@
-//! Zone-advisory reference profile.
+//! Unified view-only reference profile for plans/signals.
 //!
-//! The bot is a market-view/alert tool. A zone plan uses a fixed 20-point
-//! stop, a 20-point first target (50% partial), and a 40–50-point runner
-//! target chosen from the structural scenario target. It never sizes a
-//! position or checks the account risk budget.
+//! The bot is a market-view/alert tool. Zone plans now use the same unified
+//! geometry as the live Daily View signal: fixed 15-point stop, TP1 30 points
+//! (2R), TP2 45 points (3R). It never sizes a position or checks the account
+//! risk budget.
 
 /// Fixed stop-loss distance in gold price points.
-pub const SL_POINTS: f64 = 20.0;
-/// First-target distance in gold price points (50% partial).
-pub const TP1_POINTS: f64 = 20.0;
-/// Minimum runner-target distance in gold price points.
-pub const TP2_MIN_POINTS: f64 = 40.0;
-/// Maximum runner-target distance in gold price points.
-pub const TP2_MAX_POINTS: f64 = 50.0;
+pub const SL_POINTS: f64 = 15.0;
+/// First-target distance in gold price points (2R).
+pub const TP1_POINTS: f64 = 30.0;
+/// Runner-target distance in gold price points (3R).
+pub const TP2_MIN_POINTS: f64 = 45.0;
+/// Kept for backward-compatible callers; unified TP2 is fixed at 45 points.
+pub const TP2_MAX_POINTS: f64 = 45.0;
 
 /// Return `(stop_loss, take_profit_1, take_profit_2, tp2_points)`.
 ///
-/// `scenario_tp2` is the structural target from the scenario. Its distance is
-/// clamped into `40..=50`; when absent, the widest reference target is used.
-pub fn levels(entry: f64, side: &str, scenario_tp2: Option<f64>) -> (f64, f64, f64, f64) {
+/// Unified geometry is fixed SL 15 / TP1 2R (30) / TP2 3R (45); the legacy
+/// `scenario_tp2` argument is accepted for API compatibility and ignored.
+pub fn levels(entry: f64, side: &str, _scenario_tp2: Option<f64>) -> (f64, f64, f64, f64) {
     let is_buy = side.trim().eq_ignore_ascii_case("BUY");
-    let tp2_points = scenario_tp2
-        .map(|tp2| (tp2 - entry).abs())
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .unwrap_or(TP2_MAX_POINTS)
-        .clamp(TP2_MIN_POINTS, TP2_MAX_POINTS);
+    let tp2_points = TP2_MIN_POINTS;
     if is_buy {
         (
             entry - SL_POINTS,
@@ -47,22 +43,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn buy_levels_use_fixed_sl_and_clamped_tp2() {
+    fn buy_levels_use_unified_sl15_tp2r3r() {
         assert_eq!(
             levels(100.0, "BUY", Some(130.0)),
-            (80.0, 120.0, 140.0, 40.0)
+            (85.0, 130.0, 145.0, 45.0)
         );
         assert_eq!(
             levels(100.0, "BUY", Some(200.0)),
-            (80.0, 120.0, 150.0, 50.0)
+            (85.0, 130.0, 145.0, 45.0)
         );
-        assert_eq!(levels(100.0, "BUY", None), (80.0, 120.0, 150.0, 50.0));
+        assert_eq!(levels(100.0, "BUY", None), (85.0, 130.0, 145.0, 45.0));
     }
 
     #[test]
     fn sell_levels_mirror_buy_levels() {
-        assert_eq!(levels(100.0, "SELL", Some(70.0)), (120.0, 80.0, 60.0, 40.0));
-        assert_eq!(levels(100.0, "SELL", Some(0.0)), (120.0, 80.0, 50.0, 50.0));
-        assert_eq!(levels(100.0, "SELL", Some(90.0)), (120.0, 80.0, 60.0, 40.0));
+        assert_eq!(levels(100.0, "SELL", Some(70.0)), (115.0, 70.0, 55.0, 45.0));
+        assert_eq!(levels(100.0, "SELL", Some(0.0)), (115.0, 70.0, 55.0, 45.0));
+        assert_eq!(levels(100.0, "SELL", Some(90.0)), (115.0, 70.0, 55.0, 45.0));
     }
 }

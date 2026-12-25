@@ -292,17 +292,21 @@ fn recover_live_signal(swing_state: &mut Rsi50ShadowState, signals: &[Signal]) -
 fn close_stopped_runner(
     signal: &mut Signal,
     swing_state: &mut Rsi50ShadowState,
+    candle_open: f64,
     hit_sl: bool,
     outcome_time: DateTime<Utc>,
 ) -> bool {
     if signal.status != SignalStatus::Target1Hit || !hit_sl {
         return false;
     }
-    signal.status = SignalStatus::Target1Closed;
+    let fill = crate::pnl::stop_fill_price(signal.signal_type, candle_open, signal.stop_loss);
+    signal.status = SignalStatus::StopLossHit;
+    signal.exit_price = Some(fill);
     signal.outcome_at = Some(outcome_time);
-    signal.management_note = Some(
-        "RSI50 Swing — runner stopped after TP1; TP1 +2R booked, no new Telegram.".to_string(),
-    );
+    signal.management_note = Some(format!(
+        "RSI50 Swing — runner stopped at original structural SL {:.2} (fill {:.2}) after TP1; TP1 is a milestone only, no 2R lock, view-only.",
+        signal.stop_loss, fill
+    ));
     reset_live_state(swing_state);
     true
 }
@@ -368,11 +372,14 @@ async fn manage_live_signal(
         };
 
         if signal.status == SignalStatus::Active && hit_sl {
+            let fill = crate::pnl::stop_fill_price(side, candle.open, signal.stop_loss);
             signal.status = SignalStatus::StopLossHit;
+            signal.exit_price = Some(fill);
             signal.outcome_at = Some(outcome_time);
-            signal.management_note = Some(
-                "RSI50 Swing — structural stop hit before TP1; view-only, no lot/risk.".to_string(),
-            );
+            signal.management_note = Some(format!(
+                "RSI50 Swing — structural stop hit before TP1; actual fill {:.2}; view-only, no lot/risk.",
+                fill
+            ));
             send_outcome(state, config, &signal).await;
             set_signal(state, &signal).await;
             crate::workflow_events::record_at(
@@ -380,28 +387,32 @@ async fn manage_live_signal(
                 "SL",
                 outcome_time,
                 "done",
-                "Structural SL hit before TP1 · -1R",
+                format!("Structural SL hit before TP1 · fill {:.2}", fill),
             );
             clear_live_state(store, swing_state);
             return false;
         }
-        if close_stopped_runner(&mut signal, swing_state, hit_sl, outcome_time) {
+        if close_stopped_runner(&mut signal, swing_state, candle.open, hit_sl, outcome_time) {
+            send_outcome(state, config, &signal).await;
             set_signal(state, &signal).await;
             crate::workflow_events::record_at(
                 &signal.id,
                 "RUNNER_STOP",
                 outcome_time,
                 "done",
-                "Runner stopped after TP1 · TP1 +2R kept",
+                "Runner stopped at original structural SL after TP1",
             );
             let _ = store.save_state(swing_state);
             return false;
         }
         if hit_tp2 {
             signal.status = SignalStatus::Target2Hit;
+            signal.exit_price = Some(signal.take_profit_2);
             signal.outcome_at = Some(outcome_time);
-            signal.management_note =
-                Some("RSI50 Swing — structural TP2 hit; view-only, no lot/risk.".to_string());
+            signal.management_note = Some(format!(
+                "RSI50 Swing — structural TP2 {:.2} hit; view-only, no lot/risk.",
+                signal.take_profit_2
+            ));
             send_outcome(state, config, &signal).await;
             set_signal(state, &signal).await;
             crate::workflow_events::record_at(
@@ -418,9 +429,10 @@ async fn manage_live_signal(
             signal.status = SignalStatus::Target1Hit;
             signal.tp1_hit_candle_timestamp = Some(candle.timestamp);
             signal.outcome_at = Some(outcome_time);
-            signal.management_note = Some(
-                "RSI50 Swing — TP1 +2R booked; runner to structural TP2 remains open.".to_string(),
-            );
+            signal.management_note = Some(format!(
+                "RSI50 Swing — TP1 {:.2} hit; runner keeps original structural SL {:.2} until TP2 {:.2} (no 2R lock, no partial booking).",
+                signal.take_profit_1, signal.stop_loss, signal.take_profit_2
+            ));
             send_outcome(state, config, &signal).await;
             set_signal(state, &signal).await;
             crate::workflow_events::record_at(
@@ -428,7 +440,10 @@ async fn manage_live_signal(
                 "TP1",
                 outcome_time,
                 "done",
-                format!("TP1 {:.2} hit · +2R booked", signal.take_profit_1),
+                format!(
+                    "TP1 {:.2} hit · runner keeps original SL",
+                    signal.take_profit_1
+                ),
             );
             swing_state.live_tp1_hit = true;
         }
@@ -655,7 +670,7 @@ fn build_live_signal(
         macro_flow_note: Some("RSI50 Swing · view-only live stream".to_string()),
         cancel_reason: None,
         management_note: Some(
-            "RSI50 Swing — structural swing SL/TP, no time cap; view-only, no lot/risk/auto-trade."
+            "RSI50 Swing — structural swing SL/TP; TP1 is a milestone, runner keeps original SL until TP2; no time cap; view-only, no lot/risk/auto-trade."
                 .to_string(),
         ),
     })
@@ -902,17 +917,23 @@ mod tests {
         assert!(!close_stopped_runner(
             &mut signal,
             &mut state,
+            3950.0,
             false,
             stopped_at
         ));
         assert!(close_stopped_runner(
             &mut signal,
             &mut state,
+            3950.0,
             true,
             stopped_at
         ));
-        assert_eq!(signal.status, SignalStatus::Target1Closed);
+        assert_eq!(signal.status, SignalStatus::StopLossHit);
+        assert_eq!(signal.exit_price, Some(3950.0));
         assert_eq!(signal.outcome_at, Some(stopped_at));
+        let note = signal.management_note.as_deref().unwrap_or("");
+        assert!(note.contains("original structural SL"));
+        assert!(note.contains("no 2R lock"));
         assert!(state.live_signal_id.is_none());
         assert!(state.live_last_candle.is_none());
         assert!(!state.live_tp1_hit);
@@ -924,12 +945,34 @@ mod tests {
         assert!(!close_stopped_runner(
             &mut signal,
             &mut state,
+            3950.0,
             true,
             stopped_at
         ));
         let stats = crate::tracker::compute_stats(&[signal]);
-        assert_eq!((stats.active, stats.closed, stats.tp1_hits), (0, 1, 1));
-        assert_eq!(stats.net_r, 2.0);
+        assert_eq!(
+            (stats.active, stats.closed, stats.tp1_hits, stats.sl_hits),
+            (0, 1, 0, 1)
+        );
+        assert_eq!(stats.net_r, -1.0);
+    }
+
+    #[test]
+    fn stopped_runner_gap_through_original_sl_fills_at_open() {
+        let mut signal = live_signal(50.0).unwrap();
+        signal.status = SignalStatus::Target1Hit;
+        let mut state = Rsi50ShadowState::default();
+        let stopped_at = signal.created_at + chrono::Duration::minutes(30);
+        assert!(close_stopped_runner(
+            &mut signal,
+            &mut state,
+            3920.0,
+            true,
+            stopped_at
+        ));
+        assert_eq!(signal.exit_price, Some(3920.0));
+        let stats = crate::tracker::compute_stats(&[signal]);
+        assert!((stats.net_r + 1.6).abs() < 1e-9, "net_r={}", stats.net_r);
     }
 
     #[test]

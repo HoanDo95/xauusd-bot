@@ -542,17 +542,17 @@ The Daily View is the primary live signal source in this phase. A separate
 RSI50 Swing view-only stream was added on 2026-11-27 (see below); it does not
 replace or modify Daily View:
 
-- **3 slots, DST-aware**: 07:00 VN morning + 60 minutes before London open +
-  60 minutes before New York open. Winter **07:00 / 14:00 / 20:30 VN**; summer
-  **07:00 / 13:00 / 19:30 VN**.
+- **3 slots, DST-aware**: 08:00 VN morning (fixed) + 30 minutes before London
+  open + 30 minutes before NYSE open. Winter **08:00 / 14:30 / 19:30 VN**; summer
+  **08:00 / 13:30 / 18:30 VN** (see `daily_plan.rs`).
 - PRIMARY + ALTERNATE from the frozen plan are armed. WATCHLIST/reference-only
   scenarios never signal.
 - A closed M15 candle must confirm the trigger. TOUCH scenarios also need the
   close back in the bias direction.
-- Entry is the Daily View trigger; SL/TP use the same zone view as the Daily
-  View message: **SL 20 giá / TP1 20 giá / TP2 40–50 giá**. Signals are view-only
-  (zero lot/risk). The structural scenario SL/TP remain trigger/invalidation
-  context, not the displayed signal levels.
+- Entry is the Daily View trigger. SL/TP use the unified view-only plan geometry
+  shared with the Daily View message and entry check: **SL 15 giá / TP1 30 giá (2R) /
+  TP2 45 giá (3R)**. Signals are view-only (zero lot/risk). The structural scenario
+  SL/TP remain trigger/invalidation context, not the displayed signal levels.
 - One active direction at a time. Opposite triggers are logged as blocked
   references, never inserted. If the active signal hits SL/TP, the opposite
   scenario may trigger later in the same slot only on a fresh M15 close.
@@ -562,7 +562,7 @@ replace or modify Daily View:
 - A triggered signal stays active until SL/TP; no early close at session end or
   on a warning candle.
 - Signals go to the **scalp channel only** with citation:
-  `Daily View 14:00 26/11/2026 (London brief) · PRIMARY · bearish_breakdown` plus
+  `Daily View 14:30 26/11/2026 (London brief) · PRIMARY · bearish_breakdown` plus
   slot and trigger-close time. Daily View/Brief and the 07:00 plan stay on the
   primary chat.
 - Legacy `SETUP ENGINE` + `SCANNER SCENARIO` signal insertion/Telegram are off;
@@ -614,8 +614,11 @@ A second live stream runs alongside Daily View:
 - **View-only:** no lot/risk/account %, no auto-trade; scalp Telegram only.
 - **Flags:** `rsi50_swing_enabled`, `rsi50_swing_telegram_enabled`,
   `rsi50_swing_direction_lock` (all default true).
-- **Outcome semantics:** TP1 books +2R; a later runner stop keeps TP1 (does not turn into -1R);
-  TP2 uses the structural target.
+- **Outcome semantics:** TP1 is a trailing milestone only (no partial booking, no 2R
+  lock); the runner keeps the **original structural SL** until TP2 or the original
+  SL is hit. Realized R is booked only when the trade closes, using the actual exit
+  fill (`exit_price`): gap-through stops fill at the candle open. A runner stop at
+  the original SL after TP1 closes as `StopLossHit` (not a TP1 win).
 - The existing RSI50 journal shadow stays unchanged (48-bar TP1-only) for comparison.
 - The **Signal Alerts** tab now has a dedicated **RSI50 Swing — Live View** card:
   enabled/Telegram/direction-lock flags, active signal or waiting state with last skip
@@ -633,7 +636,7 @@ history table:
 - Daily View pipeline: plan → arm PRIMARY/ALTERNATE → M15 trigger → gates → signal →
   scalp Telegram → TP1 → TP2/outcome.
 - RSI50 Swing pipeline: H4 divergence → M15 RSI pullback → EMA/S-R rejection → gates →
-  structural SL/TP → signal + Telegram → TP1 2R → runner TP2/outcome.
+  structural SL/TP → signal + Telegram → TP1 milestone → runner keeps structural SL → TP2/outcome.
 - Legacy/generic signals get a compact setup → signal → Telegram → tracking → outcome flow.
 - **Signal Queue** on the left with **Daily / RSI50 Swing / Swing Shadow / Other** filters.
 - Click a station to inspect its detail; the active station pulses. A **Signal snapshot**
@@ -657,8 +660,9 @@ history table:
 The legacy strict scanner remains in the codebase but is shadow-only by default:
 
 - `legacy_scanner_signal_enabled=false` — no live signal/Telegram.
-- `legacy_swing_shadow_enabled=true` — writes a **simulated** Signal with structural SL/TP,
-  tagged `SWING_`, and no Telegram.
+- `legacy_swing_shadow_enabled=true` (default; runtime-enabled after the 2026-12-25
+  review to forward-test the H4/D1-filtered shadow) — writes a **simulated** Signal
+  with structural SL/TP, tagged `SWING_`, and no Telegram.
 - `legacy_swing_shadow_deterministic=true` (2026-11-30) — bypasses AI DECISION and uses the
   deterministic HTF H4/D1 filters + analyzer levels (`htf_h4_d1` profile).
 - `legacy_swing_shadow_rsi_regime_50=false` — optional M15 RSI regime-50 gate; when true it

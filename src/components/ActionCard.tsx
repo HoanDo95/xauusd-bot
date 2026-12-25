@@ -254,7 +254,7 @@ export const ActionCard: React.FC<Props> = ({
           </div>
           <div className="mt-1">
             PRIMARY {previewView.primary.scenario_id} · Zone {price(previewView.primary.zone_low)}–
-            {price(previewView.primary.zone_high)} · SL20 {price(previewView.primary.stop_loss)} ·
+            {price(previewView.primary.zone_high)} · SL15 {price(previewView.primary.stop_loss)} ·
             Conf {previewView.primary.confidence}%
           </div>
           {previewView.alternative ? (

@@ -22,27 +22,44 @@ pub(crate) fn is_single_tp(signal: &Signal) -> bool {
     (signal.take_profit_2 - signal.take_profit_1).abs() <= SINGLE_TP_EPSILON
 }
 
+/// Side-adjusted R for an actual fill price.
+pub(crate) fn r_at_exit(signal: &Signal, exit_price: f64, risk: f64) -> f64 {
+    match signal.signal_type {
+        SignalType::Buy => (exit_price - signal.entry_price) / risk,
+        SignalType::Sell => (signal.entry_price - exit_price) / risk,
+    }
+}
+
+/// Actual fill price for a stop when the candle opens beyond it (gap):
+/// gap fills at the open, otherwise intrabar fills at the stop level.
+pub(crate) fn stop_fill_price(side: SignalType, candle_open: f64, stop: f64) -> f64 {
+    match side {
+        SignalType::Buy => candle_open.min(stop),
+        SignalType::Sell => candle_open.max(stop),
+    }
+}
+
 pub(crate) fn closed_r(signal: &Signal) -> Option<f64> {
     let risk = risk_distance(signal);
     if risk <= 0.0 {
         return None;
     }
+    let exit_r = signal
+        .exit_price
+        .filter(|exit| exit.is_finite())
+        .map(|exit| r_at_exit(signal, exit, risk));
     match signal.status {
         SignalStatus::Active | SignalStatus::Target1Hit => None,
+        // Actual fill wins when recorded (close-back TP1, stop gap, TP target);
+        // legacy records without exit_price keep the target-based R.
         SignalStatus::Target1Closed => {
-            Some((signal.take_profit_1 - signal.entry_price).abs() / risk)
+            Some(exit_r.unwrap_or_else(|| (signal.take_profit_1 - signal.entry_price).abs() / risk))
         }
-        SignalStatus::Target2Hit => Some((signal.take_profit_2 - signal.entry_price).abs() / risk),
-        SignalStatus::StopLossHit => Some(-1.0),
-        SignalStatus::Cancelled => Some(
-            signal
-                .exit_price
-                .map(|exit| match signal.signal_type {
-                    SignalType::Buy => (exit - signal.entry_price) / risk,
-                    SignalType::Sell => (signal.entry_price - exit) / risk,
-                })
-                .unwrap_or(0.0),
-        ),
+        SignalStatus::Target2Hit => {
+            Some(exit_r.unwrap_or_else(|| (signal.take_profit_2 - signal.entry_price).abs() / risk))
+        }
+        SignalStatus::StopLossHit => Some(exit_r.unwrap_or(-1.0)),
+        SignalStatus::Cancelled => Some(exit_r.unwrap_or(0.0)),
     }
 }
 
@@ -165,6 +182,48 @@ mod tests {
         assert!(is_single_tp(&s2));
         let s3 = signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0);
         assert!(!is_single_tp(&s3));
+    }
+
+    #[test]
+    fn target1_closed_uses_actual_exit_price_when_recorded() {
+        let mut s = signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0);
+        s.status = SignalStatus::Target1Closed;
+        s.exit_price = Some(108.0);
+        assert!((closed_r(&s).unwrap() - 1.6).abs() < 1e-9);
+
+        let mut sell = signal(SignalType::Sell, 100.0, 105.0, 90.0, 85.0);
+        sell.status = SignalStatus::Target1Closed;
+        sell.exit_price = Some(92.0);
+        assert!((closed_r(&sell).unwrap() - 1.6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stop_loss_gap_uses_actual_exit_price() {
+        let mut buy = signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0);
+        buy.status = SignalStatus::StopLossHit;
+        buy.exit_price = Some(93.0);
+        assert!((closed_r(&buy).unwrap() + 1.4).abs() < 1e-9);
+
+        let mut sell = signal(SignalType::Sell, 100.0, 105.0, 90.0, 85.0);
+        sell.status = SignalStatus::StopLossHit;
+        sell.exit_price = Some(107.0);
+        assert!((closed_r(&sell).unwrap() + 1.4).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stop_fill_uses_gap_open_else_stop() {
+        assert_eq!(stop_fill_price(SignalType::Buy, 93.0, 95.0), 93.0);
+        assert_eq!(stop_fill_price(SignalType::Buy, 96.0, 95.0), 95.0);
+        assert_eq!(stop_fill_price(SignalType::Sell, 107.0, 105.0), 107.0);
+        assert_eq!(stop_fill_price(SignalType::Sell, 104.0, 105.0), 105.0);
+    }
+
+    #[test]
+    fn target2_uses_exit_price_when_recorded() {
+        let mut s = signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0);
+        s.status = SignalStatus::Target2Hit;
+        s.exit_price = Some(114.0);
+        assert!((closed_r(&s).unwrap() - 2.8).abs() < 1e-9);
     }
 
     #[test]

@@ -7,14 +7,16 @@ interface Props {
   data: SwingFtmoShadowResponse | null;
 }
 
-const VARIANT_ORDER = ['filter_struct_15_20', 'fixed_sl_15'];
+const VARIANT_ORDER = ['filter_struct_15_20', 'fixed_sl_15', 'cap_struct_15'];
 const VARIANT_LABEL: Record<string, string> = {
   filter_struct_15_20: 'Filter SL cấu trúc 15–20',
   fixed_sl_15: 'Fixed SL 15',
+  cap_struct_15: 'Cap SL cấu trúc ≤ 15',
 };
 const VARIANT_SHORT: Record<string, string> = {
   filter_struct_15_20: 'F15–20',
   fixed_sl_15: 'FIX15',
+  cap_struct_15: 'CAP15',
 };
 
 const fmtPrice = (v?: number | null) =>
@@ -222,7 +224,7 @@ export const SwingFtmoShadowCard: React.FC<Props> = ({ data }) => {
             </span>
           </div>
           <p className="text-[11px] text-neutral-400 mt-1">
-            Chỉ giữ 2 variant có rate tốt từ backtest 2026-12-21 · <span className="font-mono text-neutral-300">filter_struct_15_20</span> &amp; <span className="font-mono text-neutral-300">fixed_sl_15</span> · TP1 2R / TP2 3R · không gửi Telegram, không chiếm quota live.
+            Chỉ giữ 3 variant có rate tốt từ backtest 2026-12-21 · <span className="font-mono text-neutral-300">filter_struct_15_20</span>, <span className="font-mono text-neutral-300">fixed_sl_15</span> &amp; <span className="font-mono text-neutral-300">cap_struct_15</span> · TP1 2R / TP2 3R · không gửi Telegram, không chiếm quota live.
           </p>
         </div>
         <div className="flex items-center gap-2 text-[10px] font-mono text-neutral-500">
@@ -242,7 +244,7 @@ export const SwingFtmoShadowCard: React.FC<Props> = ({ data }) => {
         ))}
       </div>
 
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-3">
         {VARIANT_ORDER.map((variant) => (
           <VariantSummaryBox key={variant} variant={variant} summary={variants[variant]} />
         ))}

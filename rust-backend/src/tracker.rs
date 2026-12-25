@@ -426,7 +426,11 @@ where
                 SignalType::Sell => candle.high >= active_stop,
             };
             // A stop takes precedence over targets touched in the same candle.
+            // Record the actual fill: a gap through the stop fills at the open.
             if hit_sl {
+                let fill =
+                    crate::pnl::stop_fill_price(signal.signal_type, candle.open, active_stop);
+                signal.exit_price = Some(fill);
                 status = if runner {
                     SignalStatus::Target1Closed
                 } else {
@@ -440,7 +444,13 @@ where
                 signal.tp1_hit_candle_timestamp = Some(candle.timestamp);
             }
             if hits_target(candle, signal.take_profit_2) {
-                status = if crate::pnl::is_single_tp(signal) {
+                let single = crate::pnl::is_single_tp(signal);
+                signal.exit_price = Some(if single {
+                    signal.take_profit_1
+                } else {
+                    signal.take_profit_2
+                });
+                status = if single {
                     SignalStatus::Target1Closed
                 } else {
                     SignalStatus::Target2Hit
@@ -449,6 +459,19 @@ where
                 break;
             }
             if first_tp1 {
+                // TP1 is detected on the closed M15 candle. If that close has
+                // already fallen back through TP1, the runner stop at TP1 would
+                // fill at the close instead of the full 2R target.
+                let close_back = match signal.signal_type {
+                    SignalType::Buy => candle.close < signal.take_profit_1,
+                    SignalType::Sell => candle.close > signal.take_profit_1,
+                };
+                if close_back {
+                    signal.exit_price = Some(candle.close);
+                    status = SignalStatus::Target1Closed;
+                    changed = true;
+                    break;
+                }
                 status = SignalStatus::Target1Hit;
                 changed = true;
                 continue;
@@ -468,12 +491,13 @@ where
                     if invalidated {
                         if status == SignalStatus::Target1Hit {
                             status = SignalStatus::Target1Closed;
+                            signal.exit_price = Some(candle.close);
                             signal.cancel_reason = Some(format!(
                                 "Invalidation: M15 close {:.2} vượt {:.2} — đóng runner sau TP1.",
                                 candle.close, invalidation
                             ));
                             signal.management_note = Some(format!(
-                                "TP1 đã chốt 50%; runner đóng tại invalidation {:.2}.",
+                                "TP1 đã chạm 2R; runner đóng tại invalidation {:.2}.",
                                 invalidation
                             ));
                         } else {
@@ -498,20 +522,24 @@ where
         if changed {
             if status == SignalStatus::Target1Hit && signal.management_note.is_none() {
                 signal.management_note = Some(format!(
-                    "Đã chạm TP1 2R; dời SL về TP1 {:.2} khóa 2R, runner hướng TP2 3R.",
+                    "Đã chạm TP1 2R; dời SL runner về TP1 {:.2}, runner hướng TP2 3R (R chốt theo giá khớp thực).",
                     runner_stop
                 ));
             }
-            if status == SignalStatus::Target1Closed && signal.cancel_reason.is_none() {
+            if status == SignalStatus::Target1Closed
+                && signal.cancel_reason.is_none()
+                && signal.management_note.is_none()
+            {
                 if crate::pnl::is_single_tp(signal) {
                     signal.management_note = Some(format!(
                         "Đã chạm TP single tại {:.2} — đóng toàn bộ vị thế, không có runner.",
                         signal.take_profit_1
                     ));
                 } else {
+                    let fill = signal.exit_price.unwrap_or(runner_stop);
                     signal.management_note = Some(format!(
-                        "Đã chạm TP1 2R; runner dừng tại TP1 {:.2} (khóa 2R).",
-                        runner_stop
+                        "Runner dừng tại TP1 {:.2} — khớp thực {:.2}; R ghi theo giá khớp.",
+                        runner_stop, fill
                     ));
                 }
             }
@@ -793,14 +821,14 @@ mod tests {
             (
                 signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1),
                 candle(2, 100.0, 104.0, 99.0, 101.0),
-                candle(3, 101.0, 110.0, 100.0, 109.0),
+                candle(3, 101.0, 111.0, 100.0, 110.5),
                 candle(4, 110.5, 115.0, 110.5, 114.0),
                 candle(4, 109.0, 110.0, 101.0, 102.0),
             ),
             (
                 signal(SignalType::Sell, 100.0, 105.0, 90.0, 85.0, 1),
                 candle(2, 100.0, 101.0, 96.0, 99.0),
-                candle(3, 99.0, 100.0, 90.0, 91.0),
+                candle(3, 99.0, 100.0, 89.5, 89.8),
                 candle(4, 89.0, 89.8, 85.0, 86.0),
                 candle(4, 91.0, 99.0, 90.0, 98.0),
             ),
@@ -871,7 +899,7 @@ mod tests {
             ),
             (
                 signal(SignalType::Sell, 100.0, 105.0, 90.0, 85.0, 1),
-                candle(2, 100.0, 101.0, 89.0, 90.5),
+                candle(2, 100.0, 101.0, 89.0, 89.5),
                 candle(3, 89.5, 89.8, 88.5, 89.0),
                 candle(4, 89.0, 90.2, 88.8, 90.1),
             ),
@@ -1017,9 +1045,89 @@ mod tests {
 
         assert_eq!(signals[0].status, SignalStatus::Target1Closed);
         assert!(signals[0].outcome_at.is_some());
+        assert_eq!(signals[0].exit_price, Some(110.0));
         let note = signals[0].management_note.as_deref().unwrap_or("");
         assert!(note.contains("TP1"));
         assert!(!note.contains("BE+1"));
+    }
+
+    #[test]
+    fn tp1_close_back_books_actual_close_fill_for_both_sides() {
+        for (trade, tp1_bar) in [
+            (
+                signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1),
+                candle(2, 100.0, 111.0, 99.0, 108.0),
+            ),
+            (
+                signal(SignalType::Sell, 100.0, 105.0, 90.0, 85.0, 1),
+                candle(2, 100.0, 101.0, 89.0, 92.0),
+            ),
+        ] {
+            let mut signals = [trade];
+            let expected_exit = tp1_bar.close;
+            evaluate_active_signals(&mut signals, &[tp1_bar], PendingConfirmation::default());
+            assert_eq!(signals[0].status, SignalStatus::Target1Closed);
+            assert_eq!(signals[0].exit_price, Some(expected_exit));
+            let stats = compute_stats(&signals);
+            assert_eq!(stats.closed, 1);
+            assert!((stats.net_r - 1.6).abs() < 1e-9, "net_r={}", stats.net_r);
+        }
+    }
+
+    #[test]
+    fn runner_gap_through_tp1_stop_fills_at_open_for_both_sides() {
+        for (trade, bars) in [
+            (
+                signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1),
+                vec![
+                    candle(2, 100.0, 111.0, 99.0, 110.5),
+                    candle(3, 108.5, 109.0, 107.0, 108.0),
+                ],
+            ),
+            (
+                signal(SignalType::Sell, 100.0, 105.0, 90.0, 85.0, 1),
+                vec![
+                    candle(2, 100.0, 101.0, 89.0, 89.5),
+                    candle(3, 91.5, 93.0, 91.0, 92.0),
+                ],
+            ),
+        ] {
+            let mut signals = [trade];
+            let expected_exit = bars[1].open;
+            evaluate_active_signals(&mut signals, &bars, PendingConfirmation::default());
+            assert_eq!(signals[0].status, SignalStatus::Target1Closed);
+            assert_eq!(signals[0].exit_price, Some(expected_exit));
+            let stats = compute_stats(&signals);
+            assert!((stats.net_r - 1.7).abs() < 1e-9, "net_r={}", stats.net_r);
+        }
+    }
+
+    #[test]
+    fn initial_stop_gap_books_actual_open_fill_for_both_sides() {
+        for (trade, gap_bar, expected_r) in [
+            (
+                signal(SignalType::Buy, 100.0, 95.0, 110.0, 115.0, 1),
+                candle(2, 93.0, 94.0, 92.0, 93.5),
+                -1.4,
+            ),
+            (
+                signal(SignalType::Sell, 100.0, 105.0, 90.0, 85.0, 1),
+                candle(2, 107.0, 108.0, 106.0, 107.5),
+                -1.4,
+            ),
+        ] {
+            let mut signals = [trade];
+            let expected_exit = gap_bar.open;
+            evaluate_active_signals(&mut signals, &[gap_bar], PendingConfirmation::default());
+            assert_eq!(signals[0].status, SignalStatus::StopLossHit);
+            assert_eq!(signals[0].exit_price, Some(expected_exit));
+            let stats = compute_stats(&signals);
+            assert!(
+                (stats.net_r - expected_r).abs() < 1e-9,
+                "net_r={}",
+                stats.net_r
+            );
+        }
     }
 
     #[test]
@@ -1045,7 +1153,7 @@ mod tests {
     #[test]
     fn sell_signal_hits_tp1() {
         let mut signals = vec![signal(SignalType::Sell, 100.0, 105.0, 90.0, 85.0, 1)];
-        let candles = vec![candle(2, 100.0, 101.0, 89.0, 90.5)];
+        let candles = vec![candle(2, 100.0, 101.0, 89.0, 89.5)];
 
         evaluate_active_signals(&mut signals, &candles, PendingConfirmation::default());
 

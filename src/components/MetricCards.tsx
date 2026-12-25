@@ -175,7 +175,7 @@ export const MetricCards: React.FC<Props> = ({
             <span className="text-xs text-neutral-500 font-mono">buffer</span>
           </div>
           <div className="text-xs text-neutral-500 mt-1">
-            Zone view SL 20 giá · structural SL 3–45 · view-only
+            Zone view SL 15 giá · TP1 30 · TP2 45 · view-only
           </div>
         </div>
       </div>

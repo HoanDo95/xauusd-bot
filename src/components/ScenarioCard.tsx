@@ -16,7 +16,7 @@ function price(value: number | null | undefined): string {
   return `$${value.toFixed(2)}`;
 }
 
-/** View-only zone profile: SL 20, TP1 20, TP2 40–50 from the structural target. */
+/** View-only zone profile: SL 15, TP1 30 (2R), TP2 45 (3R). */
 function zonePlan(scenario: Scenario) {
   const entry = scenario.entry;
   if (typeof entry !== 'number' || !Number.isFinite(entry)) return null;
@@ -27,17 +27,12 @@ function zonePlan(scenario: Scenario) {
         ? 'SELL'
         : null;
   if (!side) return null;
-  const raw =
-    typeof scenario.take_profit_2 === 'number' && Number.isFinite(scenario.take_profit_2)
-      ? Math.abs(scenario.take_profit_2 - entry)
-      : 50;
-  const tp2Points = Math.min(50, Math.max(40, raw));
   const direction = side === 'BUY' ? 1 : -1;
   return {
-    stopLoss: entry - direction * 20,
-    takeProfit1: entry + direction * 20,
-    takeProfit2: entry + direction * tp2Points,
-    riskReward: tp2Points / 20,
+    stopLoss: entry - direction * 15,
+    takeProfit1: entry + direction * 30,
+    takeProfit2: entry + direction * 45,
+    riskReward: 3,
   };
 }
 
@@ -263,10 +258,10 @@ const ScenarioTile: React.FC<{ scenario: Scenario; role: ScenarioRole }> = ({
 
       <div className="grid grid-cols-2 gap-2 font-mono">
         <Level label="Entry" value={price(scenario.entry)} valueClass="text-white" />
-        <Level label="SL (20)" value={price(zone?.stopLoss)} valueClass="text-rose-400" />
-        <Level label="TP1 (20)" value={price(zone?.takeProfit1)} valueClass="text-emerald-400" />
+        <Level label="SL (15)" value={price(zone?.stopLoss)} valueClass="text-rose-400" />
+        <Level label="TP1 (30)" value={price(zone?.takeProfit1)} valueClass="text-emerald-400" />
         <Level
-          label="TP2 (40–50)"
+          label="TP2 (45)"
           value={price(zone?.takeProfit2)}
           valueClass="text-emerald-300"
         />

@@ -76,6 +76,45 @@ test('closed R mirrors Rust pnl::closed_r', () => {
   );
 });
 
+test('actual exit fills override target R in closed R mirror', () => {
+  assert.equal(
+    closedRMultiple(makeSignal({ status: 'Target1Closed', exit_price: 108 })),
+    1.6,
+  );
+  assert.equal(
+    closedRMultiple(
+      makeSignal({
+        signal_type: 'SELL',
+        entry_price: 100,
+        stop_loss: 105,
+        take_profit_1: 90,
+        take_profit_2: 85,
+        status: 'Target1Closed',
+        exit_price: 92,
+      }),
+    ),
+    1.6,
+  );
+  assert.equal(
+    closedRMultiple(makeSignal({ status: 'StopLossHit', exit_price: 93 })),
+    -1.4,
+  );
+  assert.equal(
+    closedRMultiple(
+      makeSignal({
+        signal_type: 'SELL',
+        entry_price: 100,
+        stop_loss: 105,
+        take_profit_1: 90,
+        take_profit_2: 85,
+        status: 'StopLossHit',
+        exit_price: 107,
+      }),
+    ),
+    -1.4,
+  );
+});
+
 test('single TP detection and labels', () => {
   const single = makeSignal({ take_profit_1: 110, take_profit_2: 110, status: 'Target1Closed' });
   assert.equal(isSingleTpSignal(single), true);
