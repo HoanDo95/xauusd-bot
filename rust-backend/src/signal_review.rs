@@ -59,6 +59,7 @@ pub struct AiSignalReview {
     pub model: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct ReviewSettings {
     pub(crate) api_key: String,
     pub(crate) api_base: String,
@@ -684,7 +685,7 @@ fn fallback_model(primary: &str, configured: Option<&str>) -> Option<String> {
 /// key. On HTTP 429 the primary model is retried with a short backoff, then the
 /// fallback model is tried so an exhausted primary quota does not take AI
 /// Decision / Entry Check down.
-pub(crate) async fn post_ai_chat_completion(
+pub(crate) async fn post_opencode_chat_completion(
     settings: &ReviewSettings,
     system_prompt: &str,
     prompt: &str,
@@ -842,16 +843,12 @@ pub async fn review_signal(
         return None;
     }
 
-    let settings = resolve_review_settings(
-        &std::env::var("OPENCODE_GO_API_KEY").unwrap_or_default(),
-        &std::env::var("OPENCODE_GO_BASE_URL").unwrap_or_default(),
-        &std::env::var("AI_SIGNAL_REVIEW_MODEL").unwrap_or_default(),
-    )?;
+    let chain = crate::ai_providers::resolve_ai_chain()?;
 
     let now = Utc::now();
     let prompt = build_review_prompt(candidate, context, macro_flow, events, now, config);
-    let (content, model_used) = post_ai_chat_completion(
-        &settings,
+    let completion = crate::ai_providers::complete(
+        &chain,
         "You are the independent Chief Risk Officer for an XAU/USD signal bot. You can only approve, veto (STANDBY) or contradict a candidate. Return pure valid JSON only, with no markdown wrapping.",
         &prompt,
         &review_session_id(now),
@@ -860,7 +857,8 @@ pub async fn review_signal(
     )
     .await?;
 
-    let mut review = parse_review_content(&content, "opencode_go", &model_used);
+    let mut review =
+        parse_review_content(&completion.content, &completion.provider, &completion.model);
     if let Some(review) = review.as_mut() {
         apply_candidate_rsi_fallback(review, candidate);
         apply_macro_flow_fallback(review, candidate, macro_flow);

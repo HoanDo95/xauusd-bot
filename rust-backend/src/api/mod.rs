@@ -27,6 +27,7 @@ use tracing::warn;
 
 mod action;
 mod ai;
+mod ai_benchmark;
 mod config;
 mod daily_signal_preview;
 mod divergence;
@@ -58,6 +59,7 @@ mod workflow;
 
 use action::get_action_view;
 use ai::ai_review_signal;
+use ai_benchmark::ai_benchmark;
 use config::{calculate_lot, get_config, update_config};
 use daily_signal_preview::get_daily_signal_preview;
 use divergence::get_divergence_alerts;
@@ -300,6 +302,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/ai/review-signal", post(ai_review_signal))
         // AI Entry Check thủ công: AI decision + entry plan tham khảo, không signal/quota/Telegram
         .route("/api/ai/entry-check", post(entry_check))
+        .route("/api/ai/benchmark", post(ai_benchmark))
         // Cảnh báo phân kỳ RSI độc lập (advisory, không phải entry, không tiêu hao quota)
         .route("/api/divergence-alerts", get(get_divergence_alerts))
         // Preview read-only: không gửi Telegram, không lưu tín hiệu, không tiêu hao quota

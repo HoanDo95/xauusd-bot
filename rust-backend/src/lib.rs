@@ -2,6 +2,7 @@
 
 pub mod action_alerts;
 pub mod ai_decision;
+pub mod ai_providers;
 pub mod analyzer;
 pub mod api;
 pub mod config_guard;

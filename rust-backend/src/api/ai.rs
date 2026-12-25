@@ -101,7 +101,7 @@ pub(super) async fn ai_review_signal(
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
                 "status": "unavailable",
-                "message": "AI risk review unavailable (thiếu OPENCODE_GO_API_KEY, timeout hoặc phản hồi không hợp lệ)."
+                "message": "AI risk review unavailable (không provider nào trong AI_PROVIDERS dùng được, timeout hoặc phản hồi không hợp lệ)."
             })),
         ),
     }

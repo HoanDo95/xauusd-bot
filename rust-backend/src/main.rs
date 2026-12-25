@@ -117,6 +117,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if config.telegram_bot_token.trim().is_empty() {
         warn!("🔐 Telegram token chưa cấu hình — dashboard sẽ không gửi được alert.");
     }
+    info!(
+        "🤖 AI providers (thứ tự fallback): {}",
+        gold_signal_bot::ai_providers::describe_ai_chain()
+    );
     let webhook_passphrase = config.webhook_passphrase.trim();
     if webhook_passphrase.is_empty() {
         warn!(

@@ -1,6 +1,6 @@
 use super::{attach_rsi_snapshot, persist_state, round2, AppState};
 use crate::analyzer::GoldMarketAnalyzer;
-use crate::models::{BotConfig, Candle};
+use crate::models::{BotConfig, Candle, Signal};
 use crate::rsi::rsi_snapshot;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use chrono::Utc;
@@ -20,7 +20,49 @@ pub(super) async fn simulate_setup(
     State(state): State<AppState>,
     Json(payload): Json<SimulateSetupRequest>,
 ) -> impl IntoResponse {
+    let (new_candle, detected_signal) = build_simulated_signal(&state, &payload.setup_type).await;
+    if let Some(mut signal) = detected_signal {
+        let telegram = state.telegram.read().await.clone();
+        if let Ok(msg_id) = telegram.send_signal_alert(&signal).await {
+            signal.telegram_message_id = Some(msg_id);
+        }
+
+        state.signals.write().await.insert(0, signal.clone());
+        if let Err(err) = persist_state(&state).await {
+            warn!("⚠️ Không lưu được simulated signal: {}", err);
+        }
+
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "status": "signal_triggered",
+                "is_simulated": true,
+                "candle": new_candle,
+                "signal": signal
+            })),
+        );
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "candle_added",
+            "is_simulated": true,
+            "candle": new_candle,
+            "message": "Đã phân tích setup trên snapshot tạm. Chưa hội tụ đủ điều kiện Pinbar + Volume tại vùng cản."
+        })),
+    )
+}
+
+/// Build a simulated setup candle on a local snapshot and run the analyzer.
+/// Never touches `state.candles`. Returns the fake candle and the detected
+/// signal (marked `is_simulated`, RSI attached), if the setup produced one.
+pub(super) async fn build_simulated_signal(
+    state: &AppState,
+    setup_type: &str,
+) -> (Candle, Option<Signal>) {
     let config = state.config.read().await.clone();
+
     let mut candles_snapshot = state.candles.read().await.clone();
     let now_ms = Utc::now().timestamp_millis();
 
@@ -37,7 +79,7 @@ pub(super) async fn simulate_setup(
         2.5,
     );
 
-    let setup_type = payload.setup_type.to_uppercase();
+    let setup_type = setup_type.to_uppercase();
     let new_candle = match setup_type.as_str() {
         "BUY_PINBAR" => {
             // Chọn hỗ trợ gần giá live nhất trong ±20$ để kịch bản test thực tế,
@@ -127,7 +169,7 @@ pub(super) async fn simulate_setup(
         now_ms,
     );
 
-    if let Some(mut signal) = detected_signal {
+    let detected_signal = detected_signal.map(|mut signal| {
         signal.is_simulated = true;
         let rsi = rsi_snapshot(
             &candles_snapshot,
@@ -141,35 +183,7 @@ pub(super) async fn simulate_setup(
         signal.price_action_notes = format!("[SIMULATION] {}", signal.price_action_notes);
         signal.full_rationale =
             format!("[SIMULATION - KHÔNG TÍNH QUOTA] {}", signal.full_rationale);
-
-        let telegram = state.telegram.read().await.clone();
-        if let Ok(msg_id) = telegram.send_signal_alert(&signal).await {
-            signal.telegram_message_id = Some(msg_id);
-        }
-
-        state.signals.write().await.insert(0, signal.clone());
-        if let Err(err) = persist_state(&state).await {
-            warn!("⚠️ Không lưu được simulated signal: {}", err);
-        }
-
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "status": "signal_triggered",
-                "is_simulated": true,
-                "candle": new_candle,
-                "signal": signal
-            })),
-        );
-    }
-
-    (
-        StatusCode::OK,
-        Json(json!({
-            "status": "candle_added",
-            "is_simulated": true,
-            "candle": new_candle,
-            "message": "Đã phân tích setup trên snapshot tạm. Chưa hội tụ đủ điều kiện Pinbar + Volume tại vùng cản."
-        })),
-    )
+        signal
+    });
+    (new_candle, detected_signal)
 }

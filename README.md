@@ -141,6 +141,41 @@ H1/H4 900s, D1 3600s). Set `OANDA_API_TOKEN` and `OANDA_ENV=practice` (default)
 or `live`. If OANDA is unavailable, the feed falls back to TwelveData when its
 key exists, then Binance PAXG.
 
+### AI provider chain (switch and fallback)
+
+Every AI call used for signals — AI Decision, AI Risk Officer, Market
+Strategist and News Impact Analyst — goes through `rust-backend/src/ai_providers.rs`.
+`AI_PROVIDERS` lists providers in order; the first one that answers wins, the
+rest are fallbacks:
+
+```env
+AI_PROVIDERS="claude_cli:claude-sonnet-5-5,codex_cli:gpt-6.3-astra,antigravity_cli,opencode_go"
+```
+
+| Entry | Calls | Auth |
+|---|---|---|
+| `claude_cli[:model]` | `claude -p --output-format json` (tools off) | logged-in Claude Code CLI |
+| `codex_cli[:model]` | `codex exec -s read-only --ephemeral` | logged-in Codex CLI |
+| `antigravity_cli[:model]` | `agy -p --output-format json` | logged-in Antigravity CLI |
+| `opencode_go[:model]` | OpenCode Go HTTP (429 retry + fallback model) | `OPENCODE_GO_API_KEY` |
+
+- Switch provider or model by editing the list and restarting the bot. Empty
+  `AI_PROVIDERS` keeps the old `opencode_go`-only behaviour; `opencode_go` is
+  skipped when its key is missing.
+- CLI providers need the CLI installed on `PATH` (or `CLAUDE_CLI_PATH`,
+  `CODEX_CLI_PATH`, `ANTIGRAVITY_CLI_PATH`) and signed in on the machine that
+  runs the bot. They run in an empty temp folder and are asked for JSON only.
+- Timeouts: `AI_CLI_TIMEOUT_SECS` (default 60) per CLI call,
+  `AI_CHAIN_BUDGET_SECS` (default 150) for the whole chain. A provider that
+  fails is skipped for `AI_PROVIDER_COOLDOWN_SECS` (default 300) unless every
+  provider is cooling down. `CODEX_CLI_REASONING_EFFORT` defaults to `low`.
+- The startup log shows the resolved chain
+  (`🤖 AI providers (thứ tự fallback): ...`) and each answer logs which
+  provider replied. The `provider`/`model` fields of AI decisions record it too.
+- Measured on Windows: Claude haiku ~2 s, Codex `gpt-6.3-astra` (low) ~7 s,
+  Antigravity default model ~7 s for a short prompt.
+- The 07:00 macro report keeps its own `AI_PROVIDER` setting below.
+
 ### Optional AI macro report
 
 AI is **optional** and only decorates the once-a-day (07:00) macro report. Core

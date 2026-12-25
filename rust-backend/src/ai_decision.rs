@@ -12,8 +12,8 @@ use crate::rsi::RsiSnapshot;
 use crate::scenarios::ScenarioResponse;
 use crate::signal_review::{
     format_metric_value, format_rsi_value, format_timeframe_context, normalize_json_content,
-    normalize_macro_flow_alignment, optional_string, post_ai_chat_completion,
-    resolve_review_settings, review_min_confidence, review_session_id, truncate_chars,
+    normalize_macro_flow_alignment, optional_string, review_min_confidence, review_session_id,
+    truncate_chars,
 };
 use crate::volume_delta::DeltaSnapshot;
 use chrono::{DateTime, Duration, Utc};
@@ -578,10 +578,10 @@ pub fn decision_blocks_or_approves(
     )
 }
 
-/// Call OpenCode Go for a full BUY/SELL/STANDBY decision.
+/// Ask the AI provider chain (`AI_PROVIDERS`) for a full BUY/SELL/STANDBY decision.
 ///
-/// Returns None when DECISION mode is disabled, `OPENCODE_GO_API_KEY` is missing,
-/// the provider errors/times out, or the response is malformed. In DECISION mode
+/// Returns None when DECISION mode is disabled, no provider in `AI_PROVIDERS` is
+/// usable, every provider errors/times out, or the response is malformed. In DECISION mode
 /// callers must treat None as fail-closed: no trade signal.
 #[allow(clippy::too_many_arguments)]
 pub async fn review_market_decision(
@@ -598,18 +598,33 @@ pub async fn review_market_decision(
         return None;
     }
 
-    let settings = resolve_review_settings(
-        &std::env::var("OPENCODE_GO_API_KEY").unwrap_or_default(),
-        &std::env::var("OPENCODE_GO_BASE_URL").unwrap_or_default(),
-        &std::env::var("AI_SIGNAL_REVIEW_MODEL").unwrap_or_default(),
-    )?;
+    let chain = crate::ai_providers::resolve_ai_chain()?;
+    decide_with_chain(
+        &chain, candidate, context, macro_flow, scenarios, rsi, delta, events, config,
+    )
+    .await
+}
 
+/// Run the AI decision on a given provider chain (no mode check). Used by
+/// [`review_market_decision`] and by the per-provider benchmark.
+#[allow(clippy::too_many_arguments)]
+pub async fn decide_with_chain(
+    chain: &crate::ai_providers::AiChain,
+    candidate: Option<&Signal>,
+    context: Option<&MarketContext>,
+    macro_flow: Option<&MacroFlowSnapshot>,
+    scenarios: Option<&ScenarioResponse>,
+    rsi: Option<&RsiSnapshot>,
+    delta: Option<&DeltaSnapshot>,
+    events: &[EconomicEvent],
+    config: &BotConfig,
+) -> Option<AiDecision> {
     let now = Utc::now();
     let prompt = build_decision_prompt(
         candidate, context, macro_flow, scenarios, rsi, delta, events, now, config,
     );
-    let (content, model_used) = post_ai_chat_completion(
-        &settings,
+    let completion = crate::ai_providers::complete(
+        chain,
         "You are the Chief Market Analyst for an XAU/USD signal bot. Decide BUY, SELL or STANDBY from the supplied brief. Never invent prices or change live SL/TP. Return pure valid JSON only, with no markdown wrapping.",
         &prompt,
         &review_session_id(now),
@@ -618,7 +633,8 @@ pub async fn review_market_decision(
     )
     .await?;
 
-    let decision = parse_decision_content(&content, "opencode_go", &model_used);
+    let decision =
+        parse_decision_content(&completion.content, &completion.provider, &completion.model);
     match decision.as_ref() {
         Some(decision) => info!(
             "🧠 [AI Decision] action={} confidence={:.2} scenario={} model={} macro_alignment={}",

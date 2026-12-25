@@ -10,10 +10,7 @@
 use crate::news_impact::{
     EventClass, GoldRelevance, HawkishDovish, Lean, NewsAiView, NewsImpactRecord,
 };
-use crate::signal_review::{
-    normalize_json_content, post_ai_chat_completion, resolve_review_settings, review_session_id,
-    truncate_chars,
-};
+use crate::signal_review::{normalize_json_content, review_session_id, truncate_chars};
 use chrono::Utc;
 use serde_json::Value;
 use tracing::{info, warn};
@@ -199,15 +196,11 @@ pub(crate) fn parse_news_ai_content(content: &str, model: &str) -> Option<NewsAi
 /// Call the AI analyst for one record. Caller owns eligibility/cost gating.
 pub async fn analyze_news_impact(record: &NewsImpactRecord) -> Option<NewsAiView> {
     record.actual.as_ref()?;
-    let settings = resolve_review_settings(
-        &std::env::var("OPENCODE_GO_API_KEY").unwrap_or_default(),
-        &std::env::var("OPENCODE_GO_BASE_URL").unwrap_or_default(),
-        &std::env::var("AI_SIGNAL_REVIEW_MODEL").unwrap_or_default(),
-    )?;
+    let chain = crate::ai_providers::resolve_ai_chain()?;
 
     let prompt = build_news_analyst_prompt(record);
-    let (content, model_used) = post_ai_chat_completion(
-        &settings,
+    let completion = crate::ai_providers::complete(
+        &chain,
         NEWS_ANALYST_SYSTEM_PROMPT,
         &prompt,
         &review_session_id(Utc::now()),
@@ -216,7 +209,7 @@ pub async fn analyze_news_impact(record: &NewsImpactRecord) -> Option<NewsAiView
     )
     .await?;
 
-    match parse_news_ai_content(&content, &model_used) {
+    match parse_news_ai_content(&completion.content, &completion.model) {
         Some(view) => {
             info!(
                 "📰 [News Impact] {} → {} {}% (model={})",
@@ -231,7 +224,7 @@ pub async fn analyze_news_impact(record: &NewsImpactRecord) -> Option<NewsAiView
             warn!(
                 "⚠️ [News Impact] Phản hồi AI không hợp lệ cho {} — bỏ qua. Snippet: {}",
                 record.event_id,
-                truncate_chars(&content, 200)
+                truncate_chars(&completion.content, 200)
             );
             None
         }

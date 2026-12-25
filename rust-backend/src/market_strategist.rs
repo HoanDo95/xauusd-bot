@@ -10,8 +10,7 @@ use crate::market_view::MarketScore;
 use crate::models::Candle;
 use crate::scenarios::{is_reference_only_scenario, Scenario, ScenarioResponse};
 use crate::signal_review::{
-    normalize_json_content, post_ai_chat_completion, resolve_review_settings, review_session_id,
-    truncate_chars, truncate_sentences,
+    normalize_json_content, review_session_id, truncate_chars, truncate_sentences,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -345,11 +344,7 @@ pub async fn review_market_strategist(
     volume_ratio: Option<f64>,
     score: Option<&MarketScore>,
 ) -> Option<StrategistView> {
-    let settings = resolve_review_settings(
-        &std::env::var("OPENCODE_GO_API_KEY").unwrap_or_default(),
-        &std::env::var("OPENCODE_GO_BASE_URL").unwrap_or_default(),
-        &std::env::var("AI_SIGNAL_REVIEW_MODEL").unwrap_or_default(),
-    )?;
+    let chain = crate::ai_providers::resolve_ai_chain()?;
     let prompt = build_strategist_prompt(
         scenarios,
         context,
@@ -360,8 +355,8 @@ pub async fn review_market_strategist(
         volume_ratio,
         score,
     );
-    let (content, model_used) = post_ai_chat_completion(
-        &settings,
+    let completion = crate::ai_providers::complete(
+        &chain,
         STRATEGIST_SYSTEM_PROMPT,
         &prompt,
         &review_session_id(Utc::now()),
@@ -369,7 +364,7 @@ pub async fn review_market_strategist(
         "Market Strategist",
     )
     .await?;
-    let view = parse_strategist_content(&content, scenarios, &model_used);
+    let view = parse_strategist_content(&completion.content, scenarios, &completion.model);
     if view.is_none() {
         warn!("⚠️ [Market Strategist] Phản hồi không hợp lệ — dùng deterministic view.");
     }
