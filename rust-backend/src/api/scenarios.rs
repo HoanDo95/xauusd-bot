@@ -127,16 +127,29 @@ pub(crate) async fn current_scenarios(state: &AppState) -> ScenarioResponse {
 pub(crate) async fn preview_scenarios_from_latest(state: &AppState) -> ScenarioResponse {
     let config = state.config.read().await.clone();
     let candles = state.candles.read().await.clone();
+    let mut response = latest_scenarios(state, &config, &candles, Utc::now()).await;
+    response
+        .warnings
+        .push("PREVIEW_LATEST_DATA — không phải Daily View đã gửi.".to_string());
+    response
+}
+
+/// Build from a caller's candle snapshot without reading or replacing the frozen slot.
+pub(super) async fn latest_scenarios(
+    state: &AppState,
+    config: &crate::models::BotConfig,
+    candles: &[crate::models::Candle],
+    now: chrono::DateTime<Utc>,
+) -> ScenarioResponse {
     let context = state.market_context.read().await.clone();
     let macro_flow = state.macro_flow.read().await.clone();
     let data_source = state.active_data_source.read().await.clone();
     let volume_source = state.active_volume_source.read().await.clone();
-    let now = Utc::now();
     let start = candles.len().saturating_sub(300);
     let window = &candles[start..];
     let mut response = build_scenarios(
         window,
-        &config,
+        config,
         window.last().map(|candle| candle.close),
         context.as_ref(),
         macro_flow.as_ref(),
@@ -145,9 +158,6 @@ pub(crate) async fn preview_scenarios_from_latest(state: &AppState) -> ScenarioR
         now.timestamp_millis(),
     );
     response.generated_at = now.to_rfc3339();
-    response
-        .warnings
-        .push("PREVIEW_LATEST_DATA — không phải Daily View đã gửi.".to_string());
     response
 }
 

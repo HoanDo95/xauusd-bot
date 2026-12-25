@@ -147,3 +147,73 @@ pub(super) async fn send_signal_telegram(
         }
     }
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionRequest {
+    #[serde(default = "default_session")]
+    session: crate::session_alerts::TradingSession,
+}
+
+fn default_session() -> crate::session_alerts::TradingSession {
+    crate::session_alerts::TradingSession::NewYork
+}
+
+pub(super) async fn send_session_alert(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    use crate::session_alerts::{send_manual, DispatchError};
+    let session = if body.is_empty() {
+        default_session()
+    } else {
+        match serde_json::from_slice::<SessionRequest>(&body) {
+            Ok(request) => request.session,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":"Expected MORNING, LONDON or NEW_YORK"})),
+                )
+            }
+        }
+    };
+    // Complete recording even if the HTTP caller disconnects during delivery.
+    match tokio::spawn(async move { send_manual(&state, session).await }).await {
+        Ok(Ok((key, id))) => (
+            StatusCode::OK,
+            Json(json!({"status":"sent","messageId":id,"session":session.code(),"key":key})),
+        ),
+        Ok(Err(DispatchError::Conflict(reason))) => {
+            (StatusCode::CONFLICT, Json(json!({"error":reason})))
+        }
+        Ok(Err(DispatchError::Telegram)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error":"Telegram delivery failed"})),
+        ),
+        Ok(Err(DispatchError::Persistence(id))) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":"Sent but state save failed. Do not resend.","messageId":id})),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":"Delivery status unknown"})),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod session_request_tests {
+    use super::SessionRequest;
+
+    #[test]
+    fn defaults_to_new_york_and_accepts_only_known_sessions() {
+        let parse =
+            |body: &str| serde_json::from_str::<SessionRequest>(body).map(|r| r.session.code());
+        assert_eq!(parse("{}").unwrap(), "NEW_YORK");
+        for code in ["MORNING", "LONDON", "NEW_YORK"] {
+            assert_eq!(parse(&format!(r#"{{"session":"{code}"}}"#)).unwrap(), code);
+        }
+        assert!(parse(r#"{"session":"NYSE"}"#).is_err());
+        assert!(parse(r#"{"sesion":"LONDON"}"#).is_err());
+    }
+}

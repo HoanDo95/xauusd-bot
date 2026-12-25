@@ -2,6 +2,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::HeaderValue;
 use gold_signal_bot::api::{create_router, AppState};
 use gold_signal_bot::daily_plan::DailyPlanStore;
+use gold_signal_bot::divergence_alerts::{load_last_sent, LAST_SENT_PATH};
 use gold_signal_bot::macro_flow;
 use gold_signal_bot::market_feed::MarketDataFeed;
 use gold_signal_bot::news_filter::{NewsFilterConfig, NewsFilterService};
@@ -74,6 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(8080);
     let env_bot_token = std::env::var("TELEGRAM_BOT_TOKEN").unwrap_or_default();
     let env_chat_id = std::env::var("TELEGRAM_CHAT_ID").unwrap_or_default();
+    let env_alert_chat_ids = std::env::var("TELEGRAM_ALERT_CHAT_IDS").unwrap_or_default();
     let env_webhook_passphrase = std::env::var("WEBHOOK_PASSPHRASE").unwrap_or_default();
 
     // 2. Nạp trạng thái bền vững từ data/bot_state.json
@@ -98,6 +100,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if config.telegram_chat_id.trim().is_empty() {
         config.telegram_chat_id = env_chat_id.clone();
+    }
+    // Scalp/alert channels (Daily signal, News Impact). Dashboard value wins;
+    // the env value only fills an empty config, like TELEGRAM_CHAT_ID.
+    if config.telegram_alert_chat_ids.trim().is_empty() {
+        config.telegram_alert_chat_ids = env_alert_chat_ids.trim().to_string();
     }
     if config.webhook_passphrase.trim().is_empty() {
         config.webhook_passphrase = env_webhook_passphrase;
@@ -226,6 +233,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 5. Khởi tạo Shared State
     let notification_store =
         Arc::new(gold_signal_bot::notifications::NotificationStore::from_env());
+    if notification_store.telegram_delivery_enabled() {
+        info!("📨 Kênh thông báo: Telegram + Dashboard.");
+    } else {
+        warn!("📭 Kênh thông báo: chỉ Dashboard — đặt TELEGRAM_DELIVERY_ENABLED=true để gửi Telegram.");
+    }
     let telegram_notifier = TelegramNotifier::new(
         config.telegram_bot_token.clone(),
         config.telegram_chat_id.clone(),
@@ -260,7 +272,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         last_scan_at: Arc::new(RwLock::new(None)),
         spot_basis_at: Arc::new(RwLock::new(initial_spot_basis.map(|_| chrono::Utc::now()))),
         divergence_alerts: Arc::new(RwLock::new(Vec::new())),
-        divergence_last_sent: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        divergence_last_sent: Arc::new(RwLock::new(load_last_sent(
+            LAST_SENT_PATH.as_ref(),
+            chrono::Utc::now(),
+        ))),
         action_trigger_last_sent: Arc::new(RwLock::new(persisted.action_watch_last_sent)),
         active_watch_setup: Arc::new(RwLock::new(persisted.active_watch_setup)),
         setup_alerts: Arc::new(RwLock::new(persisted.setup_alerts)),

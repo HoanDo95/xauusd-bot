@@ -2,8 +2,8 @@
 //!
 //! This module is intentionally independent from the trade-signal pipeline:
 //! it never consumes the daily Sniper quota, never inserts into `signals`, and
-//! never touches entry/SL/TP logic. Alerts are advisory momentum warnings only
-//! and are kept in memory (not persisted to disk).
+//! never touches entry/SL/TP logic. Advisory alerts stay in memory for the
+//! dashboard. Only their cooldown timestamps are persisted across restarts.
 
 use crate::api::AppState;
 use crate::models::Timeframe;
@@ -11,9 +11,11 @@ use crate::rsi::{
     divergence_bias_label, divergence_kind_label, divergence_label, rsi_snapshot, DivergenceDetail,
     RsiDivergence,
 };
-use crate::storage::PersistentStore;
+use crate::storage::{write_atomic_durable, PersistentStore};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::Path;
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -21,6 +23,54 @@ use tracing::{info, warn};
 pub const MAX_DIVERGENCE_ALERTS: usize = 50;
 /// Worker polling cadence.
 const DIVERGENCE_INTERVAL_SECS: u64 = 60;
+pub const LAST_SENT_PATH: &str = "data/divergence_last_sent.json";
+
+type LastSent = HashMap<String, DateTime<Utc>>;
+
+pub fn load_last_sent(path: &Path, now: DateTime<Utc>) -> LastSent {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return LastSent::new(),
+        Err(err) => {
+            warn!("[Divergence] Cannot read {}: {err}", path.display());
+            return LastSent::new();
+        }
+    };
+    match serde_json::from_slice::<LastSent>(&bytes) {
+        Ok(mut sent) => {
+            let cutoff = now - chrono::Duration::days(7);
+            sent.retain(|_, at| *at >= cutoff);
+            sent
+        }
+        Err(err) => {
+            warn!("[Divergence] Invalid {}: {err}", path.display());
+            LastSent::new()
+        }
+    }
+}
+
+fn save_last_sent(path: &Path, sent: &LastSent) -> std::io::Result<()> {
+    write_atomic_durable(path, &serde_json::to_vec(sent)?)
+}
+
+// Serialize snapshots in send order without waiting for disk I/O in the alert loop.
+fn spawn_cooldown_writer() -> tokio::sync::mpsc::UnboundedSender<LastSent> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(sent) = rx.recv().await {
+            match tokio::task::spawn_blocking(move || {
+                save_last_sent(Path::new(LAST_SENT_PATH), &sent)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => warn!("[Divergence] Cannot save {LAST_SENT_PATH}: {err}"),
+                Err(err) => warn!("[Divergence] Cooldown writer failed: {err}"),
+            }
+        }
+    });
+    tx
+}
 
 /// One RSI/price divergence alert. Advisory only — no entry, SL or TP.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -337,6 +387,7 @@ fn context_candle_is_fresh(
 /// H1/H4 reuse the RSI snapshots already attached to `state.market_context`.
 pub fn spawn_divergence_worker(state: AppState) {
     tokio::spawn(async move {
+        let cooldown_writer = spawn_cooldown_writer();
         info!(
             "📐 [Divergence Alerts] Worker cảnh báo phân kỳ RSI M15/H1/H4 đã khởi chạy (chu kỳ {} giây)...",
             DIVERGENCE_INTERVAL_SECS
@@ -502,11 +553,14 @@ pub fn spawn_divergence_worker(state: AppState) {
                             "🔔 [Divergence] {} {} · RSI {:.1} · giá {:.2} · msg_id={}",
                             alert.timeframe, alert.variant, alert.rsi, alert.price, msg_id
                         );
-                        state
-                            .divergence_last_sent
-                            .write()
-                            .await
-                            .insert(key, alert.detected_at);
+                        let snapshot = {
+                            let mut sent = state.divergence_last_sent.write().await;
+                            sent.insert(key, alert.detected_at);
+                            sent.clone()
+                        };
+                        if cooldown_writer.send(snapshot).is_err() {
+                            warn!("[Divergence] Cooldown writer unavailable");
+                        }
                         let mut alerts = state.divergence_alerts.write().await;
                         alerts.insert(0, alert);
                         alerts.truncate(MAX_DIVERGENCE_ALERTS);
@@ -527,6 +581,69 @@ pub fn spawn_divergence_worker(state: AppState) {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    fn with_temp_store(label: &str, test: impl FnOnce(&Path)) {
+        let dir = std::env::temp_dir().join(format!(
+            "divergence-{label}-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("divergence_last_sent.json");
+        test(&path);
+        if path.exists() {
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn cooldown_survives_restart() {
+        with_temp_store("restart", |path| {
+            let now = fixed_now();
+            let mut sent = LastSent::from([("H1:Bearish".into(), now)]);
+            save_last_sent(path, &sent).unwrap();
+            sent.insert("H4:HiddenBullish".into(), now);
+            save_last_sent(path, &sent).unwrap();
+            let restart = now + chrono::Duration::minutes(10);
+            let loaded = load_last_sent(path, restart);
+            assert_eq!(loaded, sent);
+            assert!(!should_alert(
+                true,
+                true,
+                loaded.get("H1:Bearish").copied(),
+                60,
+                restart
+            ));
+        });
+    }
+
+    #[test]
+    fn missing_cooldown_file_starts_empty() {
+        with_temp_store("missing", |path| {
+            assert!(load_last_sent(path, fixed_now()).is_empty())
+        });
+    }
+
+    #[test]
+    fn corrupt_cooldown_file_starts_empty() {
+        with_temp_store("corrupt", |path| {
+            std::fs::write(path, b"{broken").unwrap();
+            assert!(load_last_sent(path, fixed_now()).is_empty());
+        });
+    }
+
+    #[test]
+    fn load_drops_only_cooldowns_older_than_seven_days() {
+        with_temp_store("expiry", |path| {
+            let cutoff = fixed_now() - chrono::Duration::days(7);
+            let kept = LastSent::from([("M15:HiddenBearish".into(), cutoff)]);
+            let mut sent = kept.clone();
+            sent.insert("H1:Bearish".into(), cutoff - chrono::Duration::seconds(1));
+            save_last_sent(path, &sent).unwrap();
+            assert_eq!(load_last_sent(path, fixed_now()), kept);
+        });
+    }
 
     fn fixed_now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 12, 12, 0, 0)

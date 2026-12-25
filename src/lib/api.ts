@@ -721,6 +721,8 @@ export interface NotificationListResponse {
   items: NotificationRecord[];
   total: number;
   unread: NotificationUnread;
+  /** True when alerts are also sent to Telegram. */
+  telegram_delivery?: boolean;
 }
 
 /** GET /api/notifications — persistent dashboard notification center archive. */

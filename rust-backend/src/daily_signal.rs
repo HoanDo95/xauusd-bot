@@ -484,7 +484,7 @@ async fn send_daily_signal(
     let extra_chat_ids = crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
     let telegram = state.telegram.read().await.clone();
     if !crate::telegram::should_attempt_delivery(
-        telegram.dashboard_mode(),
+        telegram.has_dashboard(),
         true,
         extra_chat_ids.len(),
     ) {

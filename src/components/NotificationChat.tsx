@@ -141,12 +141,14 @@ export const NotificationChat: React.FC<Props> = ({ className }) => {
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState('all');
   const [unreadOnly, setUnreadOnly] = useState(false);
+  const [telegramOn, setTelegramOn] = useState(false);
 
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
       const res = await fetchNotifications({ limit: 500 });
       setItems(res.items);
+      setTelegramOn(res.telegram_delivery === true);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -362,7 +364,7 @@ export const NotificationChat: React.FC<Props> = ({ className }) => {
             </label>
           </div>
           <div className="flex items-center justify-between text-[10px] font-mono text-neutral-500">
-            <span>Dashboard-only · Telegram off</span>
+            <span>{telegramOn ? 'Dashboard + Telegram' : 'Dashboard-only · Telegram off'}</span>
             <button
               type="button"
               disabled={busy || unreadCount(activeChat.id) === 0}

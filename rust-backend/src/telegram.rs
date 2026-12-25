@@ -22,9 +22,12 @@ use tracing::{error, info};
 /// Soft cap for the reference-scenario Telegram message (Telegram hard limit is 4096).
 const MAX_SCENARIO_MESSAGE_CHARS: usize = 3500;
 
+const TELEGRAM_API_BASE: &str = "https://api.telegram.org";
+
 #[derive(Clone)]
 pub struct TelegramNotifier {
     client: Client,
+    api_base: String,
     bot_token: String,
     chat_id: String,
     notifications: Option<Arc<NotificationStore>>,
@@ -155,20 +158,35 @@ impl TelegramNotifier {
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
                 .unwrap_or_default(),
+            api_base: TELEGRAM_API_BASE.to_string(),
             bot_token,
             chat_id,
             notifications: None,
         }
     }
 
-    /// Attach a dashboard notification store. When present the notifier runs in
-    /// dashboard-only mode and never performs any Telegram network call.
+    fn api_url(&self, method: &str) -> String {
+        format!("{}/bot{}/{method}", self.api_base, self.bot_token)
+    }
+
+    /// Attach a dashboard notification store. By default the notifier then runs
+    /// dashboard-only and never performs any Telegram network call; a store with
+    /// Telegram delivery enabled records on the dashboard *and* sends for real.
     pub fn with_notifications(mut self, store: Arc<NotificationStore>) -> Self {
         self.notifications = Some(store);
         self
     }
 
+    /// Dashboard-only: alerts are stored internally and Telegram is not called.
+    /// Without a bot token there is nothing to deliver to, even when enabled.
     pub fn dashboard_mode(&self) -> bool {
+        self.notifications.as_ref().is_some_and(|store| {
+            !store.telegram_delivery_enabled() || self.bot_token.trim().is_empty()
+        })
+    }
+
+    /// Alerts are recorded on the dashboard, with or without Telegram delivery.
+    pub fn has_dashboard(&self) -> bool {
         self.notifications.is_some()
     }
 
@@ -181,6 +199,10 @@ impl TelegramNotifier {
         }
     }
 
+    /// Dashboard-only: the record is the delivery, so a storage error is an
+    /// error. With Telegram delivery on, the record is a best-effort copy: it
+    /// never blocks the real send, and callers that retry a failed send do not
+    /// pile up identical dashboard entries.
     async fn record_dashboard(
         &self,
         channel: &str,
@@ -188,8 +210,13 @@ impl TelegramNotifier {
         text: &str,
         signal_id: Option<&str>,
     ) -> Result<(), String> {
-        if let Some(store) = &self.notifications {
+        let Some(store) = &self.notifications else {
+            return Ok(());
+        };
+        if self.dashboard_mode() {
             store.try_push(channel, category, text, signal_id).await?;
+        } else if !store.has_recent(channel, text).await {
+            store.push(channel, category, text, signal_id).await;
         }
         Ok(())
     }
@@ -208,7 +235,7 @@ impl TelegramNotifier {
             return Ok(Vec::new());
         }
 
-        let url = format!("https://api.telegram.org/bot{}/getUpdates", self.bot_token);
+        let url = self.api_url("getUpdates");
         let request = self
             .client
             .get(&url)
@@ -249,8 +276,14 @@ impl TelegramNotifier {
     /// Send one HTML-formatted message to the configured chat. Empty
     /// token/chat keeps the simulator behavior used by the rest of the bot.
     pub async fn send_html_message(&self, text: &str) -> Result<i64, String> {
+        self.record_dashboard("primary", None, text, None).await?;
+        self.deliver_html_message(text).await
+    }
+
+    /// Network half of `send_html_message`, for callers that already recorded
+    /// the alert under their own category.
+    async fn deliver_html_message(&self, text: &str) -> Result<i64, String> {
         if self.dashboard_mode() {
-            self.record_dashboard("primary", None, text, None).await?;
             return Ok(0);
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
@@ -258,7 +291,7 @@ impl TelegramNotifier {
             return Ok(1001);
         }
 
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
+        let url = self.api_url("sendMessage");
         let payload = json!({
             "chat_id": self.chat_id,
             "text": text,
@@ -295,9 +328,13 @@ impl TelegramNotifier {
     /// token. Used by the setup-alert fan-out so the primary channel and the
     /// optional secondary channel receive the same event.
     pub async fn send_html_message_to(&self, chat_id: &str, text: &str) -> Result<i64, String> {
+        let channel = self.channel_for_chat(chat_id);
+        self.record_dashboard(channel, None, text, None).await?;
+        self.deliver_html_message_to(chat_id, text).await
+    }
+
+    async fn deliver_html_message_to(&self, chat_id: &str, text: &str) -> Result<i64, String> {
         if self.dashboard_mode() {
-            let channel = self.channel_for_chat(chat_id);
-            self.record_dashboard(channel, None, text, None).await?;
             return Ok(0);
         }
         if self.bot_token.is_empty() || chat_id.trim().is_empty() {
@@ -305,7 +342,7 @@ impl TelegramNotifier {
             return Ok(1001);
         }
 
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
+        let url = self.api_url("sendMessage");
         let payload = json!({
             "chat_id": chat_id.trim(),
             "text": text,
@@ -347,7 +384,7 @@ impl TelegramNotifier {
         text: &str,
         chat_ids: &[String],
     ) -> Result<Vec<(String, i64)>, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let mut sent = Vec::new();
             let mut seen: Vec<String> = Vec::new();
             for chat_id in chat_ids {
@@ -360,8 +397,19 @@ impl TelegramNotifier {
                 self.record_dashboard(channel, None, text, None).await?;
                 sent.push((trimmed.to_string(), 0));
             }
-            return Ok(sent);
+            if self.dashboard_mode() {
+                return Ok(sent);
+            }
         }
+        self.deliver_html_message_to_chats(text, chat_ids).await
+    }
+
+    /// Network half of `send_html_message_to_chats` (no dashboard record).
+    async fn deliver_html_message_to_chats(
+        &self,
+        text: &str,
+        chat_ids: &[String],
+    ) -> Result<Vec<(String, i64)>, String> {
         if self.bot_token.is_empty() {
             info!("⚠️ [Telegram Simulator] HTML fan-out (chưa cấu hình token)");
             return Ok(Vec::new());
@@ -376,7 +424,7 @@ impl TelegramNotifier {
                 continue;
             }
             seen.push(chat_id.to_string());
-            match self.send_html_message_to(chat_id, text).await {
+            match self.deliver_html_message_to(chat_id, text).await {
                 Ok(message_id) => sent.push((chat_id.to_string(), message_id)),
                 Err(err) => errors.push(format!("{chat_id}: {err}")),
             }
@@ -403,7 +451,7 @@ impl TelegramNotifier {
         text: &str,
         extra_chat_ids: &[String],
     ) -> Result<Vec<(String, i64)>, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let mut targets: Vec<String> = Vec::new();
             if !self.chat_id.trim().is_empty() {
                 targets.push(self.chat_id.trim().to_string());
@@ -523,14 +571,16 @@ impl TelegramNotifier {
         record: &NewsImpactRecord,
         stage: &str,
     ) -> Result<i64, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let text = Self::format_news_impact_message(record, stage);
             self.record_dashboard("primary", Some("news_impact"), &text, None)
                 .await?;
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         let text = Self::format_news_impact_message(record, stage);
-        self.send_html_message(&text).await
+        self.deliver_html_message(&text).await
     }
 
     /// Send the advisory News Impact alert to an explicit chat list (scalp).
@@ -540,7 +590,7 @@ impl TelegramNotifier {
         stage: &str,
         chat_ids: &[String],
     ) -> Result<Vec<(String, i64)>, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let text = Self::format_news_impact_message(record, stage);
             if chat_ids.is_empty() {
                 self.record_dashboard("scalp", Some("news_impact"), &text, None)
@@ -553,7 +603,7 @@ impl TelegramNotifier {
             return Ok(Vec::new());
         }
         let text = Self::format_news_impact_message(record, stage);
-        self.send_html_message_to_chats(&text, chat_ids).await
+        self.deliver_html_message_to_chats(&text, chat_ids).await
     }
 
     /// Escape các ký tự đặc biệt của Telegram HTML parse mode.
@@ -756,7 +806,7 @@ impl TelegramNotifier {
         payload: &serde_json::Value,
         label: &str,
     ) -> Result<i64, String> {
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
+        let url = self.api_url("sendMessage");
         let mut last_error = String::new();
         for attempt in 0..3u32 {
             match self.client.post(&url).json(payload).send().await {
@@ -797,11 +847,13 @@ impl TelegramNotifier {
     }
 
     pub async fn send_signal_alert(&self, signal: &Signal) -> Result<i64, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let message_text = Self::format_signal_message(signal);
             self.record_dashboard("primary", Some("signal"), &message_text, Some(&signal.id))
                 .await?;
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
             let msg = "Telegram Bot Token hoặc Chat ID chưa được cấu hình!".to_string();
@@ -895,11 +947,13 @@ impl TelegramNotifier {
     /// Gửi cảnh báo phân kỳ RSI. Token/Chat trống = simulator thành công (Ok(1001)).
     /// Hàm này không đụng tới quota hay danh sách tín hiệu giao dịch.
     pub async fn send_divergence_alert(&self, alert: &DivergenceAlert) -> Result<i64, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let message_text = Self::format_divergence_message(alert);
             self.record_dashboard("primary", Some("divergence"), &message_text, None)
                 .await?;
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
             info!(
@@ -910,7 +964,7 @@ impl TelegramNotifier {
         }
 
         let message_text = Self::format_divergence_message(alert);
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
+        let url = self.api_url("sendMessage");
         let payload = json!({
             "chat_id": self.chat_id,
             "text": message_text,
@@ -1189,11 +1243,13 @@ impl TelegramNotifier {
         price: f64,
         distance: f64,
     ) -> Result<i64, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let message_text = Self::format_setup_watching_message(scenario, price, distance);
             self.record_dashboard("primary", Some("setup"), &message_text, None)
                 .await?;
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
             info!(
@@ -1204,7 +1260,7 @@ impl TelegramNotifier {
         }
 
         let message_text = Self::format_setup_watching_message(scenario, price, distance);
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
+        let url = self.api_url("sendMessage");
         let payload = json!({
             "chat_id": self.chat_id,
             "text": message_text,
@@ -1507,15 +1563,17 @@ impl TelegramNotifier {
         data_as_of: &str,
         carry_note: Option<&str>,
     ) -> Result<i64, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let message_text =
                 Self::format_daily_view_message(outlook, slot, data_as_of, carry_note);
             self.record_dashboard("primary", Some("daily_view"), &message_text, None)
                 .await?;
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         let message_text = Self::format_daily_view_message(outlook, slot, data_as_of, carry_note);
-        self.send_html_message(&message_text).await
+        self.deliver_html_message(&message_text).await
     }
 
     /// Send the daily view to the primary chat and mirror it to extra channels
@@ -1528,7 +1586,7 @@ impl TelegramNotifier {
         carry_note: Option<&str>,
         extra_chat_ids: &[String],
     ) -> Result<i64, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let message_text =
                 Self::format_daily_view_message(outlook, slot, data_as_of, carry_note);
             self.record_dashboard("primary", Some("daily_view"), &message_text, None)
@@ -1537,13 +1595,15 @@ impl TelegramNotifier {
                 self.record_dashboard("scalp", Some("daily_view"), &message_text, None)
                     .await?;
             }
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         let message_text = Self::format_daily_view_message(outlook, slot, data_as_of, carry_note);
-        let primary = self.send_html_message(&message_text).await?;
+        let primary = self.deliver_html_message(&message_text).await?;
         if daily_view_is_actionable(outlook) && !extra_chat_ids.is_empty() {
             if let Err(err) = self
-                .send_html_message_to_chats(&message_text, extra_chat_ids)
+                .deliver_html_message_to_chats(&message_text, extra_chat_ids)
                 .await
             {
                 error!("❌ Daily View mirror lỗi: {}", err);
@@ -1559,15 +1619,17 @@ impl TelegramNotifier {
         data_as_of: &str,
         carry_note: Option<&str>,
     ) -> Result<i64, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let message_text =
                 Self::format_daily_view_no_plan(slot, reason, data_as_of, carry_note);
             self.record_dashboard("primary", Some("daily_view"), &message_text, None)
                 .await?;
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         let message_text = Self::format_daily_view_no_plan(slot, reason, data_as_of, carry_note);
-        self.send_html_message(&message_text).await
+        self.deliver_html_message(&message_text).await
     }
 
     pub async fn send_action_trigger_alert(
@@ -1575,11 +1637,13 @@ impl TelegramNotifier {
         scenario: &Scenario,
         candle_close: f64,
     ) -> Result<i64, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let message_text = Self::format_action_trigger_message(scenario, candle_close);
             self.record_dashboard("primary", Some("setup"), &message_text, None)
                 .await?;
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
             info!(
@@ -1590,7 +1654,7 @@ impl TelegramNotifier {
         }
 
         let message_text = Self::format_action_trigger_message(scenario, candle_close);
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
+        let url = self.api_url("sendMessage");
         let payload = json!({
             "chat_id": self.chat_id,
             "text": message_text,
@@ -1985,11 +2049,13 @@ impl TelegramNotifier {
         events: &[EconomicEvent],
         report: &DailyMacroReport,
     ) -> Result<i64, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let message_text = Self::format_daily_plan(live_view, scenarios, events, report);
             self.record_dashboard("primary", Some("daily_plan"), &message_text, None)
                 .await?;
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
             info!("⚠️ [Telegram Simulator] Daily plan 08:00 (chưa cấu hình token/chat)");
@@ -1997,7 +2063,7 @@ impl TelegramNotifier {
         }
 
         let message_text = Self::format_daily_plan(live_view, scenarios, events, report);
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
+        let url = self.api_url("sendMessage");
         let payload = json!({
             "chat_id": self.chat_id,
             "text": message_text,
@@ -2043,7 +2109,7 @@ impl TelegramNotifier {
         report: &DailyMacroReport,
         extra_chat_ids: &[String],
     ) -> Result<i64, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let message_text = Self::format_daily_plan(live_view, scenarios, events, report);
             self.record_dashboard("primary", Some("daily_plan"), &message_text, None)
                 .await?;
@@ -2051,14 +2117,16 @@ impl TelegramNotifier {
                 self.record_dashboard("scalp", Some("daily_plan"), &message_text, None)
                     .await?;
             }
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         let message_text = Self::format_daily_plan(live_view, scenarios, events, report);
-        let primary = self.send_html_message(&message_text).await?;
+        let primary = self.deliver_html_message(&message_text).await?;
         let mirror = self.mirror_chat_ids(extra_chat_ids);
         if scenarios_are_actionable(scenarios) && !mirror.is_empty() {
             if let Err(err) = self
-                .send_html_message_to_chats(&message_text, &mirror)
+                .deliver_html_message_to_chats(&message_text, &mirror)
                 .await
             {
                 error!("❌ Daily Plan mirror lỗi: {}", err);
@@ -2197,11 +2265,13 @@ impl TelegramNotifier {
         events: &[EconomicEvent],
         report: &DailyMacroReport,
     ) -> Result<i64, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let message_text = Self::format_weekend_brief(live_view, scenarios, events, report);
             self.record_dashboard("primary", Some("weekend_brief"), &message_text, None)
                 .await?;
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
             info!("⚠️ [Telegram Simulator] Weekend brief (chưa cấu hình token/chat)");
@@ -2209,7 +2279,7 @@ impl TelegramNotifier {
         }
 
         let message_text = Self::format_weekend_brief(live_view, scenarios, events, report);
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
+        let url = self.api_url("sendMessage");
         let payload = json!({
             "chat_id": self.chat_id,
             "text": message_text,
@@ -2252,11 +2322,13 @@ impl TelegramNotifier {
         live_view: &serde_json::Value,
         scenarios: &ScenarioResponse,
     ) -> Result<i64, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let message_text = Self::format_scenario_summary(live_view, scenarios);
             self.record_dashboard("primary", Some("scenario"), &message_text, None)
                 .await?;
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
             info!("⚠️ [Telegram Simulator] Scenario summary (chưa cấu hình token)");
@@ -2264,7 +2336,7 @@ impl TelegramNotifier {
         }
 
         let message_text = Self::format_scenario_summary(live_view, scenarios);
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
+        let url = self.api_url("sendMessage");
         let payload = json!({
             "chat_id": self.chat_id,
             "text": message_text,
@@ -2308,7 +2380,7 @@ impl TelegramNotifier {
         scenarios: &ScenarioResponse,
         extra_chat_ids: &[String],
     ) -> Result<i64, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let message_text = Self::format_scenario_summary(live_view, scenarios);
             self.record_dashboard("primary", Some("scenario"), &message_text, None)
                 .await?;
@@ -2316,7 +2388,9 @@ impl TelegramNotifier {
                 self.record_dashboard("scalp", Some("scenario"), &message_text, None)
                     .await?;
             }
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
             info!("⚠️ [Telegram Simulator] Scenario summary (chưa cấu hình token)");
@@ -2324,10 +2398,10 @@ impl TelegramNotifier {
         }
 
         let message_text = Self::format_scenario_summary(live_view, scenarios);
-        let primary = self.send_html_message(&message_text).await?;
+        let primary = self.deliver_html_message(&message_text).await?;
         if scenarios_are_actionable(scenarios) && !extra_chat_ids.is_empty() {
             if let Err(err) = self
-                .send_html_message_to_chats(&message_text, extra_chat_ids)
+                .deliver_html_message_to_chats(&message_text, extra_chat_ids)
                 .await
             {
                 error!("❌ Scenario View mirror lỗi: {}", err);
@@ -2942,11 +3016,13 @@ impl TelegramNotifier {
     /// Gửi AI Entry Check thủ công tới Telegram. Token/Chat trống = simulator
     /// thành công. Không đụng quota, tín hiệu hay trạng thái giao dịch.
     pub async fn send_entry_check(&self, result: &EntryCheckResult) -> Result<i64, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let message_text = Self::format_entry_check(result);
             self.record_dashboard("primary", Some("entry_check"), &message_text, None)
                 .await?;
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
             info!("⚠️ [Telegram Simulator] AI entry check (chưa cấu hình token/chat)");
@@ -2954,7 +3030,7 @@ impl TelegramNotifier {
         }
 
         let message_text = Self::format_entry_check(result);
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
+        let url = self.api_url("sendMessage");
         let payload = json!({
             "chat_id": self.chat_id,
             "text": message_text,
@@ -2998,11 +3074,13 @@ impl TelegramNotifier {
         scenarios: &ScenarioResponse,
         live_view: &serde_json::Value,
     ) -> Result<i64, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let message_text = Self::format_ai_market_brief(decision, scenarios, live_view);
             self.record_dashboard("primary", Some("ai_brief"), &message_text, None)
                 .await?;
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
             info!("⚠️ [Telegram Simulator] AI market brief (chưa cấu hình token/chat)");
@@ -3010,7 +3088,7 @@ impl TelegramNotifier {
         }
 
         let message_text = Self::format_ai_market_brief(decision, scenarios, live_view);
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
+        let url = self.api_url("sendMessage");
         let payload = json!({
             "chat_id": self.chat_id,
             "text": message_text,
@@ -3055,7 +3133,7 @@ impl TelegramNotifier {
         live_view: &serde_json::Value,
         extra_chat_ids: &[String],
     ) -> Result<i64, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let message_text = Self::format_ai_market_brief(decision, scenarios, live_view);
             self.record_dashboard("primary", Some("ai_brief"), &message_text, None)
                 .await?;
@@ -3067,7 +3145,9 @@ impl TelegramNotifier {
                 self.record_dashboard("scalp", Some("ai_brief"), &message_text, None)
                     .await?;
             }
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
             info!("⚠️ [Telegram Simulator] AI market brief (chưa cấu hình token/chat)");
@@ -3075,14 +3155,14 @@ impl TelegramNotifier {
         }
 
         let message_text = Self::format_ai_market_brief(decision, scenarios, live_view);
-        let primary = self.send_html_message(&message_text).await?;
+        let primary = self.deliver_html_message(&message_text).await?;
         let actionable = matches!(
             decision.action.trim().to_uppercase().as_str(),
             "BUY" | "SELL"
         ) || scenarios_are_actionable(scenarios);
         if actionable && !extra_chat_ids.is_empty() {
             if let Err(err) = self
-                .send_html_message_to_chats(&message_text, extra_chat_ids)
+                .deliver_html_message_to_chats(&message_text, extra_chat_ids)
                 .await
             {
                 error!("❌ AI Market Brief mirror lỗi: {}", err);
@@ -3099,9 +3179,17 @@ impl TelegramNotifier {
         } else {
             format!("{} PHÚT", briefing.lead_minutes)
         };
-        let title = match briefing.session {
-            TradingSession::Morning => "🌅 <b>[MORNING BRIEFING] PHIÊN SÁNG (ASIA)</b>".to_string(),
-            TradingSession::NewYork => {
+        let title = match (briefing.manual_at, briefing.session) {
+            (Some(at), _) => format!(
+                "🌍 <b>[MANUAL BRIEFING] {} · Gửi thủ công lúc {} VN</b>",
+                session_name,
+                at.with_timezone(&chrono_tz::Asia::Ho_Chi_Minh)
+                    .format("%d/%m/%Y %H:%M")
+            ),
+            (None, TradingSession::Morning) => {
+                "🌅 <b>[MORNING BRIEFING] PHIÊN SÁNG (ASIA)</b>".to_string()
+            }
+            (None, TradingSession::NewYork) => {
                 format!("🌍 <b>[PRE-SESSION BRIEFING] {} TRƯỚC NYSE</b>", lead_label)
             }
             _ => format!(
@@ -3220,13 +3308,18 @@ impl TelegramNotifier {
 
     /// Gửi briefing trước phiên tới Telegram. Token/Chat trống = dry-run thành công.
     pub async fn send_session_alert(&self, briefing: &SessionBriefing) -> Result<i64, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let message_text = Self::format_session_alert(briefing);
             self.record_dashboard("primary", Some("session"), &message_text, None)
                 .await?;
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         if self.bot_token.is_empty() || self.chat_id.is_empty() {
+            if briefing.manual_at.is_some() {
+                return Err("Telegram is not configured".into());
+            }
             info!(
                 "⚠️ [Telegram Simulator] Session briefing {} (chưa cấu hình token)",
                 briefing.dedup_key
@@ -3235,7 +3328,7 @@ impl TelegramNotifier {
         }
 
         let message_text = Self::format_session_alert(briefing);
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
+        let url = self.api_url("sendMessage");
         let payload = json!({
             "chat_id": self.chat_id,
             "text": message_text,
@@ -3398,11 +3491,13 @@ impl TelegramNotifier {
         if signal.status == SignalStatus::Active {
             return Ok(1001);
         }
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let text = Self::format_outcome_message(signal);
             self.record_dashboard("primary", Some("outcome"), &text, Some(&signal.id))
                 .await?;
-            return Ok(0);
+            if self.dashboard_mode() {
+                return Ok(0);
+            }
         }
         if signal.status == SignalStatus::Active {
             // Chỉ cập nhật trạng thái khớp lệnh Limit/Breakout, không spam Telegram.
@@ -3502,17 +3597,19 @@ impl TelegramNotifier {
         signal: &Signal,
         chat_ids: &[String],
     ) -> Result<Vec<(String, i64)>, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let text = Self::format_swing_view_signal_message(signal);
             self.record_dashboard("scalp", Some("signal"), &text, Some(&signal.id))
                 .await?;
-            return Ok(vec![("scalp".to_string(), 0)]);
+            if self.dashboard_mode() {
+                return Ok(vec![("scalp".to_string(), 0)]);
+            }
         }
         if chat_ids.is_empty() {
             return Ok(Vec::new());
         }
         let text = Self::format_swing_view_signal_message(signal);
-        self.send_html_message_to_chats(&text, chat_ids).await
+        self.deliver_html_message_to_chats(&text, chat_ids).await
     }
 
     /// Send an RSI50 Swing signal to the scalp channel only.
@@ -3522,17 +3619,19 @@ impl TelegramNotifier {
         citation: &str,
         chat_ids: &[String],
     ) -> Result<Vec<(String, i64)>, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let text = Self::format_rsi50_swing_signal_message(signal, citation);
             self.record_dashboard("scalp", Some("signal"), &text, Some(&signal.id))
                 .await?;
-            return Ok(vec![("scalp".to_string(), 0)]);
+            if self.dashboard_mode() {
+                return Ok(vec![("scalp".to_string(), 0)]);
+            }
         }
         if chat_ids.is_empty() {
             return Ok(Vec::new());
         }
         let text = Self::format_rsi50_swing_signal_message(signal, citation);
-        self.send_html_message_to_chats(&text, chat_ids).await
+        self.deliver_html_message_to_chats(&text, chat_ids).await
     }
 
     /// Send a Daily View signal to the scalp channel only.
@@ -3542,17 +3641,19 @@ impl TelegramNotifier {
         citation: &str,
         chat_ids: &[String],
     ) -> Result<Vec<(String, i64)>, String> {
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let text = Self::format_daily_signal_message(signal, citation);
             self.record_dashboard("scalp", Some("signal"), &text, Some(&signal.id))
                 .await?;
-            return Ok(vec![("scalp".to_string(), 0)]);
+            if self.dashboard_mode() {
+                return Ok(vec![("scalp".to_string(), 0)]);
+            }
         }
         if chat_ids.is_empty() {
             return Ok(Vec::new());
         }
         let text = Self::format_daily_signal_message(signal, citation);
-        self.send_html_message_to_chats(&text, chat_ids).await
+        self.deliver_html_message_to_chats(&text, chat_ids).await
     }
 
     /// Send a Daily View outcome to the scalp channel only.
@@ -3564,17 +3665,19 @@ impl TelegramNotifier {
         if signal.status == SignalStatus::Active {
             return Ok(Vec::new());
         }
-        if self.dashboard_mode() {
+        if self.has_dashboard() {
             let text = Self::format_outcome_message(signal);
             self.record_dashboard("scalp", Some("outcome"), &text, Some(&signal.id))
                 .await?;
-            return Ok(vec![("scalp".to_string(), 0)]);
+            if self.dashboard_mode() {
+                return Ok(vec![("scalp".to_string(), 0)]);
+            }
         }
         if signal.status == SignalStatus::Active || chat_ids.is_empty() {
             return Ok(Vec::new());
         }
         let text = Self::format_outcome_message(signal);
-        self.send_html_message_to_chats(&text, chat_ids).await
+        self.deliver_html_message_to_chats(&text, chat_ids).await
     }
 
     /// Gửi tin nhắn kiểm tra kết nối (Test Connection)
@@ -3588,15 +3691,15 @@ impl TelegramNotifier {
             ✅ Kết nối Telegram Bot API thành công!\n\
             Hệ thống phân tích XAU/USD M15/H1 đã sẵn sàng quét tín hiệu và tự động gửi cảnh báo.";
 
+        self.record_dashboard("primary", None, text, None).await?;
         if self.dashboard_mode() {
-            self.record_dashboard("primary", None, text, None).await?;
             return Ok(
                 "Đã lưu thông báo test vào Dashboard (dashboard-only) — không gửi Telegram thật."
                     .to_string(),
             );
         }
 
-        let url = format!("https://api.telegram.org/bot{}/sendMessage", self.bot_token);
+        let url = self.api_url("sendMessage");
         let payload = json!({
             "chat_id": self.chat_id,
             "text": text,
@@ -4171,6 +4274,7 @@ mod tests {
             open_local_label: "08:00 Europe/London (GMT)".to_string(),
             open_vn_label: "15:00 VN (UTC+7)".to_string(),
             lead_minutes: 5,
+            manual_at: None,
             current_price: 2684.50,
             data_source: "SRC<&>".to_string(),
             data_as_of_label: "14:45 VN (07:45 UTC)".to_string(),
@@ -4218,6 +4322,17 @@ mod tests {
             }],
             signals_today: 1,
         }
+    }
+
+    #[test]
+    fn manual_session_title_uses_actual_vietnam_time() {
+        let mut briefing = sample_session_briefing();
+        briefing.session = TradingSession::NewYork;
+        briefing.manual_at = Some("2026-12-17T16:05:00Z".parse().unwrap());
+        let text = TelegramNotifier::format_session_alert(&briefing);
+        assert!(text.contains("MANUAL BRIEFING"));
+        assert!(text.contains("17/12/2026 23:05 VN"));
+        assert!(!text.contains("TRƯỚC NYSE"));
     }
 
     #[test]
@@ -5695,5 +5810,118 @@ mod tests {
         let (status, detail) = telegram_workflow_event(Some(42));
         assert_eq!(status, "done");
         assert_eq!(detail, "scalp message 42");
+    }
+
+    /// Local stand-in for the Telegram API: answers `status` and logs chat ids.
+    async fn fake_telegram(status: u16) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let chats = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = chats.clone();
+        let app = axum::Router::new().fallback(
+            move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                log.lock()
+                    .unwrap()
+                    .push(body["chat_id"].as_str().unwrap_or_default().to_string());
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    axum::Json(json!({ "result": { "message_id": 77 } })),
+                )
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, chats)
+    }
+
+    fn both_channels_notifier(
+        dir: &tempfile::TempDir,
+        api_base: &str,
+        delivery: bool,
+    ) -> (TelegramNotifier, Arc<NotificationStore>) {
+        let store = Arc::new(
+            NotificationStore::new(dir.path().join("notifications.jsonl"))
+                .with_telegram_delivery(delivery),
+        );
+        let mut notifier = TelegramNotifier::new("token".to_string(), "main".to_string())
+            .with_notifications(store.clone());
+        notifier.api_base = api_base.to_string();
+        (notifier, store)
+    }
+
+    #[tokio::test]
+    async fn telegram_delivery_sends_and_records_each_alert_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, chats) = fake_telegram(200).await;
+        let (notifier, store) = both_channels_notifier(&dir, &base, true);
+        assert!(!notifier.dashboard_mode());
+
+        let scalp = ["scalp-chat".to_string()];
+        let sent = notifier
+            .send_daily_signal_alert(&sample_signal(), "citation", &scalp)
+            .await
+            .unwrap();
+        assert_eq!(sent, vec![("scalp-chat".to_string(), 77)]);
+        assert_eq!(notifier.send_html_message("<b>plain</b>").await, Ok(77));
+        assert_eq!(notifier.send_signal_alert(&sample_signal()).await, Ok(77));
+        notifier
+            .send_setup_alert_text("<b>setup</b>", &scalp)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *chats.lock().unwrap(),
+            ["scalp-chat", "main", "main", "main", "scalp-chat"]
+        );
+        let list = store.list(None, None, false, None, 20).await;
+        assert_eq!(list.total, 5);
+        let signals = store.list(None, Some("signal"), false, None, 20).await;
+        assert!(signals.items.iter().any(|item| item.channel == "scalp"));
+    }
+
+    #[tokio::test]
+    async fn telegram_delivery_failure_is_an_error_without_duplicate_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, chats) = fake_telegram(500).await;
+        let (notifier, store) = both_channels_notifier(&dir, &base, true);
+        let scalp = ["scalp-chat".to_string()];
+        for _ in 0..2 {
+            assert!(notifier
+                .send_daily_signal_alert(&sample_signal(), "citation", &scalp)
+                .await
+                .is_err());
+        }
+        assert_eq!(chats.lock().unwrap().len(), 2, "both attempts hit Telegram");
+        assert_eq!(store.list(None, None, false, None, 10).await.total, 1);
+    }
+
+    #[tokio::test]
+    async fn telegram_delivery_survives_dashboard_storage_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, chats) = fake_telegram(200).await;
+        let store = Arc::new(NotificationStore::new(dir.path()).with_telegram_delivery(true));
+        let mut notifier = TelegramNotifier::new("token".to_string(), "main".to_string())
+            .with_notifications(store);
+        notifier.api_base = base;
+        assert_eq!(notifier.send_html_message("x").await, Ok(77));
+        assert_eq!(chats.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dashboard_only_default_never_calls_telegram() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, chats) = fake_telegram(200).await;
+        let (notifier, store) = both_channels_notifier(&dir, &base, false);
+        assert!(notifier.dashboard_mode());
+        notifier.send_html_message("x").await.unwrap();
+        notifier.send_signal_alert(&sample_signal()).await.unwrap();
+        assert!(chats.lock().unwrap().is_empty());
+        assert_eq!(store.list(None, None, false, None, 10).await.total, 2);
+        // Enabled without a token still means dashboard-only, never a fake id.
+        let store = Arc::new(
+            NotificationStore::new(dir.path().join("other.jsonl")).with_telegram_delivery(true),
+        );
+        assert!(TelegramNotifier::new(String::new(), "main".to_string())
+            .with_notifications(store)
+            .dashboard_mode());
     }
 }

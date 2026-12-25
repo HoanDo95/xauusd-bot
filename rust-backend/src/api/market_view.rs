@@ -1,16 +1,18 @@
-//! Read-only MARKET VIEW API + shared outlook computation.
+//! Market View API and shared outlook computation.
 //!
 //! The view is deterministic and always available (including outside the
-//! 08:00-05:00 live session). Hard gates produce NO_TRADE; RSI/EMA never silence the
-//! view. This endpoint never sends Telegram, inserts a signal or consumes quota.
+//! 08:00-05:00 live session). Hard gates produce NO_TRADE. Only explicit
+//! POST requests can send a brief. Reading the view never consumes quota.
 
 use super::{current_scenarios, persist_state, preview_scenarios_from_latest, AppState};
 use crate::market_strategist::{review_market_strategist, volume_surge_ratio, StrategistView};
 use crate::market_view::{build_outlook, score_market, MarketOutlook, OutlookInput};
-use crate::models::{BotConfig, Candle, SignalStatus};
+use crate::market_view_worker::{send_daily_brief, BriefError};
+use crate::models::{BotConfig, Candle, SignalStatus, Timeframe};
 use crate::news_filter::ImpactLevel;
 use crate::rsi::rsi_snapshot;
 use crate::scenarios::scenario_triggered;
+use crate::scenarios::ScenarioResponse;
 use crate::storage::PersistentStore;
 use crate::trigger_journal::{record, TriggerEvent};
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
@@ -18,34 +20,111 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use tracing::{info, warn};
 
-/// Frozen outlook for signals/Telegram. It never substitutes a preview plan.
-pub async fn compute_market_outlook(state: &AppState) -> MarketOutlook {
-    compute_market_outlook_inner(state, false).await
-}
-
-/// Dashboard/read-only outlook. When the current plan is a stale carry, this
-/// shows a fresh latest-data scenario preview and flags it. It never creates a
-/// signal or alters the frozen plan.
-pub async fn compute_market_outlook_for_view(state: &AppState) -> MarketOutlook {
-    compute_market_outlook_inner(state, true).await
-}
-
-/// Build the current Market Outlook from live state. Shared by the API and the
-/// H1 Telegram worker.
-async fn compute_market_outlook_inner(state: &AppState, fresh_if_stale: bool) -> MarketOutlook {
+pub(super) async fn send_market_view_telegram(State(state): State<AppState>) -> impl IntoResponse {
     let config = state.config.read().await.clone();
     let now = Utc::now();
     let slot = crate::daily_plan::current_slot_with_lead(now, config.session_alert_lead_minutes);
-    // Ensure the current slot plan exists before deciding whether the view is
-    // stale. This also keeps a dashboard refresh from blocking the first freeze.
-    let frozen_scenarios = current_scenarios(state).await;
-    let plan_snapshot = state.daily_plan.read().await.clone();
-    // View freshness is a property of the frozen plan, not of the signal
-    // engine's carry state. The signal worker can lag until the brief, but the
-    // 20:45 Daily View still uses the freshly built 20:30 plan.
-    let plan_current = plan_snapshot
-        .as_ref()
-        .is_some_and(|plan| plan.slot_key == slot.key && plan.generated_at == slot.generated_at);
+    let candles = {
+        let candles = state.candles.read().await;
+        match manual_snapshot(&config, &candles, now) {
+            Ok(snapshot) => snapshot,
+            Err(response) => return response,
+        }
+    };
+    match send_daily_brief(&state, &config, &slot, now, Some(candles)).await {
+        Ok(receipt) => (StatusCode::OK, Json(json!(receipt))),
+        Err(err) => brief_error_response(err),
+    }
+}
+
+fn brief_error_response(err: BriefError) -> (StatusCode, Json<serde_json::Value>) {
+    let (status, message) = match err {
+        BriefError::Conflict(message) => (StatusCode::CONFLICT, message),
+        BriefError::Telegram => (StatusCode::BAD_GATEWAY, "Telegram send failed"),
+    };
+    (status, Json(json!({"status":"error", "message": message})))
+}
+
+fn manual_snapshot(
+    config: &BotConfig,
+    candles: &[Candle],
+    now: DateTime<Utc>,
+) -> Result<Vec<Candle>, (StatusCode, Json<serde_json::Value>)> {
+    let conflict = |message| brief_error_response(BriefError::Conflict(message));
+    if config.timeframe != Timeframe::M15 {
+        return Err(conflict("config.timeframe must be M15"));
+    }
+    let candle = candles
+        .last()
+        .ok_or_else(|| conflict("No M15 candles available"))?;
+    if candle.timeframe != Timeframe::M15 {
+        return Err(conflict("Latest candle must be M15"));
+    }
+    // A closed candle remains current while the next bar forms, plus feed grace.
+    let bar_ms = Timeframe::M15.duration_millis();
+    let age = now
+        .timestamp_millis()
+        .saturating_sub(candle.timestamp.saturating_add(bar_ms));
+    if age < 0 || age > bar_ms.saturating_add(config.max_candle_age_secs.saturating_mul(1000)) {
+        return Err(conflict("Latest M15 candle is stale or still forming"));
+    }
+    Ok(candles
+        .iter()
+        .filter(|c| c.timeframe == Timeframe::M15)
+        .cloned()
+        .collect())
+}
+
+pub(crate) enum BriefSource {
+    Scheduled,
+    Manual(Vec<Candle>),
+    Dashboard,
+}
+
+/// Keep the strategist on the exact scenarios and bars used for the outlook.
+pub(crate) struct OutlookSnapshot {
+    pub outlook: MarketOutlook,
+    scenarios: ScenarioResponse,
+    candles: Vec<Candle>,
+}
+
+pub async fn compute_market_outlook(state: &AppState) -> MarketOutlook {
+    let config = state.config.read().await.clone();
+    compute_market_outlook_inner(state, &config, Utc::now(), BriefSource::Scheduled)
+        .await
+        .outlook
+}
+
+pub async fn compute_market_outlook_for_view(state: &AppState) -> MarketOutlook {
+    let config = state.config.read().await.clone();
+    compute_market_outlook_inner(state, &config, Utc::now(), BriefSource::Dashboard)
+        .await
+        .outlook
+}
+
+pub(crate) async fn compute_market_outlook_inner(
+    state: &AppState,
+    config: &BotConfig,
+    now: DateTime<Utc>,
+    source: BriefSource,
+) -> OutlookSnapshot {
+    let slot = crate::daily_plan::current_slot_with_lead(now, config.session_alert_lead_minutes);
+    // Legacy plans have no trustworthy timeframe provenance. Manual sends
+    // always bypass them, even when their key matches the current slot.
+    let manual = matches!(source, BriefSource::Manual(_));
+    let dashboard = matches!(source, BriefSource::Dashboard);
+    let (scenarios, candles, plan_snapshot) = if let BriefSource::Manual(candles) = source {
+        let scenarios = super::scenarios::latest_scenarios(state, config, &candles, now).await;
+        (scenarios, candles, None)
+    } else {
+        let scenarios = current_scenarios(state).await;
+        let plan = state.daily_plan.read().await.clone();
+        (scenarios, state.candles.read().await.clone(), plan)
+    };
+    let plan_current = manual
+        || plan_snapshot.as_ref().is_some_and(|plan| {
+            plan.slot_key == slot.key && plan.generated_at == slot.generated_at
+        });
     let (
         plan_stale,
         plan_carried_from,
@@ -76,12 +155,11 @@ async fn compute_market_outlook_inner(state: &AppState, fresh_if_stale: bool) ->
             daily.origin_generated_at.map(|origin| origin.to_rfc3339()),
         )
     };
-    let scenarios = if fresh_if_stale && plan_stale {
+    let scenarios = if dashboard && plan_stale {
         preview_scenarios_from_latest(state).await
     } else {
-        frozen_scenarios
+        scenarios
     };
-    let candles = state.candles.read().await.clone();
     let last_candle = candles.last().cloned();
     let mut context = state.market_context.read().await.clone();
     if let Some(context) = context.as_mut() {
@@ -103,7 +181,7 @@ async fn compute_market_outlook_inner(state: &AppState, fresh_if_stale: bool) ->
         Some(candle) => spread_proxy_atr(state, candle).await,
         None => None,
     };
-    let no_trade_reason = no_trade_reason(state, &config, now, last_candle.as_ref(), spread).await;
+    let no_trade_reason = no_trade_reason(state, config, now, last_candle.as_ref(), spread).await;
     let news_notes = upcoming_news_notes(state, now).await;
     let active_sniper = active_sniper(state).await;
     let strategist = if config.market_strategist_enabled {
@@ -151,12 +229,15 @@ async fn compute_market_outlook_inner(state: &AppState, fresh_if_stale: bool) ->
     outlook.signal_stale = signal_stale;
     outlook.signal_carried_from = signal_carried_from;
     outlook.signal_origin_generated_at = signal_origin_generated_at;
-    let use_preview = fresh_if_stale && plan_stale;
+    let use_preview = dashboard && plan_stale;
 
     // Show the slot times of the frozen daily plan, not the request time. The
     // levels are already anchored by current_scenarios; this keeps the UI honest.
     let mut plan_generated_at = slot.generated_at;
-    if use_preview {
+    if manual {
+        outlook.generated_at = now.to_rfc3339();
+        outlook.valid_until = slot.valid_until.to_rfc3339();
+    } else if use_preview {
         outlook.plan_preview = true;
         outlook.plan_status = "STALE_PREVIEW".to_string();
         outlook.generated_at = now.to_rfc3339();
@@ -168,7 +249,9 @@ async fn compute_market_outlook_inner(state: &AppState, fresh_if_stale: bool) ->
             plan_generated_at = plan.generated_at;
         }
     }
-    outlook.data_as_of = if use_preview {
+    outlook.data_as_of = if manual {
+        Some(now.to_rfc3339())
+    } else if use_preview {
         // Preview uses the latest closed OHLCV candle, not the API build time.
         let preview_as_of = last_candle
             .as_ref()
@@ -189,7 +272,11 @@ async fn compute_market_outlook_inner(state: &AppState, fresh_if_stale: bool) ->
         .await
         .get(&slot.key)
         .map(|at| at.to_rfc3339());
-    outlook
+    OutlookSnapshot {
+        outlook,
+        scenarios,
+        candles,
+    }
 }
 
 pub async fn get_market_view(State(state): State<AppState>) -> impl IntoResponse {
@@ -329,13 +416,39 @@ pub(crate) async fn refresh_market_strategist(
 ) -> Option<StrategistView> {
     let scenarios = current_scenarios(state).await;
     let candles = state.candles.read().await.clone();
+    refresh_market_strategist_from_snapshot(state, outlook, config, &scenarios, &candles).await
+}
+
+pub(crate) async fn review_brief(
+    state: &AppState,
+    config: &BotConfig,
+    snapshot: OutlookSnapshot,
+) -> MarketOutlook {
+    let OutlookSnapshot {
+        mut outlook,
+        scenarios,
+        candles,
+    } = snapshot;
+    outlook.strategist =
+        refresh_market_strategist_from_snapshot(state, &outlook, config, &scenarios, &candles)
+            .await;
+    outlook
+}
+
+async fn refresh_market_strategist_from_snapshot(
+    state: &AppState,
+    outlook: &MarketOutlook,
+    config: &BotConfig,
+    scenarios: &ScenarioResponse,
+    candles: &[Candle],
+) -> Option<StrategistView> {
     let volume_source = state.active_volume_source.read().await.clone();
-    let volume_ratio = volume_surge_ratio(&candles, 20);
+    let volume_ratio = volume_surge_ratio(candles, 20);
     let mut context = state.market_context.read().await.clone();
     if let Some(context) = context.as_mut() {
         if context.rsi_m15.is_none() {
             context.rsi_m15 = Some(rsi_snapshot(
-                &candles,
+                candles,
                 config.rsi_period,
                 config.rsi_overbought,
                 config.rsi_oversold,
@@ -351,7 +464,7 @@ pub(crate) async fn refresh_market_strategist(
         .cloned()
         .collect();
     let view = review_market_strategist(
-        &scenarios,
+        scenarios,
         context.as_ref(),
         &news_notes,
         outlook.no_trade_reason.as_deref(),
@@ -513,6 +626,61 @@ async fn active_sniper(state: &AppState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn candle(now: DateTime<Utc>, age_ms: i64) -> Candle {
+        Candle {
+            timestamp: now.timestamp_millis() - Timeframe::M15.duration_millis() - age_ms,
+            open: 2600.0,
+            high: 2602.0,
+            low: 2599.0,
+            close: 2601.0,
+            volume: 10.0,
+            taker_buy_volume: 0.0,
+            timeframe: Timeframe::M15,
+        }
+    }
+
+    #[test]
+    fn manual_post_conflicts_on_wrong_timeframe_or_missing_data() {
+        let now = Utc::now();
+        let mut config = BotConfig {
+            timeframe: Timeframe::H1,
+            ..Default::default()
+        };
+        let mut bar = candle(now, 0);
+        let (status, body) = manual_snapshot(&config, &[bar.clone()], now).unwrap_err();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body.0["status"], "error");
+        config.timeframe = Timeframe::M15;
+        bar.timeframe = Timeframe::H1;
+        for bars in [vec![], vec![candle(now, 0), bar]] {
+            assert_eq!(
+                manual_snapshot(&config, &bars, now).unwrap_err().0,
+                StatusCode::CONFLICT
+            );
+        }
+    }
+
+    #[test]
+    fn manual_post_rejects_stale_or_forming_bars_and_filters_hourly_history() {
+        let now = Utc::now();
+        let config = BotConfig {
+            timeframe: Timeframe::M15,
+            max_candle_age_secs: 180,
+            ..Default::default()
+        };
+        let limit = (15 * 60 + 180) * 1000;
+        for age in [-1, limit + 1] {
+            let (status, body) = manual_snapshot(&config, &[candle(now, age)], now).unwrap_err();
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body.0["status"], "error");
+        }
+        let mut hourly = candle(now, limit);
+        hourly.timeframe = Timeframe::H1;
+        let bars = manual_snapshot(&config, &[hourly, candle(now, limit)], now).unwrap();
+        assert_eq!(bars.len(), 1);
+        assert_eq!(bars[0].timeframe, Timeframe::M15);
+    }
 
     #[test]
     fn spread_proxy_is_relative_to_h4_atr() {

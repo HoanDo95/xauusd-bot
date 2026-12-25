@@ -44,6 +44,9 @@ Telegram delivery, a trader dashboard, and **unlimited signals/day by default**
   signals are excluded.
 - **Telegram alerts**: HTML format with entry, SL, TP1, TP2, R:R, lot size, volume
   rationale, and a risk warning.
+- **Alert delivery**: alerts always go to the dashboard notification center. Set
+  `TELEGRAM_DELIVERY_ENABLED=true` to send them to Telegram as well and enable the
+  Telegram commands; the default (`false`) is dashboard-only. Restart to apply.
 - **Telegram commands**: authorized admin chat can use `/start`, `/stop`, `/view`,
   `/start-entry`, `/status`, `/help`; `/start` sends the reference scenario view
   without spending quota, and `/start-entry` runs a manual AI entry check (no

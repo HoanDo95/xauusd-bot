@@ -17,7 +17,7 @@ export default function NotificationsPage() {
           <div>
             <h1 className="text-sm font-bold uppercase tracking-wide text-white">Notification Center</h1>
             <p className="text-[10px] font-mono text-neutral-500">
-              Telegram-style chat · dashboard-only · 2 channel Primary / Scalp · realtime SSE
+              Telegram-style chat · 2 channel Primary / Scalp · realtime SSE
             </p>
           </div>
         </div>

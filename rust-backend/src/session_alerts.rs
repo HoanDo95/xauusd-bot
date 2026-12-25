@@ -8,7 +8,8 @@ use chrono_tz::Tz;
 use tracing::{info, warn};
 
 /// Phiên giao dịch chính có briefing đi kèm Daily View.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum TradingSession {
     Morning,
     London,
@@ -75,6 +76,7 @@ pub struct SessionBriefing {
     pub open_local_label: String,
     pub open_vn_label: String,
     pub lead_minutes: i64,
+    pub manual_at: Option<DateTime<Utc>>,
     pub current_price: f64,
     pub data_source: String,
     pub data_as_of_label: String,
@@ -124,7 +126,7 @@ pub fn brief_lead_minutes(daily_lead_minutes: i64) -> i64 {
 
 /// Trả về các briefing đang nằm trong cửa sổ gửi và chưa gửi.
 ///
-/// Morning is the fixed 08:10 VN follow-up to the 08:00 Daily View. London and
+/// Morning is the fixed 08:25 VN follow-up to the 08:15 Daily View.
 /// London uses its FX open 08:00 local; New York uses the NYSE open 09:30
 /// local, minus the configured brief lead, so they are DST-aware
 /// (London GMT/BST, New York EST/EDT). New York uses the same 09:30 NYSE
@@ -142,85 +144,147 @@ pub fn check_due_session_alerts(
         TradingSession::London,
         TradingSession::NewYork,
     ] {
-        let tz = session.timezone();
-        let local_now = now_utc.with_timezone(&tz);
-
-        if matches!(local_now.weekday(), Weekday::Sat | Weekday::Sun) {
-            continue;
-        }
-
-        let local_date = local_now.date_naive();
-        let (open_hour, open_minute) = match session {
-            TradingSession::Morning => (MORNING_OPEN_HOUR_VN, MORNING_OPEN_MINUTE_VN),
-            TradingSession::London => (8, 0),
-            TradingSession::NewYork => (9, 30),
-        };
-        let Some(naive_open) = local_date.and_hms_opt(open_hour, open_minute, 0) else {
-            continue;
-        };
-
-        let open_local = match tz.from_local_datetime(&naive_open) {
-            LocalResult::Single(datetime) => datetime,
-            // Thời điểm mở phiên không nằm trong khoảng DST gap thực tế; nếu có,
-            // chọn mốc sớm nhất để hành vi vẫn deterministic.
-            LocalResult::Ambiguous(earliest, _latest) => earliest,
-            LocalResult::None => continue,
-        };
-
-        let open_utc = open_local.with_timezone(&Utc);
-        let alert_utc = match session {
-            // Morning has no exchange open: Daily View at 08:15, brief 10m later.
-            TradingSession::Morning => {
-                open_utc
-                    + Duration::minutes(
-                        crate::daily_plan::SLOT_DATA_DELAY_MINUTES
-                            + SESSION_BRIEF_AFTER_DAILY_MINUTES,
-                    )
+        let date = now_utc.with_timezone(&session.timezone()).date_naive();
+        if let Some(alert) = session_for_date(session, date, lead) {
+            if now_utc >= alert.alert_utc
+                && now_utc < alert.alert_utc + Duration::minutes(SESSION_BRIEF_WINDOW_MINUTES)
+                && !PersistentStore::has_sent_session_alert(sent_keys, &alert.dedup_key)
+            {
+                due.push(alert);
             }
-            _ => open_utc - Duration::minutes(lead),
-        };
-
-        let window_end = alert_utc + Duration::minutes(SESSION_BRIEF_WINDOW_MINUTES);
-        if now_utc < alert_utc || now_utc >= window_end {
-            continue;
         }
-
-        let dedup_key = format!(
-            "SESSION_{}_{}",
-            session.code(),
-            local_date.format("%Y-%m-%d")
-        );
-        if PersistentStore::has_sent_session_alert(sent_keys, &dedup_key) {
-            continue;
-        }
-
-        let open_local_label = format!(
-            "{} {} ({})",
-            open_local.format("%H:%M"),
-            tz.name(),
-            open_local.format("%Z")
-        );
-        let open_vn_label = format!(
-            "{} VN (UTC+7)",
-            (open_utc + Duration::hours(7)).format("%H:%M")
-        );
-
-        due.push(SessionDue {
-            session,
-            dedup_key,
-            alert_utc,
-            open_utc,
-            open_local_label,
-            open_vn_label,
-        });
     }
-
     due
+}
+
+fn session_for_date(
+    session: TradingSession,
+    local_date: chrono::NaiveDate,
+    lead: i64,
+) -> Option<SessionDue> {
+    if matches!(local_date.weekday(), Weekday::Sat | Weekday::Sun) {
+        return None;
+    }
+    let tz = session.timezone();
+    let (open_hour, open_minute) = match session {
+        TradingSession::Morning => (MORNING_OPEN_HOUR_VN, MORNING_OPEN_MINUTE_VN),
+        TradingSession::London => (8, 0),
+        TradingSession::NewYork => (9, 30),
+    };
+    let naive_open = local_date.and_hms_opt(open_hour, open_minute, 0)?;
+
+    let open_local = match tz.from_local_datetime(&naive_open) {
+        LocalResult::Single(datetime) => datetime,
+        // Thời điểm mở phiên không nằm trong khoảng DST gap thực tế; nếu có,
+        // chọn mốc sớm nhất để hành vi vẫn deterministic.
+        LocalResult::Ambiguous(earliest, _latest) => earliest,
+        LocalResult::None => return None,
+    };
+
+    let open_utc = open_local.with_timezone(&Utc);
+    let alert_utc = match session {
+        // Morning has no exchange open: Daily View at 08:15, brief 10m later.
+        TradingSession::Morning => {
+            open_utc
+                + Duration::minutes(
+                    crate::daily_plan::SLOT_DATA_DELAY_MINUTES + SESSION_BRIEF_AFTER_DAILY_MINUTES,
+                )
+        }
+        _ => open_utc - Duration::minutes(lead),
+    };
+
+    let dedup_key = format!(
+        "SESSION_{}_{}",
+        session.code(),
+        local_date.format("%Y-%m-%d")
+    );
+    let open_local_label = format!(
+        "{} {} ({})",
+        open_local.format("%H:%M"),
+        tz.name(),
+        open_local.format("%Z")
+    );
+    let open_vn_label = format!(
+        "{} VN (UTC+7)",
+        (open_utc + Duration::hours(7)).format("%H:%M")
+    );
+
+    Some(SessionDue {
+        session,
+        dedup_key,
+        alert_utc,
+        open_utc,
+        open_local_label,
+        open_vn_label,
+    })
+}
+
+// Serialize check, delivery and recording without locking market data during I/O.
+static DISPATCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum DispatchError {
+    Conflict(&'static str),
+    Telegram,
+    Persistence(i64),
+}
+
+fn manual_session(
+    now: DateTime<Utc>,
+    session: TradingSession,
+    config: &crate::models::BotConfig,
+    sent: &[String],
+    daily: &std::collections::HashMap<String, DateTime<Utc>>,
+) -> Result<SessionDue, DispatchError> {
+    use DispatchError::Conflict;
+    let date = now
+        .with_timezone(&chrono_tz::Asia::Ho_Chi_Minh)
+        .date_naive();
+    let lead = config.session_alert_lead_minutes;
+    let due =
+        session_for_date(session, date, brief_lead_minutes(lead)).ok_or(Conflict("Weekend"))?;
+    if PersistentStore::has_sent_session_alert(sent, &due.dedup_key) {
+        return Err(Conflict("Session already sent"));
+    }
+    if config.timeframe != Timeframe::M15 {
+        return Err(Conflict("M15 timeframe required"));
+    }
+    let slot = crate::daily_plan::current_slot_with_lead(due.open_utc, lead);
+    if !daily.contains_key(&slot.key) {
+        return Err(Conflict("Matching Daily View missing"));
+    }
+    Ok(due)
+}
+
+pub(crate) async fn send_manual(
+    state: &AppState,
+    session: TradingSession,
+) -> Result<(String, i64), DispatchError> {
+    let _guard = DISPATCH.lock().await;
+    let config = state.config.read().await.clone();
+    let now = Utc::now();
+    let due = manual_session(
+        now,
+        session,
+        &config,
+        &state.sent_session_alerts.read().await,
+        &*state.daily_view_sent.read().await,
+    )?;
+    let id = dispatch_briefing(
+        state,
+        &due,
+        now,
+        brief_lead_minutes(config.session_alert_lead_minutes),
+        true,
+    )
+    .await?;
+    Ok((due.dedup_key, id))
 }
 
 /// Quét briefing đến giờ, gửi Telegram và lưu dedup key bền vững.
 /// Trả về số briefing đã gửi thành công.
 pub async fn evaluate_and_dispatch(state: &AppState) -> usize {
+    let _guard = DISPATCH.lock().await;
     let config = state.config.read().await.clone();
     if !config.session_alerts_enabled {
         return 0;
@@ -268,7 +332,40 @@ pub async fn evaluate_and_dispatch(state: &AppState) -> usize {
         }
     }
 
-    // Chụp snapshot một lần, không giữ lock khi gọi Telegram.
+    let mut sent_count = 0;
+    for due in due_alerts {
+        match dispatch_briefing(state, &due, now, brief_lead_minutes, false).await {
+            Ok(_) | Err(DispatchError::Persistence(_)) => sent_count += 1,
+            Err(error) => warn!("[Session Alert] {}: {:?}", due.dedup_key, error),
+        }
+    }
+    sent_count
+}
+
+fn fresh_candle<'a>(
+    candles: &'a [Candle],
+    data_source: &str,
+    now: DateTime<Utc>,
+) -> Result<&'a Candle, DispatchError> {
+    candles
+        .last()
+        .filter(|last| {
+            data_source != "FALLBACK_SEED"
+                && last.timeframe == Timeframe::M15
+                && last_closed_m15_is_loaded(candles, now)
+        })
+        .ok_or(DispatchError::Conflict(
+            "Latest closed M15 candle unavailable or stale",
+        ))
+}
+
+async fn dispatch_briefing(
+    state: &AppState,
+    due: &SessionDue,
+    now: DateTime<Utc>,
+    brief_lead_minutes: i64,
+    manual: bool,
+) -> Result<i64, DispatchError> {
     let candles = state.candles.read().await.clone();
     let live_price = *state.live_price.read().await;
     let data_source = state.active_data_source.read().await.clone();
@@ -276,49 +373,11 @@ pub async fn evaluate_and_dispatch(state: &AppState) -> usize {
     let calendar_events = state.news_filter.read().await.calendar_events.clone();
     let telegram = state.telegram.read().await.clone();
 
-    // Không gửi briefing từ nến fallback/offline hoặc khi chưa có dữ liệu giá.
-    if candles.is_empty() || data_source == "FALLBACK_SEED" {
-        warn!(
-            "⚠️ [Session Alert] Bỏ qua briefing {} vì chưa có dữ liệu giá thật (source={}).",
-            due_alerts
-                .iter()
-                .map(|due| due.dedup_key.as_str())
-                .collect::<Vec<_>>()
-                .join(","),
-            data_source
-        );
-        return 0;
-    }
-
-    // Freshness guard: brief chỉ gửi khi state.candles đã có nến M15 đóng gần
-    // nhất. Race cũ: worker 30s chạy trước scanner 60s nên có thể dùng nến cũ
-    // hơn một nhịp. Bỏ tick này; worker sẽ thử lại sau 30s trong cửa sổ gửi.
-    let Some(last_candle) = candles.last() else {
-        return 0;
-    };
-    if !last_closed_m15_is_loaded(&candles, now) {
-        warn!(
-            "⚠️ [Session Alert] Chờ scanner: nến cuối {} < nến đóng mong đợi {} — sẽ thử lại sau 30s.",
-            format_ms_utc(last_candle.timestamp),
-            format_ms_utc(expected_last_closed_m15_ms(now))
-        );
-        return 0;
-    }
-
+    let last_candle = fresh_candle(&candles, &data_source, now)?;
     let current_price = live_price.unwrap_or(last_candle.close);
-    if current_price <= 0.0 {
-        warn!(
-            "⚠️ [Session Alert] Bỏ qua briefing {} vì giá hiện tại không hợp lệ ({}).",
-            due_alerts
-                .iter()
-                .map(|due| due.dedup_key.as_str())
-                .collect::<Vec<_>>()
-                .join(","),
-            current_price
-        );
-        return 0;
+    if !current_price.is_finite() || current_price <= 0.0 {
+        return Err(DispatchError::Conflict("Invalid current price"));
     }
-
     let data_as_of =
         DateTime::<Utc>::from_timestamp_millis(last_candle.timestamp + M15_MS).unwrap_or(now);
     let data_as_of_label = format!(
@@ -334,88 +393,70 @@ pub async fn evaluate_and_dispatch(state: &AppState) -> usize {
     let signals_today = PersistentStore::count_live_signals_today(&signals, now);
     let upcoming_events = collect_upcoming_high_impact_events(&calendar_events, now);
 
-    let mut sent_count = 0;
-
-    for due in due_alerts {
-        let session_timing_note = match due.session {
-            TradingSession::NewYork => {
-                let fx_open = due.open_utc - Duration::minutes(90) + Duration::hours(7);
-                let data = due.open_utc - Duration::minutes(60) + Duration::hours(7);
-                let nyse = due.open_utc + Duration::hours(7);
-                Some(format!(
-                    "FX NY mở {} · Tin Mỹ {} · NYSE {}",
-                    fx_open.format("%H:%M"),
-                    data.format("%H:%M"),
-                    nyse.format("%H:%M")
-                ))
-            }
-            _ => None,
-        };
-        let briefing = SessionBriefing {
-            session: due.session,
-            dedup_key: due.dedup_key.clone(),
-            open_local_label: due.open_local_label.clone(),
-            open_vn_label: due.open_vn_label.clone(),
-            lead_minutes: brief_lead_minutes,
-            current_price,
-            data_source: data_source.clone(),
-            data_as_of_label: data_as_of_label.clone(),
-            session_timing_note,
-            ema50,
-            ema200,
-            trend_bias,
-            nearest_support: nearest_brief_support(&supports, current_price),
-            nearest_resistance: nearest_brief_resistance(&resistances, current_price),
-            upcoming_events: upcoming_events.clone(),
-            signals_today,
-        };
-
-        info!(
-            "🌍 [Session Alert] {} | data_as_of={} | support={:?} | resistance={:?}",
-            due.dedup_key,
-            briefing.data_as_of_label,
-            briefing.nearest_support,
-            briefing.nearest_resistance
-        );
-
-        match telegram.send_session_alert(&briefing).await {
-            Ok(message_id) => {
-                {
-                    let mut keys = state.sent_session_alerts.write().await;
-                    if !PersistentStore::has_sent_session_alert(&keys, &due.dedup_key) {
-                        keys.push(due.dedup_key.clone());
-                        PersistentStore::prune_session_alerts(&mut keys);
-                    }
-                }
-
-                if let Err(err) = persist_state(state).await {
-                    warn!(
-                        "⚠️ [Session Alert] Đã gửi {} nhưng không lưu được trạng thái: {}",
-                        due.dedup_key, err
-                    );
-                }
-
-                info!(
-                    "🌍 [Session Alert] Đã gửi briefing {} ({}) | Telegram message_id={}",
-                    due.session.display_name(),
-                    due.dedup_key,
-                    message_id
-                );
-                sent_count += 1;
-            }
-            Err(err) => {
-                // Không đánh dấu đã gửi để worker thử lại trong cửa sổ gửi.
-                warn!(
-                    "⚠️ [Session Alert] Gửi briefing {} thất bại ({}), sẽ thử lại trong cửa sổ {} phút.",
-                    due.dedup_key,
-                    err,
-                    SESSION_BRIEF_WINDOW_MINUTES
-                );
-            }
+    let session_timing_note = match due.session {
+        TradingSession::NewYork => {
+            let fx_open = due.open_utc - Duration::minutes(90) + Duration::hours(7);
+            let data = due.open_utc - Duration::minutes(60) + Duration::hours(7);
+            let nyse = due.open_utc + Duration::hours(7);
+            Some(format!(
+                "FX NY mở {} · Tin Mỹ {} · NYSE {}",
+                fx_open.format("%H:%M"),
+                data.format("%H:%M"),
+                nyse.format("%H:%M")
+            ))
         }
-    }
+        _ => None,
+    };
+    let briefing = SessionBriefing {
+        session: due.session,
+        dedup_key: due.dedup_key.clone(),
+        open_local_label: due.open_local_label.clone(),
+        open_vn_label: due.open_vn_label.clone(),
+        lead_minutes: brief_lead_minutes,
+        manual_at: manual.then_some(now),
+        current_price,
+        data_source,
+        data_as_of_label,
+        session_timing_note,
+        ema50,
+        ema200,
+        trend_bias,
+        nearest_support: nearest_brief_support(&supports, current_price),
+        nearest_resistance: nearest_brief_resistance(&resistances, current_price),
+        upcoming_events,
+        signals_today,
+    };
 
-    sent_count
+    info!(
+        "🌍 [Session Alert] {} | data_as_of={} | support={:?} | resistance={:?}",
+        due.dedup_key,
+        briefing.data_as_of_label,
+        briefing.nearest_support,
+        briefing.nearest_resistance
+    );
+
+    let message_id = telegram
+        .send_session_alert(&briefing)
+        .await
+        .map_err(|_| DispatchError::Telegram)?;
+    {
+        let mut keys = state.sent_session_alerts.write().await;
+        keys.push(due.dedup_key.clone());
+        PersistentStore::prune_session_alerts(&mut keys);
+    }
+    let mode = if manual { "MANUAL" } else { "AUTO" };
+    info!(
+        "[Session Alert] [{}] sent {} message_id={}",
+        mode, due.dedup_key, message_id
+    );
+    if persist_state(state).await.is_err() {
+        warn!(
+            "[Session Alert] sent {} but persistence failed",
+            due.dedup_key
+        );
+        return Err(DispatchError::Persistence(message_id));
+    }
+    Ok(message_id)
 }
 
 /// High-Impact USD events trong 12 giờ tới, sắp xếp sớm → muộn, tối đa 6 tin.
@@ -670,12 +711,6 @@ fn last_closed_m15_is_loaded(candles: &[Candle], now: DateTime<Utc>) -> bool {
         && last.timestamp.saturating_add(M15_MS) <= now.timestamp_millis()
 }
 
-fn format_ms_utc(ms: i64) -> String {
-    DateTime::<Utc>::from_timestamp_millis(ms)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
-        .unwrap_or_else(|| ms.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,6 +733,57 @@ mod tests {
             taker_buy_volume: 0.0,
             timeframe: Timeframe::M15,
         }
+    }
+
+    #[test]
+    fn late_manual_session_matches_worker_and_requires_its_own_daily_slot() {
+        let now = utc(2026, 12, 17, 16, 5);
+        let mut config = crate::models::BotConfig {
+            timeframe: Timeframe::M15,
+            session_alert_lead_minutes: 30,
+            ..Default::default()
+        };
+        let ny = TradingSession::NewYork;
+        let mut daily = std::collections::HashMap::from([("2026-12-17:1430".to_string(), now)]);
+        use DispatchError::Conflict;
+        assert_eq!(
+            manual_session(now, ny, &config, &[], &daily),
+            Err(Conflict("Matching Daily View missing"))
+        );
+        daily.insert("2026-12-17:2100".to_string(), now);
+        let due = manual_session(now, ny, &config, &[], &daily).unwrap();
+        assert_eq!(due.dedup_key, "SESSION_NEW_YORK_2026-12-17");
+        assert_eq!(
+            check_due_session_alerts(utc(2026, 12, 17, 14, 25), 5, &[]),
+            vec![due.clone()]
+        );
+        assert!(check_due_session_alerts(now, 5, &[]).is_empty());
+        assert_eq!(
+            manual_session(now, ny, &config, &[due.dedup_key], &daily),
+            Err(Conflict("Session already sent"))
+        );
+        assert_eq!(
+            manual_session(utc(2026, 12, 18, 17, 0), ny, &config, &[], &daily),
+            Err(Conflict("Weekend"))
+        );
+        config.timeframe = Timeframe::H1;
+        assert_eq!(
+            manual_session(now, ny, &config, &[], &daily),
+            Err(Conflict("M15 timeframe required"))
+        );
+    }
+
+    #[test]
+    fn shared_freshness_rejects_missing_stale_and_fallback_data() {
+        let now = utc(2026, 12, 17, 16, 5);
+        let fresh = [test_candle(2600., 2601., utc(2026, 12, 17, 15, 45))];
+        assert!(fresh_candle(&fresh, "LIVE", now).is_ok());
+        assert!(fresh_candle(&fresh, "FALLBACK_SEED", now).is_err());
+        assert!(fresh_candle(&[], "LIVE", now).is_err());
+        assert!(matches!(
+            fresh_candle(&fresh, "LIVE", now + Duration::minutes(15)),
+            Err(DispatchError::Conflict(_))
+        ));
     }
 
     /// M15 bars around the 3661 support on 2026-11-30 (indices are 15m slots

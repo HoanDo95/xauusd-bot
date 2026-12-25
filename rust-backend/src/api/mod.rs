@@ -38,7 +38,7 @@ mod journal;
 mod live;
 mod macro_flow;
 mod market;
-mod market_view;
+pub(crate) mod market_view;
 mod news;
 mod news_impact;
 mod notifications;
@@ -156,7 +156,7 @@ pub struct AppState {
     pub spot_basis_at: Arc<RwLock<Option<chrono::DateTime<chrono::Utc>>>>,
     /// Cảnh báo phân kỳ RSI gần nhất (tối đa 50, chỉ giữ trong RAM).
     pub divergence_alerts: Arc<RwLock<Vec<DivergenceAlert>>>,
-    /// Cooldown gửi cảnh báo theo khóa "{timeframe}:{direction}" (chỉ trong RAM).
+    /// Cooldown theo khóa "{timeframe}:{divergence_label}", lưu trong divergence_last_sent.json.
     pub divergence_last_sent: Arc<RwLock<HashMap<String, DateTime<Utc>>>>,
     /// Cooldown cảnh báo SETUP WATCHING theo vùng trigger
     /// "{scenario_id}:{direction}:{zone_bucket}". Lưu bền vững trong bot_state.
@@ -296,6 +296,14 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/news/refresh", post(refresh_news_calendar))
         // Gửi lại kế hoạch ngày 08:00 theo yêu cầu (read-only, không quota)
         .route("/api/daily-plan/telegram", post(send_daily_plan_telegram))
+        .route(
+            "/api/market-view/telegram",
+            post(market_view::send_market_view_telegram),
+        )
+        .route(
+            "/api/session-alerts/telegram",
+            post(telegram::send_session_alert),
+        )
         // Endpoint giả lập setup (is_simulated = true, không tiêu hao quota thật)
         .route("/api/simulate-setup", post(simulate_setup))
         // Review thử tín hiệu bằng AI Risk Officer (không gửi Telegram, không tiêu hao quota)

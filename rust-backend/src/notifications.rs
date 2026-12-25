@@ -1,4 +1,5 @@
-//! Persistent dashboard notification center (replaces Telegram delivery).
+//! Persistent dashboard notification center (replaces Telegram delivery unless
+//! `TELEGRAM_DELIVERY_ENABLED=true`, which sends to both).
 //!
 //! Two logical channels mirror the old Telegram routing:
 //! - `primary`: main channel (daily plan/view, briefs, legacy signals, divergence, ...)
@@ -9,7 +10,7 @@
 //! latest 5000 records; compacted atomically above 4 MiB). Read state is stored
 //! in the same records and rewritten atomically when marked read.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -20,6 +21,8 @@ use tracing::warn;
 
 pub const MAX_NOTIFICATIONS: usize = 5000;
 const COMPACT_BYTES: u64 = 4 * 1024 * 1024;
+/// Identical text on the same channel inside this window is a send retry.
+const RETRY_DEDUP_MINUTES: i64 = 30;
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -50,6 +53,8 @@ pub struct NotificationList {
     pub items: Vec<NotificationRecord>,
     pub total: usize,
     pub unread: UnreadCounts,
+    /// Alerts are also sent to Telegram (dashboard label).
+    pub telegram_delivery: bool,
 }
 
 struct Inner {
@@ -60,13 +65,36 @@ pub struct NotificationStore {
     path: PathBuf,
     inner: RwLock<Inner>,
     tx: broadcast::Sender<NotificationRecord>,
+    telegram_delivery: bool,
+}
+
+/// `TELEGRAM_DELIVERY_ENABLED` flag value; anything but an explicit yes is off.
+fn parse_flag(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 impl NotificationStore {
     pub fn from_env() -> Self {
         let path = std::env::var("NOTIFICATIONS_PATH")
             .unwrap_or_else(|_| "data/notifications.jsonl".to_string());
-        Self::new(path)
+        let telegram_delivery = std::env::var("TELEGRAM_DELIVERY_ENABLED")
+            .map(|value| parse_flag(&value))
+            .unwrap_or(false);
+        Self::new(path).with_telegram_delivery(telegram_delivery)
+    }
+
+    /// Also send alerts to Telegram. The flag lives on the shared store so every
+    /// notifier built from it (config save, test ping, ...) behaves the same.
+    pub fn with_telegram_delivery(mut self, enabled: bool) -> Self {
+        self.telegram_delivery = enabled;
+        self
+    }
+
+    pub fn telegram_delivery_enabled(&self) -> bool {
+        self.telegram_delivery
     }
 
     pub fn new(path: impl Into<PathBuf>) -> Self {
@@ -81,6 +109,7 @@ impl NotificationStore {
             path,
             inner: RwLock::new(Inner { records }),
             tx,
+            telegram_delivery: false,
         }
     }
 
@@ -186,6 +215,21 @@ impl NotificationStore {
         Ok(record)
     }
 
+    /// True when the same text was already recorded on `channel` recently.
+    pub async fn has_recent(&self, channel: &str, html: &str) -> bool {
+        let channel = normalize_channel(channel);
+        let (body, _) = html_to_plain(html);
+        let cutoff = Utc::now() - Duration::minutes(RETRY_DEDUP_MINUTES);
+        self.inner
+            .read()
+            .await
+            .records
+            .iter()
+            .rev()
+            .take_while(|record| record.created_at >= cutoff)
+            .any(|record| record.channel == channel && record.body == body)
+    }
+
     /// Fallible push used by Telegram/dashboard paths that report delivery
     /// success to the user: an error means the message was NOT stored.
     pub async fn try_push(
@@ -287,6 +331,7 @@ impl NotificationStore {
             items,
             total,
             unread,
+            telegram_delivery: self.telegram_delivery,
         }
     }
 

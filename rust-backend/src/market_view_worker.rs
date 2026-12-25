@@ -1,13 +1,18 @@
 //! DAILY MARKET VIEW Telegram worker.
 //!
 //! Sends exactly three discretionary plans per weekday, DST-aware:
-//! 08:00 VN plus 30 minutes before London/FX New York open. Every daily send goes through
+//! 08:00 VN plus 30 minutes before London and NYSE open (NYSE brief at
+//! 21:00 VN / 20:00 VN in US DST). Every daily send goes through
 //! the AI Market Strategist; if AI is unavailable the deterministic plan is
 //! still sent with an explicit warning. The worker never inserts a signal,
 //! consumes quota or places an order.
 
-use crate::api::{compute_market_outlook, persist_state, AppState};
+use crate::api::market_view::{compute_market_outlook_inner, review_brief, BriefSource};
+use crate::api::{persist_state, AppState};
+use crate::daily_plan::PlanSlot;
 use crate::market_view::MarketOutlook;
+use crate::models::Timeframe;
+use crate::models::{BotConfig, Candle};
 use chrono::{DateTime, Datelike, Duration, Utc};
 use std::collections::HashMap;
 use std::time::Duration as StdDuration;
@@ -72,6 +77,104 @@ pub(crate) fn no_plan_reason(outlook: &MarketOutlook) -> String {
     reason
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum BriefError {
+    Conflict(&'static str),
+    Telegram,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BriefReceipt {
+    status: &'static str,
+    message_id: i64,
+    slot: String,
+    confidence: u8,
+    ai: bool,
+}
+
+fn brief_labels(slot: &PlanSlot, now: DateTime<Utc>, manual: bool) -> (String, String) {
+    if manual {
+        let time = (now + Duration::hours(7)).format("%H:%M").to_string();
+        (
+            format!("MANUAL / LATE - {} - {}", slot.session_label, time),
+            format!("{time} VN"),
+        )
+    } else {
+        (slot.data_label.clone(), format!("{} VN", slot.data_label))
+    }
+}
+
+pub(crate) async fn send_daily_brief(
+    state: &AppState,
+    config: &BotConfig,
+    slot: &PlanSlot,
+    now: DateTime<Utc>,
+    manual_candles: Option<Vec<Candle>>,
+) -> Result<BriefReceipt, BriefError> {
+    // Serialize the check through delivery without holding a state RwLock over network I/O.
+    static SEND_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = SEND_LOCK
+        .try_lock()
+        .map_err(|_| BriefError::Conflict("Daily View send in progress"))?;
+    if state.daily_view_sent.read().await.contains_key(&slot.key) {
+        return Err(BriefError::Conflict(
+            "Daily View already sent for this slot",
+        ));
+    }
+    let manual = manual_candles.is_some();
+    let source = manual_candles.map_or(BriefSource::Scheduled, BriefSource::Manual);
+    let snapshot = compute_market_outlook_inner(state, config, now, source).await;
+    if !manual && snapshot.outlook.plan_stale {
+        return Err(BriefError::Conflict("Waiting for the slot M15 close"));
+    }
+    let outlook = review_brief(state, config, snapshot).await;
+    let confidence = outlook.primary.as_ref().map_or(0, |p| p.confidence);
+    let ai = outlook.strategist.is_some();
+    let (label, data_as_of) = brief_labels(slot, now, manual);
+    let telegram = state.telegram.read().await.clone();
+    let message_id = if confidence >= MIN_DAILY_CONFIDENCE {
+        telegram
+            .send_daily_view(&outlook, &label, &data_as_of, None)
+            .await
+    } else {
+        telegram
+            .send_daily_view_no_plan(&label, &no_plan_reason(&outlook), &data_as_of, None)
+            .await
+    }
+    .map_err(|_| BriefError::Telegram)?;
+
+    {
+        let sent_at = Utc::now();
+        let mut sent = state.daily_view_sent.write().await;
+        sent.insert(slot.key.clone(), sent_at);
+        prune_daily_view_sent(&mut sent, sent_at);
+    }
+    if let Err(err) = persist_state(state).await {
+        warn!(
+            "[Market View] Could not persist sent slot {}: {}",
+            slot.key, err
+        );
+    }
+    info!(
+        "[Market View] DAILY {} VN (slot {} - {}) state {} confidence {}% ai={} msg_id={}",
+        label,
+        slot.label,
+        slot.session_label,
+        outlook.bot_state.as_str(),
+        confidence,
+        ai,
+        message_id
+    );
+    Ok(BriefReceipt {
+        status: "sent",
+        message_id,
+        slot: slot.key.clone(),
+        confidence,
+        ai,
+    })
+}
+
 pub fn spawn_market_view_worker(state: AppState) {
     tokio::spawn(async move {
         let lead_minutes = state.config.read().await.session_alert_lead_minutes;
@@ -80,6 +183,7 @@ pub fn spawn_market_view_worker(state: AppState) {
             lead_minutes, MIN_DAILY_CONFIDENCE
         );
         let mut interval = tokio::time::interval(StdDuration::from_secs(MARKET_VIEW_INTERVAL_SECS));
+        let mut warned_slot = None;
 
         loop {
             interval.tick().await;
@@ -93,92 +197,22 @@ pub fn spawn_market_view_worker(state: AppState) {
             let Some(slot) = daily_plan_slot(now, &sent, config.session_alert_lead_minutes) else {
                 continue;
             };
-            let data_as_of = format!("{} VN", slot.data_label);
-
-            let mut outlook = compute_market_outlook(&state).await;
-
-            // Never send a Daily View built from a stale one-bar-old snapshot.
-            // compute_market_outlook freezes the slot only when the first M15
-            // close after the slot is present; otherwise retry on the next tick.
-            let plan_ready = state
-                .daily_plan
-                .read()
-                .await
-                .as_ref()
-                .is_some_and(|plan| plan.slot_key == slot.key);
-            if !plan_ready {
-                warn!(
-                    "⏳ [Market View] Chờ nến M15 đóng tại slot {} VN — chưa gửi Daily View.",
-                    slot.label
-                );
+            let latest = state.candles.read().await.last().map(|c| c.timeframe);
+            if config.timeframe != Timeframe::M15 || latest.is_some_and(|tf| tf != Timeframe::M15) {
+                if warned_slot.as_ref() != Some(&slot.key) {
+                    warn!(
+                        "[Market View] Daily View slot {} VN requires M15, config.timeframe={}, latest candle={}. Check the feed timeframe.",
+                        slot.label, config.timeframe, latest.map(|tf| tf.to_string()).unwrap_or_else(|| "none".into())
+                    );
+                    warned_slot = Some(slot.key.clone());
+                }
                 continue;
             }
-
-            // Daily views must go through AI every time. If the provider is
-            // unavailable, keep the deterministic plan and label it explicitly.
-            let strategist = crate::api::refresh_market_strategist(&state, &outlook, &config).await;
-            outlook.strategist = strategist;
-
-            // A Daily View is sent only after the current slot plan exists, so
-            // it always uses that slot's fresh data. Signal-state carry is a
-            // separate concern and must not label the view as old.
-            let carry_note: Option<String> = None;
-
-            let telegram = state.telegram.read().await.clone();
-            let result = match outlook.primary.as_ref() {
-                Some(primary) if primary.confidence >= MIN_DAILY_CONFIDENCE => {
-                    telegram
-                        .send_daily_view(
-                            &outlook,
-                            &slot.data_label,
-                            &data_as_of,
-                            carry_note.as_deref(),
-                        )
-                        .await
-                }
-                _ => {
-                    let reason = no_plan_reason(&outlook);
-                    telegram
-                        .send_daily_view_no_plan(
-                            &slot.data_label,
-                            &reason,
-                            &data_as_of,
-                            carry_note.as_deref(),
-                        )
-                        .await
-                }
-            };
-
-            match result {
-                Ok(msg_id) => {
-                    {
-                        let sent_at = Utc::now();
-                        let mut sent = state.daily_view_sent.write().await;
-                        sent.insert(slot.key.clone(), sent_at);
-                        prune_daily_view_sent(&mut sent, sent_at);
-                    }
-                    if let Err(err) = persist_state(&state).await {
-                        warn!("⚠️ [Market View] Không lưu được slot đã gửi: {}", err);
-                    }
-                    info!(
-                        "🧭 [Market View] DAILY {} VN (slot {} · {}) · state {} · confidence {}% · ai={} · msg_id={}",
-                        slot.data_label,
-                        slot.label,
-                        slot.session_label,
-                        outlook.bot_state.as_str(),
-                        outlook
-                            .primary
-                            .as_ref()
-                            .map(|primary| primary.confidence)
-                            .unwrap_or(0),
-                        outlook.strategist.is_some(),
-                        msg_id
-                    );
-                }
-                Err(err) => warn!(
-                    "⚠️ [Market View] Không gửi được Daily View {} VN: {}",
-                    slot.data_label, err
-                ),
+            if let Err(err) = send_daily_brief(&state, &config, &slot, now, None).await {
+                warn!(
+                    "[Market View] Daily View {} VN skipped: {:?}",
+                    slot.label, err
+                );
             }
         }
     });
@@ -194,6 +228,24 @@ mod tests {
             .single()
             .expect("valid Vietnam local time")
             - Duration::hours(7)
+    }
+
+    #[test]
+    fn late_manual_brief_keeps_session_and_uses_current_vn_time() {
+        let now = vn_at(2026, 12, 17, 22, 37);
+        let slot = crate::daily_plan::current_slot_with_lead(now, 30);
+        assert_eq!(slot.key, "2026-12-17:2100");
+        assert_eq!(
+            brief_labels(&slot, now, true),
+            (
+                "MANUAL / LATE - New York brief - 22:37".into(),
+                "22:37 VN".into()
+            )
+        );
+        assert_eq!(
+            brief_labels(&slot, now, false),
+            ("21:15".into(), "21:15 VN".into())
+        );
     }
 
     #[test]

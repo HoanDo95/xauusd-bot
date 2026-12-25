@@ -1498,7 +1498,7 @@ pub fn spawn_scanner(state: AppState, initial_spot_cache: Option<(f64, Instant)>
                     let chat_ids = crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
                     let telegram = state.telegram.read().await.clone();
                     let delivery =
-                        if swing_live_delivery_gate(telegram.dashboard_mode(), chat_ids.len()) {
+                        if swing_live_delivery_gate(telegram.has_dashboard(), chat_ids.len()) {
                             let result = telegram
                                 .send_swing_view_signal_alert(&signal, &chat_ids)
                                 .await;

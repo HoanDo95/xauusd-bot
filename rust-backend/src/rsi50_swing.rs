@@ -446,7 +446,7 @@ async fn send_outcome(state: &AppState, config: &BotConfig, signal: &Signal) {
     }
     let chat_ids = crate::telegram::parse_chat_ids(&config.telegram_alert_chat_ids);
     let telegram = state.telegram.read().await.clone();
-    if !crate::telegram::should_attempt_delivery(telegram.dashboard_mode(), true, chat_ids.len()) {
+    if !crate::telegram::should_attempt_delivery(telegram.has_dashboard(), true, chat_ids.len()) {
         return;
     }
     if let Err(err) = telegram
@@ -696,7 +696,7 @@ async fn send_and_insert(
 
     let telegram = state.telegram.read().await.clone();
     let (message_id, telegram_status, telegram_detail) = if crate::telegram::should_attempt_delivery(
-        telegram.dashboard_mode(),
+        telegram.has_dashboard(),
         config.rsi50_swing_telegram_enabled,
         chat_ids.len(),
     ) {
